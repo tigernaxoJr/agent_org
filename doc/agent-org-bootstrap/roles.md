@@ -4,7 +4,7 @@
 
 ## 種子職位
 
-Phase 1 的種子職位是 orchestrator；目前另有為 M1 驗收建立的 developer 職位。
+Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design` skill 設計後加入。
 
 ### orchestrator（調度 AI）
 

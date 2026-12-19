@@ -9,11 +9,3 @@ roles:
     capabilities: [planning, delegation, acceptance-criteria]
     model_tier: medium
     preferred_cli: codex
-  - id: developer
-    title: "Developer"
-    version: "1"
-    status: active
-    path: roles/developer
-    capabilities: [python, code-change, tests]
-    model_tier: medium
-    preferred_cli: codex

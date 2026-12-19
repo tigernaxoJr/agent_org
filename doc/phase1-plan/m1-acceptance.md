@@ -43,3 +43,5 @@
 - 每家只各跑 1～2 張小卡；額度告警、`session_busy`、壓縮輪替等路徑沿用既有單元測試，未做真實驗證。
 
 > 驗收後調整：`roles/developer/role.yaml` 的 `routing.allow_unscoped_writes` 預設改回 `false`（agy 沒有寫入隔離）。要讓 agy 接寫入型卡片，需由人明確改成 `true`。
+
+> 再調整：驗收用的 `developer` 是臨時執行職位，不屬於 Phase 1 的職位設計（Phase 1 只有 orchestrator 種子，職位由人依 `role-design` 設計）。已從 repo 移除，檔案保留在 repo 外的 e2e 目錄 `role-fixture/developer/`，重跑驗收時再放回。
