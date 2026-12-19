@@ -42,7 +42,7 @@
 - [ ] `org chat --provider codex|claude|agy`：對人入口（三家都要能用，不做 session 重用）
 - [ ] `org status`：文字輸出看板與進行中的 run
 - [ ] 預算與緊急停止：每張卡 token 上限、每日上限、`org stop`
-- [ ] 驗收：用一個真實的小任務從頭跑到尾，記錄 token 用量
+- [x] 驗收：用一個真實的小任務從頭跑到尾，記錄 token 用量（紀錄：[m1-acceptance.md](m1-acceptance.md)）
 
 ## M2：Session 與 adapter 契約
 

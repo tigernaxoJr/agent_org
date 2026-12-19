@@ -106,6 +106,11 @@ capabilities:
 - codex workspace-write 可寫系統暫存目錄，測「工作目錄外」要用家目錄下的路徑（實測）。
 - agy 無頭 `-p` 的 json 輸出在「只有工具呼叫被拒」時 `response` 可能是空字串，要看 `denied_actions`（實測）。
 - agy 的 `--sandbox` 不是寫入沙盒（實測）；不要拿它當隔離依據。
+- codex workspace-write 在 Windows 上以另一個使用者身分跑 git，會報 `detected dubious ownership`；用環境變數 `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=<worktree>` 即可（實測，0.179.0，2026-12-20）。
+- codex workspace-write 下 `.git` 唯讀：linked worktree 的 gitdir（`<repo>/.git/worktrees/<id>`）寫不進去，`git commit` 回 `Unable to create '.../index.lock': Permission denied`；`--add-dir` 加上該 gitdir 仍被拒（實測）。因此 Runner 在驗收前代為 commit 沙盒內留下的變更。
+- codex sandbox 沒有網路，也讀不到家目錄的 uv 快取：沙盒內 `uv run pytest` 若需下載依賴會失敗（實測）；驗收指令由 Runner 在沙盒外執行。
+- claude 無頭模式下 Bash 未列入 `--allowedTools` 的指令被拒（回報在 `permission_denials`）；`--tools Bash,... --allowedTools "Bash(git commit:*),..."` 只放行指定指令前綴（實測，2.1.353，2026-12-20）。
+- agy 的 outbox 檔案通道 schema 嚴格：照 `submit_result` 的樣子多寫 `outcome`、`checks`、`criteria` 欄位會整份被拒（實測，1.6.1）；prompt 與職位 soul 必須明講只有 `kind`、`summary`、`artifacts`。
 
 沙盒、工具限制、MCP 的細節與 Runner 建議：[提案 04](../../proposal/04-cli-sandbox-mcp/cli-sandbox-mcp.md)。
 

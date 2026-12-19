@@ -3,12 +3,13 @@
 import json
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from agent_org import api
 from agent_org.board import Board
@@ -17,6 +18,18 @@ _IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _SECRET = re.compile(
     r"(?i)(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.|eyJ[A-Za-z0-9]{12}|AKIA[A-Z0-9]{16})"
 )
+_PRIVATE_TEXT = re.compile(
+    r"[\w.+-]+@[\w.-]+\.[\w-]+"
+    r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    r"|(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.|eyJ[A-Za-z0-9]{12}|AKIA)[\w.-]+"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\bBearer[ \t]+\S+"
+    r"|\b(?:org(?:anization)?(?:[ _-]name)?|session[ _-]?id|config(?:uration)?[ _-]?(?:dir(?:ectory)?|path)"
+    r"|api[ _-]?key|password|(?:access[ _-]?)?token)\s*[:=]\s*[^\r\n]+"
+    r"|(?:\b[A-Z]:[/\\]|(?<![\w/])/(?:home|Users|var|etc|tmp|opt)/)[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+_CHECK_FAILURE = re.compile(r"^(test|lint) failed \(exit (-?\d+)\):.*$")
 _ENUMS = {
     "kind",
     "state",
@@ -61,6 +74,7 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
             "id kind project role_id state run_id outcome model_tier retry_count "
             "waiting_capacity capacity_reset_at dispatch_hold lease_expires_at",
         ),
+        "title": _public_text(row.get("title"), 120),
         "rejection_count": len(row.get("rejections", [])),
         "has_lesson": bool(row.get("lesson")),
     }
@@ -79,12 +93,34 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _since(value: str) -> float:
+def _public_text(value: str | None, limit: int | None = None) -> str | None:
+    if value is None:
+        return None
+    return _PRIVATE_TEXT.sub("[redacted]", value)[:limit]
+
+
+def _rejection_reason(reason: str, run: dict[str, Any]) -> str | None:
+    if run.get("exit_code") not in (None, 0) or run.get("error_kind"):
+        return "Executor failed before acceptance checks."
+    summary = []
+    for line in reason.splitlines():
+        if match := _CHECK_FAILURE.fullmatch(line):
+            summary.append(f"{match[1]} failed (exit {match[2]})")
+        elif line.startswith(("test: ", "lint: ")):
+            summary.append(f"{line.split(':', 1)[0]} could not complete")
+        elif line.lower().startswith(("fatal:", "error:")):
+            summary.append("Repository verification failed.")
+        else:
+            summary.append(line)
+    return _public_text("\n".join(summary), 500)
+
+
+def _since(value: str, tz: tzinfo | None) -> float:
     try:
         seconds = float(value)
     except ValueError:
         stamp = datetime.fromisoformat(value)
-        seconds = (stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp()
+        seconds = (stamp if stamp.tzinfo else stamp.replace(tzinfo=tz)).timestamp()
     if not math.isfinite(seconds):
         raise ValueError("since must be finite")
     return seconds
@@ -112,8 +148,25 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         )
         if history["card"] is None:
             return 404, {"error": "card not found"}
+        card = history["card"]
+        runs = {row["run_id"]: row for row in history["runs"]}
+        rejections = [
+            {
+                **_fields(row, "run_id occurred_at"),
+                "reason": _rejection_reason(row["reason"], runs.get(row["run_id"], {})),
+            }
+            for row in history["transitions"]
+            if row["from_state"] == "in_review" and row["reason"] and row["lesson"]
+        ]
         return 200, {
-            "card": _card(history["card"]),
+            "card": {
+                **_card(card),
+                "description": _public_text(card.get("description"), 2000),
+                "acceptance": [
+                    _public_text(item) for item in card.get("acceptance", [])
+                ],
+            },
+            "rejections": rejections,
             "transitions": [
                 {
                     **_fields(row, "id card_id run_id from_state to_state occurred_at"),
@@ -126,12 +179,25 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         }
     if url.path == "/providers":
         data = api.providers(store.path.parent, root=root)
+        observed = {
+            provider: [
+                public
+                for model in models
+                if (public := _fields({"model": model}, "model")["model"]) is not None
+            ]
+            for provider, models in store.observed_models().items()
+            if _fields({"provider": provider}, "provider")["provider"] is not None
+        }
         return 200, {
+            "available_models": observed,
             "profiles": [
-                _fields(
-                    row,
-                    "provider profile auth_status login_expires_at checked_at tiers",
-                )
+                {
+                    **_fields(
+                        row,
+                        "provider profile auth_status login_expires_at checked_at tiers",
+                    ),
+                    "tier_models": _fields(row["tier_models"], " ".join(row["tiers"])),
+                }
                 for row in data["profiles"]
             ],
             "buckets": [
@@ -157,8 +223,13 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
         group = args.get("group_by", ["date"])[0]
-        since = _since(args.get("since", ["0"])[0])
-        rows = api.usage(store, cast(api.UsageGroup, group), since)
+        zone = args.get("tz", [None])[0] if group == "date" else None
+        try:
+            tz = ZoneInfo(zone) if zone is not None else None
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("Unknown IANA time zone") from error
+        since = _since(args.get("since", ["0"])[0], tz if group == "date" else UTC)
+        rows = api.usage(store, cast(api.UsageGroup, group), since, tz=tz)
         return 200, {
             "group_by": group,
             "since": since,

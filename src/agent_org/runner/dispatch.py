@@ -68,8 +68,16 @@ class Runner:
         self.config = config
         self.store = Board.from_config(config)
         self.router = ProviderRouter(self.root, config, registry)
+        # A projects.yaml beside an alternate --config lets deployments keep
+        # their own (private) project paths outside the org repo.
+        beside_config = self.config_path.parent / "projects.yaml"
         self.projects = load_projects(
-            projects_path or self.root / "runner" / "projects.yaml"
+            projects_path
+            or (
+                beside_config
+                if beside_config.is_file()
+                else self.root / "runner" / "projects.yaml"
+            )
         )
         revision = git(
             self.root,
@@ -280,6 +288,13 @@ class Runner:
         update: Session | None = None
         try:
             baseline = worktree.prepare()
+            if not route.read_only:
+                # Work committed by an earlier attempt still counts on a retry, for example
+                # when only the result submission was rejected.
+                baseline = worktree.original_base(
+                    baseline,
+                    (row["base_head"] for row in self.store.runs_for_card(card_id)),
+                )
             self.store.prepare_run(card_id, run_id, baseline)
             use_mcp = Capability.MCP_STDIO in route.capabilities
             if not use_mcp:
@@ -333,6 +348,7 @@ class Runner:
                 instructions=system_prefix,
                 persistent_accounting=True,
                 read_only=route.read_only,
+                git_safe_dirs=(worktree.path,),
             )
             result, update = execute_session(
                 route,
@@ -476,6 +492,7 @@ class Runner:
                 if not run["submission"]:
                     failures.append("A read-only run must submit its result")
             else:
+                worktree.commit_pending(f"org({card_id}): {card['title']}")
                 head = worktree.verify_commit(baseline)
                 for name, command in (
                     ("test", worktree.project.test),

@@ -45,6 +45,11 @@ capabilities:
       git_commit: [Bash]
     deny_shell: [destructive_shell]
     shell_tools: [Bash]
+  # Under a write scope Bash returns only for these command prefixes (unlisted ones are denied in -p mode).
+  scoped_commands:
+    args: [--allowedTools, '{commands}']
+    git_commit: ['Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git log:*)']
+    run_tests: ['Bash(uv run pytest:*)', 'Bash(uv run ruff:*)', 'Bash(python -m pytest:*)', 'Bash(pytest:*)', 'Bash(ruff:*)']
   mcp_inline:
     strategy: json
     server: org

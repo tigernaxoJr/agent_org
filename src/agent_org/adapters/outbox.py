@@ -18,29 +18,38 @@ For new cards use {"kind":"card","card":{...}} with a complete Agent Org task
 card. The runner reads these as submissions for validation and acceptance.
 """
 
-_validator = Draft202012Validator({
-    "oneOf": [
-        {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["kind", "summary"],
-            "properties": {
-                "kind": {"const": "result"},
-                "summary": {"type": "string", "minLength": 1},
-                "artifacts": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                },
+_SCHEMAS = {
+    "result": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "summary"],
+        "properties": {
+            "kind": {"const": "result"},
+            "summary": {"type": "string", "minLength": 1},
+            "artifacts": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
             },
         },
-        {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["kind", "card"],
-            "properties": {"kind": {"const": "card"}, "card": {"type": "object"}},
-        },
-    ],
-})
+    },
+    "card": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "card"],
+        "properties": {"kind": {"const": "card"}, "card": {"type": "object"}},
+    },
+}
+_validators = {kind: Draft202012Validator(schema) for kind, schema in _SCHEMAS.items()}
+
+
+def _validate(message: Any) -> None:
+    kind = message.get("kind") if isinstance(message, dict) else None
+    if kind not in _validators:
+        raise ValueError('"kind" must be "result" or "card"')
+    # Validating against the matching schema names the offending field, unlike a oneOf.
+    error = next(iter(_validators[kind].iter_errors(message)), None)
+    if error is not None:
+        raise ValueError(error.message.split("\n")[0][:300])
 
 
 def read_outbox(workdir: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -57,7 +66,7 @@ def read_outbox(workdir: Path) -> list[tuple[Path, dict[str, Any]]]:
             raise ValueError(f"Expected a regular outbox file: {path}")
         try:
             message = json.loads(path.read_text(encoding="utf-8"))
-            _validator.validate(message)
+            _validate(message)
             if message["kind"] == "card":
                 validate_card(message["card"])
             for artifact in message.get("artifacts", []):

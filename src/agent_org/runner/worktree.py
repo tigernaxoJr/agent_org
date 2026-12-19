@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,6 +131,36 @@ class Worktree:
         ):
             raise ValueError(f"Expected checked-out branch {self.branch}")
         return git(self.path, "rev-parse", "HEAD").stdout.strip()
+
+    def original_base(self, head: str, earlier: Iterable[str | None]) -> str:
+        """Return the first earlier base that is an ancestor of ``head``, else ``head``."""
+        for base in earlier:
+            if base:
+                ancestor = git(
+                    self.path, "merge-base", "--is-ancestor", base, head, check=False
+                )
+                return base if ancestor.returncode == 0 else head
+        return head
+
+    def commit_pending(self, message: str) -> bool:
+        """Commit leftover changes on behalf of an executor that cannot write ``.git``.
+
+        Some sandboxes make the git directory read-only, so the executor can edit files
+        but not commit. The Runner records those edits on the card branch instead.
+        """
+        self._verify_link()
+        self.head()
+        status = git(self.path, "status", "--porcelain", "--untracked-files=all").stdout
+        if not any(line[3:].split("/")[0] != ".org-outbox" for line in status.splitlines()):
+            return False
+        git(self.path, "add", "-A", "--", ".", ":(exclude).org-outbox")
+        if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
+            return False
+        git(
+            self.path, "-c", "user.name=Agent Org Runner",
+            "-c", "user.email=runner@agent-org.invalid", "commit", "--quiet", "-m", message,
+        )
+        return True
 
     def verify_commit(self, base_head: str) -> str:
         self._verify_link()

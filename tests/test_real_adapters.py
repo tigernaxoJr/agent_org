@@ -91,6 +91,41 @@ def test_codex_command(process, tmp_path):
     assert not any("dangerously" in part for part in argv)
 
 
+def test_codex_keeps_shell_under_scope_with_destructive_deny(process, tmp_path):
+    calls, _ = process
+    request = RunRequest("task", tmp_path, 8, writable_root=tmp_path, git_safe_dirs=(tmp_path,))
+    codex().run_headless(
+        request, tools={"allow": ["shell", "run_tests"], "deny": ["destructive_shell"]},
+    )
+    codex().run_headless(
+        RunRequest("task", tmp_path, 8),
+        tools={"allow": ["shell"], "deny": ["destructive_shell"]},
+    )
+    scoped, unscoped = calls[0][0], calls[1][0]
+    assert "shell_tool" not in scoped
+    assert "shell_tool" in unscoped
+    env = calls[0][2]
+    assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
+    assert env["GIT_CONFIG_VALUE_0"] == tmp_path.resolve().as_posix()
+
+
+def test_claude_scoped_shell_is_limited_to_command_prefixes(process, tmp_path):
+    calls, _ = process
+    request = RunRequest("task", tmp_path, 8, writable_root=tmp_path)
+    claude().run_headless(
+        request,
+        tools={"allow": ["edit_repo", "git_commit", "run_tests", "shell"],
+               "deny": ["destructive_shell"]},
+    )
+    argv = calls[0][0]
+    assert argv[argv.index("--tools") + 1] == "Bash,Edit,Write"
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    assert "Bash(git commit:*)" in allowed and "Bash(uv run pytest:*)" in allowed
+    assert not any(pattern in ("Bash", "Bash(*)") for pattern in allowed)
+    claude().run_headless(request, tools={"allow": ["edit_repo"]})
+    assert "Bash" not in calls[1][0][calls[1][0].index("--tools") + 1]
+
+
 def test_claude_command_and_usage(process, tmp_path):
     calls, outputs = process
     outputs.extend((0, recorded("claude", name), "") for name in ("seed.jsonl", "resume.json"))
@@ -241,6 +276,9 @@ def test_read_outbox_validates_results_and_cards(tmp_path, card):
     assert [path for path, _ in read_outbox(tmp_path)] == [result_file, card_file]
     card_file.write_text(json.dumps({"kind": "card", "card": {}}))
     with pytest.raises(ValueError, match="02.json"):
+        read_outbox(tmp_path)
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "outcome": "done"}))
+    with pytest.raises(ValueError, match=r"01.json.*'outcome' was unexpected"):
         read_outbox(tmp_path)
     result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["../a"]}))
     with pytest.raises(ValueError, match="01.json"):

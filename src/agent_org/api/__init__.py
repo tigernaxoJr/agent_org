@@ -1,7 +1,7 @@
 """Shared read-only views for the CLI, MCP and future UI."""
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from time import time
 from typing import Any, Literal, cast
@@ -137,6 +137,9 @@ def providers(
                 state = "unknown"
             tiers[tier] = state
         account["tiers"] = tiers
+        account["tier_models"] = {
+            tier: model.name for tier, model in models.get(provider, {}).items()
+        }
     return {
         "profiles": data["profiles"],
         "buckets": data["provider_status"],
@@ -178,14 +181,18 @@ TOKEN_FIELDS = ("cached_input_tokens", "uncached_input_tokens", "output_tokens")
 
 
 def usage(
-    store: Board, group_by: UsageGroup = "date", since: float = 0.0
+    store: Board,
+    group_by: UsageGroup = "date",
+    since: float = 0.0,
+    *,
+    tz: tzinfo | None = None,
 ) -> list[dict[str, Any]]:
     if group_by not in USAGE_GROUPS:
         raise ValueError("group_by must be role, provider or date")
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for run in store.measured_runs(since):
         if group_by == "date":
-            key = datetime.fromtimestamp(run["claimed_at"], UTC).date().isoformat()
+            key = datetime.fromtimestamp(run["claimed_at"], tz).date().isoformat()
         else:
             key = (
                 run["role_id"] if group_by == "role" else run["provider"]

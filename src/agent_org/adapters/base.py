@@ -51,6 +51,7 @@ class RunRequest:
     instructions: str = ""
     persistent_accounting: bool = False
     read_only: bool = False
+    git_safe_dirs: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)

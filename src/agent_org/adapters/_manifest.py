@@ -106,8 +106,18 @@ class ManifestAdapter:
     def _format(parts: Sequence[str], **values: object) -> list[str]:
         return [part.format_map(values) for part in parts]
 
-    def _env(self, config_dir: Path | None) -> dict[str, str]:
+    def _env(
+        self, config_dir: Path | None, git_safe_dirs: Sequence[Path] = (),
+    ) -> dict[str, str]:
         env = os.environ.copy()
+        if git_safe_dirs:
+            # A sandboxed process may run git as another Windows user, which git rejects
+            # as dubious ownership. Trust only the named worktrees through the environment.
+            count = int(env.get("GIT_CONFIG_COUNT") or 0)
+            for index, directory in enumerate(git_safe_dirs, start=count):
+                env[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
+                env[f"GIT_CONFIG_VALUE_{index}"] = directory.resolve().as_posix()
+            env["GIT_CONFIG_COUNT"] = str(count + len(git_safe_dirs))
         if config_dir is not None:
             env[self._spec["config_dir"]["env"]] = str(config_dir.resolve())
         return env
@@ -191,10 +201,10 @@ class ManifestAdapter:
         deny = set(tools.get("deny", ())) if tools is not None else set()
         if spec["strategy"] == "shell_toggle":
             # The CLI can remove shell altogether, but has no command-level allowlist.
-            return (
-                [] if (allow - deny) & set(spec["shell_roles"]) and not deny
-                else list(spec["disable_shell"])
-            )
+            # Under a write scope the sandbox bounds the shell, so denying a destructive
+            # variant does not need to remove it. Without a scope, any deny removes it.
+            keep = (allow - deny) & set(spec["shell_roles"]) and (scoped or not deny)
+            return [] if keep else list(spec["disable_shell"])
         role_tools = spec["role_tools"]
         selected = set(spec["default"]) if tools is None else {
             native for role_tool in allow for native in role_tools.get(role_tool, ())
@@ -202,9 +212,20 @@ class ManifestAdapter:
         selected.difference_update(
             native for role_tool in deny for native in role_tools.get(role_tool, ())
         )
+        extra: list[str] = []
         if scoped or deny.intersection(spec["deny_shell"]):
             selected.difference_update(spec["shell_tools"])
-        return self._args("tool_allowlist", builtin_tools=",".join(sorted(selected)))
+            # Free shell breaks the write boundary, so only named command prefixes return.
+            table = self._spec.get("scoped_commands") or {}
+            commands = sorted({
+                pattern for role_tool in allow - deny for pattern in table.get(role_tool, ())
+            })
+            if commands:
+                selected.update(spec["shell_tools"])
+                extra = self._args("scoped_commands", commands=",".join(commands))
+        return [
+            *self._args("tool_allowlist", builtin_tools=",".join(sorted(selected))), *extra,
+        ]
 
     def _mcp_args(
         self, command: tuple[str, ...], tools: Mapping[str, Sequence[str]] | None,
@@ -424,7 +445,8 @@ class ManifestAdapter:
         try:
             argv = self._headless_command(request, instructions or request.instructions, tools)
             completed = _process.capture(
-                argv, request.cwd.resolve(), self._env(request.config_dir), request.timeout_seconds,
+                argv, request.cwd.resolve(), self._env(request.config_dir, request.git_safe_dirs),
+                request.timeout_seconds,
             )
         except (OSError, ValueError) as error:
             return RunResult(

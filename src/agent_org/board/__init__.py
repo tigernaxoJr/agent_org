@@ -723,6 +723,19 @@ class Board:
             )
             return [self._run(row) for row in rows]
 
+    def observed_models(self) -> dict[str, builtins.list[str]]:
+        """List models observed in successful runs, grouped by provider."""
+        with self._connect() as db:
+            models: dict[str, builtins.list[str]] = {}
+            for provider, model in db.execute(
+                """SELECT DISTINCT provider, model FROM runs
+                   WHERE recorded_at IS NOT NULL AND exit_code = 0 AND error_kind IS NULL
+                     AND provider IS NOT NULL AND model IS NOT NULL
+                   ORDER BY provider, model"""
+            ):
+                models.setdefault(provider, []).append(model)
+            return models
+
     def measured_runs(self, since: float) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
             return [

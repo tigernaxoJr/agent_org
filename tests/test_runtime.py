@@ -223,8 +223,17 @@ def test_observed_quota_formats():
     ) == (Quota("gemini-weekly", 0, cutoff),)
 
 
-def test_loopback_api_and_public_payloads(tmp_path, card):
+def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
     private = "person@example.test org name token ghp_secret"
+    title = "標" * 140
+    description = "說" * 2100
+    acceptance = ["結果通過", "Contact person@example.test"]
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    (runner / "providers.yaml").write_text(
+        "tiers: [high, medium, low]\nproviders: {codex: {tiers: {medium: {model: configured-model}}}}\n",
+        encoding="utf-8",
+    )
     roles = tmp_path / "roles"
     roles.mkdir()
     (roles / "registry.yaml").write_text(
@@ -246,13 +255,19 @@ def test_loopback_api_and_public_payloads(tmp_path, card):
     runtime = RuntimeState(tmp_path)
     runtime.auth("codex", "default", Path(private), True)
     runtime.quota("codex", "default", (Quota("5h", 0.25),), source="probe", low_at=0.2)
-    store.create_card({**card, "title": private})
+    store.create_card(
+        {**card, "title": title, "description": description, "acceptance": acceptance}
+    )
+    stamp = datetime(2026, 12, 19, 20, tzinfo=UTC).timestamp()
+    monkeypatch.setattr("agent_org.board.time", lambda: stamp)
     claimed = store.claim(card["id"], provider="codex", lease_seconds=30)
     store.submit_result(card["id"], claimed["run_id"], {"summary": private})
     store.record_run(
         claimed["run_id"],
         RunLog(
             provider="codex",
+            model="observed-model",
+            exit_code=0,
             artifact_path=private,
             session_id=private,
             cached_input_tokens=8,
@@ -260,17 +275,39 @@ def test_loopback_api_and_public_payloads(tmp_path, card):
             output_tokens=3,
         ),
     )
+    run_id = claimed["run_id"]
+    store.complete(card["id"], run_id)
+    reason = "R" * 510
+    lesson = {
+        "summary": private,
+        "applies_to": {"paths": [], "labels": []},
+        "source_card": card["id"],
+    }
+    store.reject(card["id"], run_id, reason=reason, lesson=lesson)
+    retry = store.claim(card["id"], provider="codex", lease_seconds=30)
+    store.record_run(retry["run_id"], RunLog(provider="codex", exit_code=0))
+    store.complete(card["id"], retry["run_id"])
+    store.reject(
+        card["id"],
+        retry["run_id"],
+        reason="test failed (exit 1): unfiltered-output",
+        lesson=lesson,
+    )
     with server(store, tmp_path, 0) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
             conn = HTTPConnection("127.0.0.1", http.server_port, timeout=5)
+            payloads = {}
             for path in (
                 "/board",
                 f"/card_history/{card['id']}",
                 "/providers",
                 "/roles",
                 "/usage?group_by=role&since=2000-01-01",
+                "/usage?group_by=date&tz=Asia%2FTaipei&since=2026-12-20",
+                "/usage?group_by=date&tz=UTC",
+                "/usage?group_by=date",
             ):
                 conn.request("GET", path)
                 response = conn.getresponse()
@@ -285,13 +322,44 @@ def test_loopback_api_and_public_payloads(tmp_path, card):
                         "config_dir",
                         "artifact_path",
                         "session_id",
+                        "unfiltered-output",
                     )
                 )
-            data = json.loads(body)
+                payloads[path] = json.loads(body)
+            assert payloads["/board"]["cards"]["queued"][0]["title"] == title[:120]
+            history = payloads[f"/card_history/{card['id']}"]
+            assert history["card"]["title"] == title[:120]
+            assert history["card"]["description"] == description[:2000]
+            assert history["card"]["acceptance"] == ["結果通過", "Contact [redacted]"]
+            assert [entry["reason"] for entry in history["rejections"]] == [
+                reason[:500],
+                "test failed (exit 1)",
+            ]
+            providers = payloads["/providers"]
+            assert providers["profiles"][0]["tier_models"] == {
+                "medium": "configured-model"
+            }
+            assert providers["available_models"] == {"codex": ["observed-model"]}
+            data = payloads["/usage?group_by=role&since=2000-01-01"]
             assert data["rows"][0]["cache_hit_rate"] == pytest.approx(0.8)
+            assert (
+                payloads["/usage?group_by=date&tz=Asia%2FTaipei&since=2026-12-20"][
+                    "rows"
+                ][0]["group"]
+                == "2026-12-20"
+            )
+            assert (
+                payloads["/usage?group_by=date&tz=UTC"]["rows"][0]["group"]
+                == "2026-12-19"
+            )
+            assert (
+                payloads["/usage?group_by=date"]["rows"][0]["group"]
+                == datetime.fromtimestamp(stamp).date().isoformat()
+            )
             for path, status in (
                 ("/card_history/unknown", 404),
                 ("/usage?since=NaN", 400),
+                ("/usage?group_by=date&tz=Invalid%2FZone", 400),
             ):
                 conn.request("GET", path)
                 response = conn.getresponse()

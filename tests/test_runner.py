@@ -134,6 +134,9 @@ def org_repo(tmp_path):
 
 
 class CommitAdapter(FakeAdapter):
+    commit = True
+    seen_safe_dirs = ()
+
     def __init__(self, *, passing, count=1):
         super().__init__(
             [
@@ -154,8 +157,10 @@ class CommitAdapter(FakeAdapter):
         text = "pass" if self.passing else "fail"
         with path.open("a", encoding="utf-8") as file:
             file.write(f"{text}\n")
-        git(request.cwd, "add", "source.txt")
-        git(request.cwd, "commit", "-m", "Fixture task")
+        self.seen_safe_dirs = request.git_safe_dirs
+        if self.commit:
+            git(request.cwd, "add", "source.txt")
+            git(request.cwd, "commit", "-m", "Fixture task")
         return result
 
 
@@ -495,6 +500,64 @@ def test_rejection_then_block_preserves_branch(org_repo, card):
     assert runner.store.get(card["id"])["state"] == "blocked"
     assert not worktree.exists()
     assert git(target, "show", f"org/{card['id']}:source.txt").stdout.count("fail") == 2
+
+
+def test_runner_commits_leftover_edits_for_sandboxed_executor(org_repo, card):
+    _, target = org_repo
+    adapter = CommitAdapter(passing=True)
+    adapter.commit = False
+    runner = _runner(org_repo, adapter)
+    runner.store.create_card(card)
+    runner.run_once()
+    branch = f"org/{card['id']}"
+    assert runner.store.get(card["id"])["rejections"] == []
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert adapter.seen_safe_dirs == (runner.config.runtime_root / "worktrees" / card["id"],)
+    assert git(target, "show", f"{branch}:source.txt").stdout.count("pass") == 1
+    assert git(target, "log", "-1", "--format=%s", branch).stdout.strip() == (
+        f"org({card['id']}): {card['title']}"
+    )
+
+
+def test_projects_file_beside_config_is_used(org_repo):
+    root, _ = org_repo
+    external = root.parent / "external"
+    external.mkdir()
+    (external / "projects.yaml").write_text(
+        (root / "runner" / "projects.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (root / "runner" / "projects.yaml").unlink()
+    config = RunnerConfig(root.parent / "runtime", Limits(100, 100, max_concurrency=1))
+    runner = Runner(root, external / "config.yaml", config, AdapterRegistry())
+    assert runner.projects["billing-service"].default_branch == "main"
+
+
+def test_retry_counts_commits_from_an_earlier_attempt(org_repo, card):
+    class Flaky(CommitAdapter):
+        def run_headless(self, request, *, tools=None):
+            if self.calls:
+                return RunResult(0, "nothing left to do", usage=Usage(1, 1, 1))
+            result = super().run_headless(request, tools=tools)
+            return RunResult(1, result.stdout, stderr="submission lost", error=RunError.OTHER)
+
+    adapter = Flaky(passing=True, count=2)
+    adapter.calls = 0
+    original = adapter.run_headless
+
+    def counted(request, *, tools=None):
+        try:
+            return original(request, tools=tools)
+        finally:
+            adapter.calls += 1
+
+    adapter.run_headless = counted
+    runner = _runner(org_repo, adapter, max_retries=3)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "queued"
+    runner.run_once()
+    final = runner.store.get(card["id"])
+    assert final["state"] == "done", final["rejections"]
 
 
 def test_no_new_commit_is_rejected(org_repo, card):
