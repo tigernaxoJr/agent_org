@@ -9,7 +9,7 @@
 - **職位的 cwd 一律在 runtime 目錄**：每次執行使用 `<runtime_root>/runs/<run_id>/`；寫入類任務使用 `<runtime_root>/worktrees/` 下目標 repo 的 worktree。**不在 org repo 內**，原因：
   - `roles/<職位>/` 是職位定義，不是工作目錄；職位不得讀寫自己的定義。
   - 有些 CLI 會從 git 根目錄往下自動收集說明檔（例如 codex 讀 `AGENTS.md`）。cwd 在 org repo 內，就會把開發用的說明混進職位上下文。
-- **上下文一律由 Runner 組裝**：Runner 依職位包（soul、skills、role.yaml）與卡片組出 prompt，不依賴 CLI 自動載入任何說明檔，讓不同供應商看到的上下文一致。
+- **上下文一律由 Runner 組裝**：Runner 依職位包（soul、role.yaml、`skills:` 清單分層載入的 skill）與卡片組出 prompt，不依賴 CLI 自動載入任何說明檔，讓不同供應商看到的上下文一致。
   - 軟體職位需要的目標 repo 說明（例如目標 repo 的 `AGENTS.md`）也由 Runner 明確放進固定前綴。
   - 若 CLI 仍會自動載入同一份檔案，adapter 要關閉自動載入，以免重複（關閉方式待驗證）。
 - **CLI 會變**：具體指令只寫在 adapter；Runner 偵測 CLI 版本變更並跑契約測試，能力失效時降級而不中斷（見 [cli-adapters.md](cli-adapters.md)）。

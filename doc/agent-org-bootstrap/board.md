@@ -2,15 +2,15 @@
 
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
-卡片契約（`board/schema/task.schema.json`）在 org repo；卡片狀態在 runtime 目錄的 `<runtime_root>/board/tasks/`（見 [repo-structure.md](repo-structure.md)）。
+卡片契約（`schemas/task.schema.json`）在 org repo；卡片狀態存在 runtime 目錄的 SQLite `<runtime_root>/board.db`，職位只能透過看板 MCP 工具寫入（見 [repo-structure.md](repo-structure.md)）。
 
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
-- **打回機制**：驗證或審查失敗 → `changes_requested`（附具體錯誤摘要）；同一任務打回超過上限（預設 3 次）→ `blocked`（交人類介入）。
+- **打回機制**：驗證或審查失敗 → 卡片回到 `queued`，`retry_count` 加一，並附上具體的失敗摘要（`rejections`）；`retry_count` 超過上限（預設 3 次）→ `blocked`（交人類介入）。沒有獨立的「被打回」狀態。
 - **觸發模式**：
-  - 主力：事件觸發（卡片進入 `queued` / `changes_requested` 時喚醒 Runner）。
+  - 主力：事件觸發（卡片進入 `queued` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
 - **卡片與 session**：卡片不記錄 session id，只可帶 `lane_id`（所屬工作線，由 orchestrator 指定，可省略）。見 [session.md](session.md)。
-- **不計打回的退回**：未登入、額度用完、session 忙碌時，卡片回到 `queued`，不算打回（見 [providers.md](providers.md#錯誤處理)）。沒有可用的 provider 時，卡片標上 `waiting_capacity` 與最早的重置時間。
+- **不計打回的退回**：未登入、額度用完、session 忙碌時，卡片回到 `queued`，`retry_count` 不加一（見 [providers.md](providers.md#錯誤處理)）。沒有可用的 provider 時，卡片標上 `waiting_capacity` 與最早的重置時間。
 
 ## 卡片欄位
 
@@ -28,10 +28,11 @@ context:                          # orchestrator 開卡時寫入（見 retrieval
   related_cards: [T-0098]
   lessons:
     - {id: L-0042, summary: "付款重試必須帶冪等鍵"}
-# 以下由 Runner 在完成或轉 blocked 時補齊
-outcome: done                     # done | blocked
-rejections:
+# 以下由 Runner 維護
+retry_count: 1                    # 被打回的次數
+rejections:                       # 每次打回的失敗摘要
   - "未處理冪等鍵重複的情況"
+outcome: done                     # done | blocked；完成或轉 blocked 時補齊
 ```
 
 審查結果被打回時必須附上 `lesson`（一兩句「下次要注意什麼」，見 [retrieval.md](retrieval.md)）：

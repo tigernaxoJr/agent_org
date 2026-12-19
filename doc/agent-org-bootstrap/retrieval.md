@@ -29,7 +29,7 @@
 
 卡片與審查結果帶上結構化欄位（欄位定義見 [board.md](board.md#卡片欄位)）：
 
-- 卡片：`project`、`labels`、`outcome`、`rejections`（完成或轉 `blocked` 時由 Runner 補齊）。
+- 卡片：`project`、`labels`（開卡時填）；`retry_count`、`rejections`、`outcome`（由 Runner 維護）。
 - 審查結果：`lesson`，被打回時必填。由審查者撰寫一兩句話，寫「下次要注意什麼」，不是這次錯在哪一行。
 
 ## 索引（Phase 2）

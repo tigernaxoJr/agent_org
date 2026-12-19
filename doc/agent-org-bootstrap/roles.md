@@ -4,20 +4,47 @@
 
 ## 種子職位
 
+Phase 1 只有一個種子職位：orchestrator。
+
 ### orchestrator（調度 AI）
 
 - **定位**：人類唯一對話窗口。負責拆解目標、查 `roles/registry.yaml`、建立看板任務卡、設定驗收標準。
 - **開卡時**：檢索相關歷史與教訓寫進卡片（[retrieval.md](retrieval.md)）；只寫需要的模型等級，不指定實際模型（[providers.md](providers.md)）。
-- **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更。
-- **缺職位處理**：產出 `role_request` 卡片給 `role-architect`；待新職位通過 Schema 檢核與核准後再派工。
+- **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更，不得寫入 `roles/**`。
+- **缺職位處理**：產出 `role_request` 卡片，寫明缺口（需要什麼能力、什麼工具、為什麼現有職位不夠），交給人處理。
 
-### role-architect（職位設計 AI）
+## 職位設計
 
-- **定位**：根據 `role_request` 產生標準化職位包（`role.yaml`、`soul.md`、`skills/` symlinks）。
+- **Phase 1 由人設計**：你搭配開發用的 agent，依 `org-skills/role-design/SKILL.md` 的原則產生職位包（`role.yaml`、`soul.md`）。
+- **之後自動化**：設立 role-architect 職位時，它載入同一份 `role-design` skill 接手，不必重寫原則。
 - **規則**：
-  1. 先比對 `registry.yaml` 是否可透過新增 Skill 擴充既有職位，避免重複造輪子。
-  2. 新職位必須通過 `roles/role-architect/schemas/role.schema.json` 驗證。
-  3. 初期狀態預設為 `draft`，經人類核准後才轉為 `active` 可被派工。
+  1. 先比對 `registry.yaml`，能透過新增 skill 擴充既有職位，就不新增職位。
+  2. 新職位必須通過 `schemas/role.schema.json` 驗證。
+  3. 初始狀態為 `draft`，經人類核准後才轉為 `active` 可被派工。
+
+`role-design` skill 的原則摘要：
+
+1. 新增職位前先問四題，至少一題答「是」才新增：權限不同？需要獨立驗證？上下文差異大到會互相污染？節奏或模型不同？
+2. 能用腳本做的事，不設職位。
+3. 用輸入輸出定義職位：接哪種卡、產出什麼 artifact、怎樣才算完成。
+4. 上下文要有預算：soul 要短；常駐 skill 只放每次都用得到的。
+5. 權限給到最小；任何職位都不能改自己的定義。
+6. 每個職位有預設模型等級與允許的 CLI；改版就升版本號。
+
+## Skill 載入
+
+職位不用捷徑（symlink）引用共用 skill。`role.yaml` 的 `skills:` 清單就是該職位能用的 skill 允許清單，由 Runner 分層載入：
+
+| 層 | 內容 | 位置 | 時機 |
+|---|---|---|---|
+| 目錄 | 每個 skill 的名稱與一行說明（取自 `SKILL.md` 開頭的 `name`、`description`） | 固定前綴 | 每次 |
+| 常駐 | 標 `preload: true` 的 skill 全文 | 固定前綴 | 每次 |
+| 完整內容 | 其他 skill 的 `SKILL.md` 全文 | 對話中 | 職位呼叫 `get_skill(名稱)` 時 |
+| 附屬檔案 | skill 內的範例、參考資料、腳本 | 對話中 | `SKILL.md` 提到、真的要用時 |
+
+- `get_skill` 由看板 MCP 提供，不在該職位 `skills:` 清單內的一律拒絕。
+- 取用了哪些 skill、哪個版本，記進 run log。
+- `SKILL.md` 採通用格式（開頭有 `name` 與 `description`），將來若改用 CLI 內建的 skill 功能也不必重寫。
 
 ## role.yaml 最小欄位規格
 
@@ -32,19 +59,21 @@ capabilities:
   - acceptance-criteria
 routing:                        # 見 providers.md
   model_tier: medium            # 預設等級：high | medium | low
-  allowed_cli: [claude, codex]  # 允許的 provider
-  preferred_cli: claude
-  fallback_cli: codex
+  allowed_cli: [codex, claude, agy]
+  preferred_cli: codex
+  fallback_cli: claude
   timeout_seconds: 600
 tools:
   allow:
     - read_repo
     - write_task_card
+    - get_skill                 # 取 skill 全文（見上方 Skill 載入）
     - get_capacity              # 額度摘要（providers.md）
     - search_history            # 檢索工具（retrieval.md）
     - search_lessons
   deny:
     - destructive_shell
+    - write_roles               # 不得寫入 roles/**
 context_budget:
   max_input_files: 20
 session:                        # 見 session.md
@@ -53,8 +82,8 @@ session:                        # 見 session.md
   auto_compact_tokens: 150000   # 自動壓縮門檻（約模型視窗的 1/3）
   rotate_after_compactions: 2   # 壓縮 N 次後輪替為新 session
 skills:
-  - org-skills/git-workflow
-  - org-skills/verification-gate
+  - {path: org-skills/git-workflow, preload: true}
+  - {path: org-skills/verification-gate}
 ```
 
 `session` 區塊的語意見 [session.md](session.md)。

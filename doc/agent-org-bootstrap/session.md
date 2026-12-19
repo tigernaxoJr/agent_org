@@ -18,7 +18,7 @@
 
 - 能 resume 的條件（三者皆成立）：session 表的 key 命中、距上次使用 < `max_idle_seconds`、session lease 未被佔用。否則開新 session（有交接摘要就從摘要開始）。
 - 超過快取 TTL 的 resume 會全價重讀整段歷史，可能比新 session 更貴，所以 `max_idle_seconds` 不可省略。
-- 不論是否重用，Runner 組 prompt 時一律採「固定前綴（soul.md → skills → 架構地圖）＋ 變動後綴（任務卡 → 上下文 → 打回摘要）」，讓新 session 也能命中前綴快取。
+- 不論是否重用，Runner 組 prompt 時一律採「固定前綴（soul.md → skill 目錄與常駐 skill → 架構地圖，見 [roles.md](roles.md#skill-載入)）＋ 變動後綴（任務卡 → 上下文 → 打回摘要）」，讓新 session 也能命中前綴快取。
 
 ## Session 表
 
