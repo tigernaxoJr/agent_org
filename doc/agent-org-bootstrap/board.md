@@ -2,6 +2,8 @@
 
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
+卡片契約（`board/schema/task.schema.json`）在 org repo；卡片狀態在 runtime 目錄的 `<runtime_root>/board/tasks/`（見 [repo-structure.md](repo-structure.md)）。
+
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
 - **打回機制**：驗證或審查失敗 → `changes_requested`（附具體錯誤摘要）；同一任務打回超過上限（預設 3 次）→ `blocked`（交人類介入）。
 - **觸發模式**：

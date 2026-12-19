@@ -22,7 +22,7 @@
 
 ## Session 表
 
-位於 `runner/state.db`，是 Runner 私有的快取，不屬於看板。
+位於 runtime 目錄的 `<runtime_root>/state.db`（見 [repo-structure.md](repo-structure.md)），是 Runner 私有的快取，不屬於看板。
 
 - 任務卡**不記錄** session id；卡片只帶 `lane_id`（業務語意，可省略）。session id 綁定 provider、會失效，只有 Runner 需要知道。
 - Key：`role_id`、`role_version`、`provider`、`model`、`lane_id`，五者相同才可重用。task 級重用以 `task:<card_id>` 當作 `lane_id`。

@@ -241,6 +241,9 @@ retry_count: 0
 - 更高併發（> 3）、長時間執行，以及執行期間遇到 OAuth token 刷新時，共用設定目錄是否仍然安全。
 - ~~`codex exec fork` 與 claude `--fork-session` 的行為與快取命中情形~~ → 已驗證，見附錄 A.5。
 - codex fork 首輪未命中快取的原因（快取路由或其他因素），以及母 session 多長時 fork 不再划算的損益平衡點。
+- 各 CLI 關閉自動載入專案說明檔的方式（codex 可能是 `project_doc_max_bytes`，未實測）。職位 cwd 在 runtime 目錄時用不到，作為保險。
+- 各 CLI 在**互動模式**下接受指示的方式：自動讀取的說明檔名、系統提示參數、第一則訊息（見 `doc/agent-org-bootstrap/runner.md` 對人入口）。
+- compact 之後，CLI 是否會重新讀取它自動載入的說明檔（決定對人入口預設交付方式是否成立）。
 
 ## 附錄 A.4：同 provider 平行執行、共用設定目錄
 

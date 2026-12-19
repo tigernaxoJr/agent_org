@@ -13,10 +13,10 @@
 
 | 組成 | 一句話 | 細節 |
 |---|---|---|
-| 目錄結構 | `org-skills/`、`roles/`、`board/`、`runner/` 四大塊 | [repo-structure.md](repo-structure.md) |
+| 目錄結構 | org repo 放定義（`org-skills/`、`roles/`、`board/schema/`、`runner/`）；runtime 目錄放狀態（卡片、session 表、run、worktree），在 repo 外 | [repo-structure.md](repo-structure.md) |
 | 職位 | 種子職位 orchestrator（唯一對人窗口）與 role-architect（產生職位包）；`role.yaml` 規格 | [roles.md](roles.md) |
 | 看板 | `queued → claimed → in_review → done`，打回超限轉 `blocked`；每次執行留下追溯紀錄 | [board.md](board.md) |
-| Runner | 無頭、非互動、併發守門、憑證與工作區隔離 | [runner.md](runner.md) |
+| Runner | 無頭、非互動、併發守門、憑證與工作區隔離；職位 cwd 在 runtime 目錄、上下文由 Runner 組裝；對人入口 | [runner.md](runner.md) |
 | Session | task 級重用、session lease、自動壓縮與輪替、fork | [session.md](session.md) |
 
 ## Phase 1（MVP）
@@ -27,5 +27,5 @@
 2. 建立 `org-skills/` 的 `git-workflow`、`verification-gate`。
 3. 建立 `roles/registry.yaml` 與兩個種子職位的 `role.yaml`、`soul.md`、symlinks。
 4. 建立 `role.schema.json`、`task.schema.json` 與一支離線校驗腳本。
-5. 產出 `runner/config.yaml` 範本與 `README.md`。
+5. 產出 `runner/config.yaml` 範本（含 runtime 目錄路徑）與 `README.md`。
 6. 建立 Runner 的 session 表，實作 task 級重用、session lease、codex 自動壓縮參數與 token 計量；lane 級重用與 fork 依量測再開啟。
