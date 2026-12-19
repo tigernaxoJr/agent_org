@@ -1,0 +1,221 @@
+// 用量：依職位、provider、日期統計 token 與快取命中率。
+
+import { get } from "../lib/api.js";
+import { cls, empty, h } from "../lib/dom.js";
+import { cacheRate, compact, num, pct, totalTokens } from "../lib/format.js";
+import { pageHead, section, segmented, stat } from "../lib/ui.js";
+
+const GROUPS = [
+  ["date", "日期"],
+  ["role", "職位"],
+  ["provider", "Provider"],
+];
+const RANGES = [
+  ["7", "7 天"],
+  ["30", "30 天"],
+  ["90", "90 天"],
+  ["all", "全部"],
+];
+const SERIES = [
+  ["cached_input_tokens", "cached", "快取輸入"],
+  ["uncached_input_tokens", "uncached", "未快取輸入"],
+  ["output_tokens", "output", "輸出"],
+];
+
+function options(route) {
+  const group = route.query.get("group");
+  const range = route.query.get("range");
+  return {
+    group: GROUPS.some(([k]) => k === group) ? group : "date",
+    range: RANGES.some(([k]) => k === range) ? range : "30",
+  };
+}
+
+function isoDay(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function sinceDay(range) {
+  if (range === "all") return null;
+  const day = new Date();
+  day.setUTCHours(0, 0, 0, 0);
+  day.setUTCDate(day.getUTCDate() - Number(range) + 1);
+  return isoDay(day);
+}
+
+function tip(row) {
+  const total = totalTokens(row);
+  return [
+    row.group,
+    `合計 ${num(total)} tokens · ${row.runs} 次執行`,
+    ...SERIES.map(([key, , text]) => `${text} ${num(row[key])}`),
+    `快取命中率 ${pct(row.cache_hit_rate)}`,
+  ].join("\n");
+}
+
+function stack(row, scale, vertical) {
+  const total = totalTokens(row) ?? 0;
+  const size = scale ? (total / scale) * 100 : 0;
+  return h(
+    "div",
+    { class: cls("stack", total === 0 && "is-zero"), style: { [vertical ? "height" : "width"]: `${size}%` } },
+    ...SERIES.filter(([key]) => row[key]).map(([key, slug]) => h("span", { class: `tok-${slug}`, style: { "flex-grow": row[key] } })),
+  );
+}
+
+function niceMax(value) {
+  if (!value) return 1;
+  const power = 10 ** Math.floor(Math.log10(value));
+  const step = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((s) => s * power >= value);
+  return step * power;
+}
+
+function legend() {
+  return h("div", { class: "legend" }, ...SERIES.map(([, slug, text]) => h("span", null, h("i", { class: `sw tok-${slug}` }), text)));
+}
+
+function dateChart(rows, range) {
+  const byDay = new Map(rows.map((r) => [r.group, r]));
+  let days = rows.map((r) => r.group);
+  if (range !== "all") {
+    days = [];
+    const start = new Date(`${sinceDay(range)}T00:00:00Z`);
+    for (let i = 0; i < Number(range); i += 1) {
+      const day = new Date(start);
+      day.setUTCDate(start.getUTCDate() + i);
+      days.push(isoDay(day));
+    }
+  }
+  const data = days.map((day) => byDay.get(day) ?? { group: day, runs: 0 });
+  const max = niceMax(Math.max(0, ...data.map((r) => totalTokens(r) ?? 0)));
+  const every = Math.ceil(data.length / 10);
+  return h(
+    "div",
+    { class: "vchart" },
+    h(
+      "div",
+      { class: "vchart-plot" },
+      h("div", { class: "vchart-grid" }, ...[1, 0.5, 0].map((f) => h("div", { class: "gridline" }, h("span", null, compact(max * f))))),
+      h(
+        "div",
+        { class: "vchart-bars" },
+        ...data.map((row) => h("div", { class: "vbar", "data-tip": row.runs ? tip(row) : `${row.group}\n沒有執行`, tabindex: 0 }, stack(row, max, true))),
+      ),
+    ),
+    h(
+      "div",
+      { class: "vchart-x" },
+      ...data.map((row, i) => h("span", null, i % every === 0 || i === data.length - 1 ? row.group.slice(5).replace("-", "/") : "")),
+    ),
+  );
+}
+
+function barList(rows) {
+  const sorted = [...rows].sort((a, b) => (totalTokens(b) ?? 0) - (totalTokens(a) ?? 0));
+  const max = Math.max(0, ...sorted.map((r) => totalTokens(r) ?? 0));
+  return h(
+    "div",
+    { class: "hbars" },
+    ...sorted.map((row) =>
+      h(
+        "div",
+        { class: "hbar", "data-tip": tip(row), tabindex: 0 },
+        h("div", { class: "hbar-label" }, row.group),
+        h("div", { class: "hbar-track" }, stack(row, max, false)),
+        h("div", { class: "hbar-value" }, compact(totalTokens(row))),
+      ),
+    ),
+  );
+}
+
+function table(rows, group) {
+  const name = GROUPS.find(([k]) => k === group)[1];
+  const sorted = group === "date" ? [...rows].reverse() : [...rows].sort((a, b) => (totalTokens(b) ?? 0) - (totalTokens(a) ?? 0));
+  return h(
+    "div",
+    { class: "panel table-wrap" },
+    h(
+      "table",
+      { class: "table" },
+      h("thead", null, h("tr", null, h("th", null, name), h("th", { class: "num" }, "執行"), h("th", { class: "num hide-sm" }, "快取輸入"), h("th", { class: "num hide-sm" }, "未快取輸入"), h("th", { class: "num hide-sm" }, "輸出"), h("th", { class: "num" }, "合計"), h("th", { class: "rate-col" }, "快取命中率"))),
+      h(
+        "tbody",
+        null,
+        ...sorted.map((row) => {
+          const unmeasured = Math.max(0, row.runs - Math.min(...Object.values(row.measured_runs ?? { x: row.runs })));
+          return h(
+            "tr",
+            null,
+            h("td", null, h("span", { class: group === "date" ? "mono" : "" }, row.group)),
+            h("td", { class: "num" }, String(row.runs), unmeasured ? h("span", { class: "muted small", "data-tip": `${unmeasured} 次執行沒有完整的用量回報` }, ` (${unmeasured}?)`) : null),
+            h("td", { class: "num hide-sm" }, num(row.cached_input_tokens)),
+            h("td", { class: "num hide-sm" }, num(row.uncached_input_tokens)),
+            h("td", { class: "num hide-sm" }, num(row.output_tokens)),
+            h("td", { class: "num strong" }, num(totalTokens(row))),
+            h(
+              "td",
+              { class: "rate-col" },
+              h("div", { class: "rate" }, h("div", { class: "rate-track" }, row.cache_hit_rate != null ? h("span", { style: { width: `${row.cache_hit_rate * 100}%` } }) : null), h("span", { class: "rate-value" }, pct(row.cache_hit_rate))),
+            ),
+          );
+        }),
+      ),
+    ),
+  );
+}
+
+export default {
+  title: () => "用量",
+  async load(route) {
+    const { group, range } = options(route);
+    const since = sinceDay(range);
+    const data = await get(`/usage?group_by=${group}${since ? `&since=${since}` : ""}`);
+    return { ...data, range };
+  },
+  mount(root, route) {
+    const controls = h("div", { class: "controls" });
+    const body = h("div", { class: "page-body" });
+    let current = options(route);
+    const go = (next) => (location.hash = `#/usage?group=${next.group}&range=${next.range}`);
+    const drawControls = () =>
+      controls.replaceChildren(
+        segmented("分組方式", GROUPS, current.group, (group) => go({ ...current, group })),
+        segmented("時間範圍", RANGES, current.range, (range) => go({ ...current, range })),
+      );
+    drawControls();
+    root.append(pageHead("用量", "token 用量與快取命中率。快取命中率 = 快取輸入 ÷（快取輸入 + 未快取輸入）。"), controls, body);
+    const update = (data) => {
+      const rows = data.rows ?? [];
+      const rangeText = RANGES.find(([k]) => k === data.range)?.[1];
+      if (!rows.length) {
+        body.replaceChildren(h("div", { class: "panel" }, empty("usage", data.range === "all" ? "還沒有已記錄用量的執行" : `最近 ${rangeText}沒有已記錄用量的執行`, "Runner 記錄每次執行的 token 用量後，這裡會出現統計。")));
+        return;
+      }
+      const totals = { runs: 0 };
+      for (const row of rows) {
+        totals.runs += row.runs;
+        for (const [key] of SERIES) if (row[key] != null) totals[key] = (totals[key] ?? 0) + row[key];
+      }
+      const input = (totals.cached_input_tokens ?? 0) + (totals.uncached_input_tokens ?? 0);
+      const groupName = GROUPS.find(([k]) => k === data.group_by)?.[1] ?? "";
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "stats" },
+          stat("合計 tokens", compact(totalTokens(totals)), `${num(totalTokens(totals))} tokens`),
+          stat("輸入", compact(input), `其中快取 ${compact(totals.cached_input_tokens)}`),
+          stat("輸出", compact(totals.output_tokens)),
+          stat("快取命中率", pct(cacheRate(totals), 1), "全部輸入加權"),
+          stat("執行次數", num(totals.runs)),
+        ),
+        section(`依${groupName}`, data.group_by === "date" ? h("div", { class: "legend-row" }, h("span", { class: "muted" }, "日期以 UTC 計"), legend()) : legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
+        section("明細", rangeText === "全部" ? "全部期間" : `最近 ${rangeText}`, table(rows, data.group_by)),
+      );
+    };
+    update.route = (next) => {
+      current = options(next);
+      drawControls();
+    };
+    return update;
+  },
+};

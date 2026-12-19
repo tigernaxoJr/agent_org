@@ -1,0 +1,168 @@
+// 數字、時間與代碼的顯示用文字。
+
+const integer = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 0 });
+
+export const STATES = ["queued", "claimed", "in_review", "done", "blocked"];
+
+export const STATE_LABEL = {
+  queued: "待領取",
+  claimed: "執行中",
+  in_review: "驗收中",
+  done: "完成",
+  blocked: "已封鎖",
+};
+
+export const HOLD_LABEL = {
+  card_token_budget: "已達單卡 token 上限",
+  daily_token_budget: "已達每日 token 上限",
+};
+
+export const ERROR_LABEL = {
+  auth: "登入失效",
+  quota: "額度不足",
+  session_busy: "session 忙碌",
+  other: "執行失敗",
+};
+
+export const AUTH_LABEL = { ok: "已登入", expired: "登入過期", unknown: "狀態未知" };
+
+export const BUCKET_LABEL = { ok: "充足", low: "偏低", exhausted: "已用盡", unknown: "未知" };
+
+export const TIER_LABEL = { high: "高", medium: "中", low: "低" };
+
+export const TIER_STATE_LABEL = { available: "可用", unavailable: "不可用", unknown: "未知" };
+
+export const CAPABILITY_LABEL = {
+  version: "CLI 版本",
+  run_headless: "無頭執行",
+  set_cwd: "指定工作目錄",
+  resume: "續接 session",
+  fork: "分岔 session",
+  concurrent_writer_guard: "並行寫入保護",
+  auto_compact_threshold: "自動壓縮門檻",
+  usage_per_call: "每次用量回報",
+  quota_snapshot: "額度快照",
+  auth_status: "登入狀態查詢",
+  login: "登入",
+  config_dir: "獨立設定目錄",
+  list_models: "列出模型",
+  system_instructions: "系統指示",
+  error_signatures: "錯誤辨識",
+  mcp_stdio: "MCP（stdio）",
+  workspace_write_sandbox: "工作區寫入沙箱",
+  read_only: "唯讀模式",
+};
+
+export function label(map, value, fallback = "—") {
+  if (value == null || value === "") return fallback;
+  return map[value] ?? value;
+}
+
+export function num(value) {
+  return value == null ? "—" : integer.format(value);
+}
+
+export function compact(value) {
+  if (value == null) return "—";
+  const abs = Math.abs(value);
+  if (abs >= 1e9) return `${trim(value / 1e9)}B`;
+  if (abs >= 1e6) return `${trim(value / 1e6)}M`;
+  if (abs >= 1e3) return `${trim(value / 1e3)}k`;
+  return integer.format(value);
+}
+
+function trim(value) {
+  return value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1).replace(/\.0$/, "") : value.toFixed(2).replace(/\.?0+$/, "");
+}
+
+export function pct(fraction, digits = 0) {
+  return fraction == null ? "—" : `${(fraction * 100).toFixed(digits)}%`;
+}
+
+export function duration(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${String(s % 60).padStart(2, "0")} 秒`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) return `${hr} 小時 ${String(m % 60).padStart(2, "0")} 分`;
+  return `${Math.floor(hr / 24)} 天 ${hr % 24} 小時`;
+}
+
+export function shortDuration(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) return `${hr}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+export function relative(ts, now = Date.now() / 1000) {
+  if (ts == null) return "—";
+  const delta = ts - now;
+  const abs = Math.abs(delta);
+  let text;
+  if (abs < 45) return delta < 0 ? "剛剛" : "即將";
+  if (abs < 3600) text = `${Math.round(abs / 60)} 分鐘`;
+  else if (abs < 86400) {
+    const hr = Math.floor(abs / 3600);
+    const m = Math.round((abs % 3600) / 60);
+    text = m && hr < 10 ? `${hr} 小時 ${m} 分` : `${hr} 小時`;
+  } else text = `${Math.round(abs / 86400)} 天`;
+  return delta < 0 ? `${text}前` : `${text}後`;
+}
+
+const clockFormat = new Intl.DateTimeFormat("zh-TW", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const timeFormat = new Intl.DateTimeFormat("zh-TW", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const fullFormat = new Intl.DateTimeFormat("zh-TW", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  timeZoneName: "short",
+});
+
+export function clock(ts) {
+  return ts == null ? "—" : clockFormat.format(new Date(ts * 1000));
+}
+
+export function timeOfDay(date) {
+  return timeFormat.format(date);
+}
+
+export function full(ts) {
+  return ts == null ? "" : fullFormat.format(new Date(ts * 1000));
+}
+
+export function shortId(value, size = 8) {
+  return value ? value.slice(0, size) : "—";
+}
+
+export function totalTokens(row) {
+  const parts = [row.cached_input_tokens, row.uncached_input_tokens, row.output_tokens];
+  return parts.every((v) => v == null) ? null : parts.reduce((sum, v) => sum + (v ?? 0), 0);
+}
+
+export function cacheRate(row) {
+  const { cached_input_tokens: hit, uncached_input_tokens: miss } = row;
+  if (hit == null || miss == null || hit + miss === 0) return null;
+  return hit / (hit + miss);
+}

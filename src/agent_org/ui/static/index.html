@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Agent Org · 狀態</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="nav" aria-label="主要導覽">
+      <a class="brand" href="#/board">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-text">
+          <span class="brand-name">Agent Org</span>
+          <span class="brand-sub">營運狀態</span>
+        </span>
+      </a>
+      <nav class="nav-links" id="nav"></nav>
+      <div class="nav-foot">
+        <div class="sync" id="sync" role="status" aria-live="polite"></div>
+        <div class="theme" id="theme" role="group" aria-label="主題"></div>
+      </div>
+    </aside>
+    <main class="main" id="main" tabindex="-1">
+      <div class="offline" id="offline" hidden></div>
+      <div id="view"></div>
+    </main>
+  </div>
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

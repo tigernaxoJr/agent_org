@@ -1,0 +1,111 @@
+// 只用 DOM API 建立節點；資料一律以文字節點放入，不解析 HTML 字串。
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function append(el, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child == null || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+}
+
+function assign(el, props) {
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key === "class") el.setAttribute("class", value);
+    else if (key === "style") {
+      for (const [name, v] of Object.entries(value)) if (v != null) el.style.setProperty(name, String(v));
+    } else if (key === "dataset") Object.assign(el.dataset, value);
+    else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? "" : String(value));
+  }
+}
+
+export function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  assign(el, props);
+  append(el, children);
+  return el;
+}
+
+export function svg(tag, props, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  assign(el, props);
+  append(el, children);
+  return el;
+}
+
+export function cls(...names) {
+  return names.filter(Boolean).join(" ");
+}
+
+const ICONS = {
+  board: "M3 4h4v16H3zM10 4h4v10h-4zM17 4h4v6h-4z",
+  history: "M12 7v5l3 2M3.5 12a8.5 8.5 0 1 0 2.5-6M3 4v4h4",
+  accounts: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5",
+  roles: "M4 6h16M4 12h16M4 18h10",
+  usage: "M4 20V10M10 20V4M16 20v-7M21 20H3",
+  sun: "M12 4V2M12 22v-2M4 12H2M22 12h-2M5.6 5.6 4.2 4.2M19.8 19.8l-1.4-1.4M5.6 18.4l-1.4 1.4M19.8 4.2l-1.4 1.4M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+  moon: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z",
+  auto: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18",
+  arrow: "M15 18l-6-6 6-6",
+  alert: "M12 9v4M12 17h.01M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
+  inbox: "M3 13h5l1.5 3h5l1.5-3h5M5 5h14l2 8v6H3v-6z",
+  key: "M15 7a4 4 0 1 1-3.9 4.9L4 19v2h3l1-1v-2h2v-2h2l1.1-1.1A4 4 0 0 1 15 7z",
+  pulse: "M3 12h4l3-8 4 16 3-8h4",
+};
+
+export function icon(name, size = 16) {
+  return svg(
+    "svg",
+    {
+      class: "icon",
+      width: size,
+      height: size,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 1.7,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    },
+    svg("path", { d: ICONS[name] || ICONS.inbox }),
+  );
+}
+
+export function empty(iconName, title, hint) {
+  return h(
+    "div",
+    { class: "empty" },
+    h("div", { class: "empty-icon" }, icon(iconName, 22)),
+    h("div", { class: "empty-title" }, title),
+    hint ? h("div", { class: "empty-hint" }, hint) : null,
+  );
+}
+
+// 共用的懸停提示：data-tip 屬性的文字會顯示在游標附近。
+export function installTooltip(tip) {
+  const show = (target, x, y) => {
+    tip.textContent = target.dataset.tip;
+    tip.hidden = false;
+    const { width, height } = tip.getBoundingClientRect();
+    const left = Math.min(window.innerWidth - width - 8, Math.max(8, x - width / 2));
+    const top = y - height - 12 < 8 ? y + 16 : y - height - 12;
+    tip.style.setProperty("left", `${left}px`);
+    tip.style.setProperty("top", `${top}px`);
+  };
+  document.addEventListener("pointermove", (event) => {
+    const target = event.target instanceof Element ? event.target.closest("[data-tip]") : null;
+    if (target) show(target, event.clientX, event.clientY);
+    else tip.hidden = true;
+  });
+  document.addEventListener("focusin", (event) => {
+    const target = event.target instanceof Element ? event.target.closest("[data-tip]") : null;
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    show(target, rect.left + rect.width / 2, rect.top);
+  });
+  document.addEventListener("focusout", () => (tip.hidden = true));
+  document.addEventListener("scroll", () => (tip.hidden = true), true);
+}

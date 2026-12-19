@@ -23,6 +23,7 @@ from agent_org.runner.dispatch import Runner
 from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills
 from agent_org.runner.providers import ProviderRouter, login, profile_directory
+from agent_org.ui import server as ui_server
 from agent_org.validation import validate_files
 
 
@@ -45,6 +46,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("chat", "start an interactive orchestrator"),
         ("login", "authenticate a provider profile using its CLI"),
         ("api", "serve read-only JSON on localhost"),
+        ("ui", "serve the web status UI on localhost"),
     ):
         sub = commands.add_parser(command, help=help_text)
         sub.add_argument(
@@ -65,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--profile", default="default")
         elif command == "api":
             sub.add_argument("--port", type=int, default=8765)
+        elif command == "ui":
+            sub.add_argument("--port", type=int, default=8766)
     args = parser.parse_args(argv)
     if args.command == "validate":
         errors = validate_files(args.root, args.cards)
@@ -101,10 +105,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Dispatch stopped." if stopped else "Dispatch resumed.")
         elif args.command == "chat":
             return _chat(store, root, config_path, args.provider, args.profile)
-        elif args.command == "api":
+        elif args.command in ("api", "ui"):
             if not 0 <= args.port <= 65535:
                 raise ValueError("port must be between 0 and 65535")
-            with server(store, root, args.port) as http:
+            serve = ui_server if args.command == "ui" else server
+            with serve(store, root, args.port) as http:
                 print(f"http://127.0.0.1:{http.server_port}", flush=True)
                 http.serve_forever()
     except KeyboardInterrupt:
