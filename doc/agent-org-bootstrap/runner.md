@@ -39,4 +39,8 @@ orchestrator 是唯一對人的職位，也是唯一以**互動模式**執行的
 - **對人 session 很長**：自動壓縮與輪替對 orchestrator 最重要，`auto_compact_tokens` 要針對它單獨調整。
 - **對話不算狀態**：與使用者談定的結論，一律寫成卡片才算數；session 遺失或換供應商時，工作不會中斷。
 
-Phase 1 還沒有 Runner，也還沒有 orchestrator。此時使用者在本 repo 開任何 CLI，請它讀 `AGENTS.md`；該 agent 的身分是開發者。
+Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請它讀 `AGENTS.md` 時，該 agent 的身分是開發者。
+
+## 提交規則
+
+職位在自己的 worktree 分支自行 commit，不 push、不 merge。CLI 沙盒無法寫入 `.git` 時，由 Runner 代為 commit，作者固定為 `Agent Org Runner`。

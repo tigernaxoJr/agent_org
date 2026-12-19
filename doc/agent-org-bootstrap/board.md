@@ -2,7 +2,7 @@
 
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
-卡片契約（`schemas/task.schema.json`）在 org repo；卡片狀態存在 runtime 目錄的 SQLite `<runtime_root>/board.db`，職位只能透過看板 MCP 工具寫入（見 [repo-structure.md](repo-structure.md)）。
+卡片契約（`schemas/task.schema.json`）在 org repo；卡片狀態存在 runtime 目錄的 SQLite `<runtime_root>/board.db`，職位透過看板 MCP 工具或 outbox 檔案通道寫入（見 [repo-structure.md](repo-structure.md)）。
 
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
 - **打回機制**：驗證或審查失敗 → 卡片回到 `queued`，`retry_count` 加一，並附上具體的失敗摘要（`rejections`）；`retry_count` 超過上限（預設 3 次）→ `blocked`（交人類介入）。沒有獨立的「被打回」狀態。

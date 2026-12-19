@@ -118,3 +118,7 @@ providers:
 | 額度用完 | 桶標 `exhausted` 到 `resets_at`，卡片回 `queued` 改派 | 不計 |
 | session 忙碌（另一個寫入者） | 卡片回 `queued`（見 [session.md](session.md#lease-與併發)） | 不計 |
 | 無法辨識的失敗 | 一般失敗 | 計入 |
+
+## 寫入能力
+
+沒有 MCP 的 provider 使用 outbox 檔案通道。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。

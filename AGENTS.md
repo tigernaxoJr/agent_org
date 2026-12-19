@@ -6,7 +6,7 @@
 
 ## 這是什麼
 
-AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真實來源，由 Runner 驅動無頭 CLI（`codex` / `claude` / `agy`）執行各職位的任務。目前在**設計期**，只有規格、提案與實驗腳本，還沒有 Runner 程式碼。
+AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真實來源，由 Runner 驅動無頭 CLI（`codex` / `claude` / `agy`）執行各職位的任務。目前已有 Phase 1 Runner、看板、adapter 與狀態介面實作。
 
 ## 閱讀順序
 
@@ -20,6 +20,11 @@ AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真�
 - **實驗**：腳本放在該提案的 `experiments/` 底下；結論要附 CLI 版本與日期。已記錄的實測數據不要改寫，結果有變就新增一筆。
 - **CLI 會變**：CLI 的具體指令、參數、輸出格式與已知陷阱只寫在 `doc/agent-org-bootstrap/cli-adapters.md`（標註實測版本、日期與來源），其他文件只寫能力。新的 CLI 事實先更新那份對照表。
 - **供應商中立**：repo 內不放任何特定 CLI 專用的設定檔；供應商差異只寫在 Runner 的 adapter。
+
+## 開發指令
+
+- 安裝依賴：`uv sync`；測試：`uv run pytest`；靜態檢查：`uv run ruff check`；校驗：`uv run org validate`。
+- 即時契約測試設定環境變數 `ORG_LIVE_CONTRACT=1`。
 
 ## Git
 

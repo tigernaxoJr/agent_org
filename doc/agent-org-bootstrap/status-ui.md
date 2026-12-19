@@ -37,5 +37,12 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 
 | 階段 | 內容 |
 |---|---|
-| Phase 1 | 讀取 API、`org status`（文字輸出，涵蓋上表各頁的摘要） |
-| Phase 2 | 網頁 UI（同一組 API） |
+| Phase 1 | 讀取 API、`org status` 與已提前實作的網頁 UI（`org ui`） |
+
+## 本機 HTTP 介面
+
+`org api` 在 localhost 提供唯讀 JSON：`/board`、`/card_history/{id}`、`/providers`、`/roles`、`/usage`；`org ui` 提供網頁介面。
+
+看板回傳狀態分類、卡片識別、標題、職位、狀態、執行及容量摘要；歷史另含描述、驗收條件、狀態轉換、經過濾的打回原因與執行紀錄。provider 回傳登入狀態、額度、模型與 adapter 狀態；職位回傳識別、版本、狀態與路由摘要；用量回傳分組、執行次數、token 數與快取命中率。
+
+HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也不直接回傳原始提交內容、檢索內容或 lesson 內容；文字欄位會遮蔽可能的敏感資訊。
