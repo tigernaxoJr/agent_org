@@ -18,7 +18,7 @@ AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真�
 - **文件結構**：`doc/<名稱>/<名稱>.md` 是精簡主檔，只放概要、原則與索引；細節放同資料夾的其他檔案。慣例見 `doc/agent-org-bootstrap/repo-structure.md`。
 - **改規格先寫提案**：放在 `proposal/<編號-名稱>/<名稱>.md`；採納後把結論寫回 `doc/`，並在提案開頭標註採納狀態。小範圍修正可直接改 `doc/`，但要在 commit 訊息說明理由。
 - **實驗**：腳本放在該提案的 `experiments/` 底下；結論要附 CLI 版本與日期。已記錄的實測數據不要改寫，結果有變就新增一筆。
-- **CLI 呼叫的已知陷阱**（stdin、codex `-C`、claude `--`）見 `doc/agent-org-bootstrap/session.md`，不要在別處重寫。
+- **CLI 會變**：CLI 的具體指令、參數、輸出格式與已知陷阱只寫在 `doc/agent-org-bootstrap/cli-adapters.md`（標註實測版本、日期與來源），其他文件只寫能力。新的 CLI 事實先更新那份對照表。
 - **供應商中立**：repo 內不放任何特定 CLI 專用的設定檔；供應商差異只寫在 Runner 的 adapter。
 
 ## Git

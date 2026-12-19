@@ -4,7 +4,7 @@
 
 目的：同一職位、同一模型的連續工作沿用 session，命中 prompt cache 以節省 token；session 變長時自動壓縮或輪替。前提是核心原則「Session 是快取，不是狀態」：任務必須能只靠「卡片 + artifact」重建，session 遺失只影響成本，不影響正確性。
 
-實驗紀錄與數據：[proposal/01-roles-sessions-context](../../proposal/01-roles-sessions-context/roles-sessions-context.md)（附錄 A）。
+實驗紀錄與數據：[proposal/01-roles-sessions-context](../../proposal/01-roles-sessions-context/roles-sessions-context.md)（附錄 A）。本文只寫能力；各 CLI 的具體指令、實測行為與版本見 [cli-adapters.md](cli-adapters.md)。
 
 ## 重用等級
 
@@ -25,32 +25,28 @@
 位於 runtime 目錄的 `<runtime_root>/state.db`（見 [repo-structure.md](repo-structure.md)），是 Runner 私有的快取，不屬於看板。
 
 - 任務卡**不記錄** session id；卡片只帶 `lane_id`（業務語意，可省略）。session id 綁定 provider、會失效，只有 Runner 需要知道。
-- Key：`role_id`、`role_version`、`provider`、`model`、`lane_id`，五者相同才可重用。task 級重用以 `task:<card_id>` 當作 `lane_id`。
+- Key：`role_id`、`role_version`、`provider`、`profile`、`model`、`lane_id`，六者相同才可重用（session 存在 profile 的設定目錄裡，見 [providers.md](providers.md#profile)）。task 級重用以 `task:<card_id>` 當作 `lane_id`。
 - 其他欄位：`session_id`、`last_cwd`、`last_used_at`、`usage_cumulative`、`compactions`、`lease_holder`、`lease_expires_at`。
 - `role_version` 或 `model` 改變，舊 session 即失效（舊 session 帶的是舊版 soul 或舊模型的上下文）。
 
 ## Lease 與併發
 
 - 同一個 lane 同時只允許一個 run；同職位的多個實例平行處理不同的 lane，各自持有自己的 session。
-- **session lease 必須由 Runner 強制執行**：claude 允許兩個 run 同時 resume 同一個 session，兩邊都回報成功，但歷史會分岔，其中一支的內容靜默遺失。codex 會拒絕第二個寫入者（`already has an active writer`，exit 1）；Runner 應視為「忙碌」，卡片回到 `queued`，不計入打回次數。
+- **session lease 必須由 Runner 強制執行**：有的 CLI 允許兩個 run 同時 resume 同一個 session，兩邊都回報成功，但歷史會分岔，其中一支的內容靜默遺失；有的 CLI 會拒絕第二個寫入者（各 CLI 行為見 [cli-adapters.md](cli-adapters.md) 的 `concurrent_writer_guard`）。被拒時 Runner 應視為「忙碌」，卡片回到 `queued`，不計入打回次數。
 
 ## 自動壓縮與輪替
 
-- `auto_compact_tokens` 由 Runner 轉成 CLI 參數：
-  - codex：`-c model_auto_compact_token_limit=<N>`（`codex exec` 中下 `/compact` 無效）。
-  - claude：使用 Claude Code 內建的自動壓縮；門檻能否調整待驗證。
-  - agy：不重用 session，一律新 session ＋ 交接摘要。
+- `auto_compact_tokens` 由 Runner 透過 adapter 的 `auto_compact_threshold` 能力轉成 CLI 參數。CLI 不支援（或尚未驗證）`resume` 或 `auto_compact_threshold` 時，不重用 session，一律新 session ＋ 交接摘要。
 - 壓縮次數達到 `rotate_after_compactions` 時輪替：Runner 要求當前 session 寫一份**交接摘要 artifact** 回看板（進度、決策、相關檔案與符號），之後的工作從摘要開新 session。
 - provider fallback 時同樣以「交接摘要 ＋ 新 session」接手；session 無法跨 provider 搬移。
 
 ## Fork（拆 lane 時使用，依量測開啟）
 
-- lane 拆成子 lane 時，可從母 lane 的 session fork（codex `exec fork`、claude `--resume <id> --fork-session`），子 lane 直接繼承母 lane 對模組的理解。可同時 fork，彼此隔離，母 session 不受影響。
-- claude fork 幾乎完全命中母 session 的快取；codex fork 的第一次呼叫會全價重讀母 session 的歷史。母 session 很長時，codex 改用「交接摘要 ＋ 新 session」可能更划算。
+- lane 拆成子 lane 時，可從母 lane 的 session fork（adapter 的 `fork` 能力），子 lane 直接繼承母 lane 對模組的理解。實測可同時 fork，彼此隔離，母 session 不受影響。
+- fork 後第一次呼叫是否命中母 session 的快取，因 CLI 而異（見 [cli-adapters.md](cli-adapters.md)）。不命中的 CLI，母 session 很長時改用「交接摘要 ＋ 新 session」可能更划算。
 
-## CLI 呼叫約束（實測得出）
+## 計量與工作目錄
 
-- codex resume 一律 `codex exec -C <本次 worktree> resume <id>`；不加 `-C` 會在建立 session 時的舊目錄執行，寫錯 worktree。fork 不加 `-C` 雖然正確，仍統一加上。
-- 所有 CLI 呼叫一律 `stdin < /dev/null`；codex 會等待 stdin 關閉而卡住。
-- claude 使用 `--allowedTools` 時，prompt 要放在 `--` 之後，否則會被當成工具清單。
-- codex usage 是 thread 累計值，Runner 以前後差值計量；fork 出來的子 thread 從母 thread 當下的累計值起算，基準要設成母 session 的值。
+- resume 與 fork 一律明確指定本次的工作目錄（adapter 的 `set_cwd`）。實測有 CLI 在 resume 時沿用建立 session 時的舊目錄，會寫錯 worktree。
+- 計量以單次呼叫的用量為準。CLI 只回報累計值時取前後差值；fork 出來的子 session 若從母 session 的累計值起算，基準要設成母 session 當下的值。
+- 各 CLI 的具體指令與陷阱見 [cli-adapters.md](cli-adapters.md)。

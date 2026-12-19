@@ -12,7 +12,9 @@
 - **上下文一律由 Runner 組裝**：Runner 依職位包（soul、skills、role.yaml）與卡片組出 prompt，不依賴 CLI 自動載入任何說明檔，讓不同供應商看到的上下文一致。
   - 軟體職位需要的目標 repo 說明（例如目標 repo 的 `AGENTS.md`）也由 Runner 明確放進固定前綴。
   - 若 CLI 仍會自動載入同一份檔案，adapter 要關閉自動載入，以免重複（關閉方式待驗證）。
-- **Session 管理**：重用、lease、自動壓縮與各 CLI 的呼叫細節見 [session.md](session.md)。
+- **CLI 會變**：具體指令只寫在 adapter；Runner 偵測 CLI 版本變更並跑契約測試，能力失效時降級而不中斷（見 [cli-adapters.md](cli-adapters.md)）。
+- **Provider 與路由**：登入、額度、等級路由與錯誤處理見 [providers.md](providers.md)。
+- **Session 管理**：重用、lease、自動壓縮見 [session.md](session.md)。
 
 ## 對人入口
 

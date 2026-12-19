@@ -35,8 +35,11 @@
 │   └── schema/
 │       └── task.schema.json     # 看板只有契約在 repo；卡片狀態在 runtime 目錄
 └── runner/                      # 看板派工器（事件觸發 + Cron 兜底）與對人入口
-    ├── config.yaml              # CLI provider 映射、並發上限、timeout、runtime 目錄路徑
-    ├── adapters/                # 各 CLI 的呼叫方式與指示交付方式（供應商差異只放這裡）
+    ├── config.yaml              # 並發上限、timeout、額度門檻、runtime 目錄路徑
+    ├── providers.yaml           # 模型目錄（政策）：允許的模型、等級對應（見 providers.md）
+    ├── adapters/                # 供應商差異只放這裡（見 cli-adapters.md）
+    │   ├── <cli>.yaml           # 能力 manifest：指令、解析方式、驗證版本
+    │   └── tests/               # 契約測試
     └── README.md
 ```
 
@@ -52,7 +55,9 @@
 │       ├── changes_requested/
 │       ├── blocked/
 │       └── done/
-├── state.db                     # session 表（Runner 私有快取，不屬於看板；可整個刪除）
+├── state.db                     # session 表、profile 表、provider_status、adapter_status（Runner 私有；可整個刪除）
+├── profiles/<provider>/<profile>/  # 非預設 profile 的 CLI 設定目錄（憑證由 CLI 自己管理）
+├── index/knowledge.db           # 知識檢索索引（衍生資料；可整個刪除重建）
 ├── runs/<run_id>/               # 每次執行的工作目錄（職位的 cwd）與 run log
 ├── artifacts/                   # 職位產出與交接摘要
 └── worktrees/                   # 目標 repo 的 worktree（寫入類任務）
@@ -63,3 +68,4 @@
 - `doc/<名稱>/<名稱>.md` 是主檔，只放概要、原則與索引；細節放在同資料夾的其他檔案，由主檔連結。
 - `proposal/<編號-名稱>/<名稱>.md` 是修訂提案；實驗腳本與數據放在同一個資料夾。提案採納後，把結論寫回 `doc/`，並在提案開頭標註採納狀態。
 - repo 內不放特定 CLI 專用的設定檔（例如只有某一家 CLI 會讀的說明檔）；需要時由 Runner adapter 在 runtime 目錄產生。
+- **CLI 會變**：CLI 的具體指令、參數與輸出格式只寫在 [cli-adapters.md](cli-adapters.md) 的對照表與 adapter manifest，並標註實測版本、日期與來源（實測或 help）；其他文件只寫能力。提案的實驗紀錄同樣要附版本與日期。

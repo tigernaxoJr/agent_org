@@ -1,6 +1,6 @@
 # 修訂提案 01：職位精簡、Session 管理與 Codebase 上下文成本
 
-- 狀態：部分採納。§3 固定前綴、§4 Session 管理（重用、session 表、lease、自動壓縮、fork、CLI 約束）與 §7 量測欄位已於 2026-12-20 併入 `doc/agent-org-bootstrap/`（主檔核心原則與 Phase 1、`roles.md`、`board.md`、`runner.md`、`session.md`）；其餘項目（§2 職位、§5 codebase 上下文、§6 看板，以及 §4.5 中的路徑鎖與 merge queue）仍待審。
+- 狀態：部分採納。§3 固定前綴、§4 Session 管理（重用、session 表、lease、自動壓縮、fork、CLI 約束）與 §7 量測欄位已於 2026-12-20 併入 `doc/agent-org-bootstrap/`（主檔核心原則與 Phase 1、`roles.md`、`board.md`、`runner.md`、`session.md`）；其餘項目（§2 職位、§5 codebase 上下文、§6 看板，以及 §4.5 中的路徑鎖與 merge queue）仍待審；其中卡片的 `scope.paths` 與 `context` 欄位已隨提案 03 寫入 `board.md`，session key 的 `home_slot` 已由提案 02 的 `profile` 取代。
 - 日期：2026-12-20
 - 修訂對象：`doc/agent-org-bootstrap/`（提案撰寫時為單一檔案 `doc/AGENT_ORG_BOOTSTRAP.md`，下文的 §編號指該舊檔；現已拆為主檔與細節檔）
 - 路徑慣例：除上一行外，本提案提到的路徑皆相對於本提案資料夾（例如 `experiments/session-resume/`）

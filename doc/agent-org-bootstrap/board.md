@@ -10,11 +10,45 @@
   - 主力：事件觸發（卡片進入 `queued` / `changes_requested` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
 - **卡片與 session**：卡片不記錄 session id，只可帶 `lane_id`（所屬工作線，由 orchestrator 指定，可省略）。見 [session.md](session.md)。
+- **不計打回的退回**：未登入、額度用完、session 忙碌時，卡片回到 `queued`，不算打回（見 [providers.md](providers.md#錯誤處理)）。沒有可用的 provider 時，卡片標上 `waiting_capacity` 與最早的重置時間。
+
+## 卡片欄位
+
+```yaml
+id: T-0123
+project: billing-service          # 所屬專案；檢索範圍過濾用
+role_id: backend-dev
+lane_id: epic-42                  # 可省略
+model_tier: medium                # high | medium | low；可省略，省略時用職位預設（見 providers.md）
+provider_pref: [codex]            # 可省略
+scope:
+  paths: [src/billing/**]
+labels: [billing, retry]
+context:                          # orchestrator 開卡時寫入（見 retrieval.md）
+  related_cards: [T-0098]
+  lessons:
+    - {id: L-0042, summary: "付款重試必須帶冪等鍵"}
+# 以下由 Runner 在完成或轉 blocked 時補齊
+outcome: done                     # done | blocked
+rejections:
+  - "未處理冪等鍵重複的情況"
+```
+
+審查結果被打回時必須附上 `lesson`（一兩句「下次要注意什麼」，見 [retrieval.md](retrieval.md)）：
+
+```yaml
+lesson:
+  summary: "付款重試必須帶冪等鍵，否則重送會重複扣款"
+  applies_to: {paths: [src/billing/**], labels: [billing, retry]}
+  source_card: T-0123
+```
 
 ## 記錄與追溯
 
 每次執行必須記錄：
 
-- `role_id`、`role_version`、`skill_commit_sha`、`cli_provider`、exit code、產出 artifact 路徑。
+- `role_id`、`role_version`、`skill_commit_sha`、exit code、產出 artifact 路徑。
+- 實際選到的 `provider`、`profile`、`model`、`model_tier`，以及當時的 CLI 版本（見 [providers.md](providers.md)）。
 - `session_id`、是否為 resume / fork。
-- 本次呼叫的 input tokens（拆成 cached / uncached）與 output tokens。codex 回報的是 thread 累計值，須記錄差值（見 [session.md](session.md#cli-呼叫約束實測得出)）。
+- 本次呼叫的 input tokens（拆成 cached / uncached）與 output tokens。CLI 只回報累計值時須記錄差值（見 [session.md](session.md#計量與工作目錄)）。
+- 執行者自己做的檢索：`retrieval`（工具、查詢、回傳的 id、`index_version`，見 [retrieval.md](retrieval.md)）。

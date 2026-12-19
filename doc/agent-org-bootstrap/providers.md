@@ -1,0 +1,120 @@
+# Provider：帳號、額度與模型路由
+
+回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
+
+本文只寫能力；各 CLI 的具體指令、輸出格式與實測版本見 [cli-adapters.md](cli-adapters.md)。設計來源：[提案 02](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)。
+
+## 原則
+
+1. **系統不經手憑證**：登入一律交給各 CLI 的官方流程，憑證留在 CLI 自己的設定目錄。系統只記錄「用哪個設定目錄」與登入狀態。
+2. **登入只能由人做**：任何職位（包括 orchestrator）都不能登入；發現登入失效時，開卡請人處理。
+3. **額度是觀察值，不是保證**：各家通常只提供使用比例與重置時間，而且多半要在模型呼叫時才看得到。顯示與決策都要帶上來源與觀察時間。
+4. **orchestrator 選等級，Runner 選實際模型**：orchestrator 在卡片上寫需要的等級；Runner 在派工當下依額度與規則決定 provider、profile 與模型。
+5. **CLI 會變**：能力讀不到時降級為 `unknown`，不中斷（見 [cli-adapters.md](cli-adapters.md)）。
+
+## Profile
+
+一個 **profile** 是「某個 provider 的一組登入」，對應一個 CLI 設定目錄。同一 provider 可以有多個 profile。存在 runtime 的 `state.db`。
+
+| 欄位 | 說明 |
+|---|---|
+| `provider`、`profile` | 例如 `codex` / `default` |
+| `config_dir` | `default` 表示使用 CLI 的預設目錄（沿用使用者既有的登入）；其他值為 `<runtime_root>/profiles/<provider>/<profile>/` |
+| `auth_status` | `ok` / `expired` / `unknown` |
+| `auth_method`、`plan` | 例如訂閱登入 / 方案名稱；**不記錄 email、組織名稱** |
+| `login_expires_at`、`checked_at` | 有提供才記錄 |
+
+- 設定目錄不可放在系統暫存目錄下（實測有 CLI 會因此警告）。
+- CLI 不支援 `config_dir` 能力時，該 provider 只能有 `default` 一個 profile。
+- session 存在設定目錄裡，所以 session 表的 key 包含 `profile`（見 [session.md](session.md#session-表)）。
+
+## 登入
+
+`org login <provider> [--profile 名稱]`（Phase 2 由 UI 觸發同一流程）：
+
+1. Runner 依 profile 設定好設定目錄的環境變數（`config_dir` 能力）。
+2. 啟動該 CLI 的互動式登入（`login` 能力），由使用者完成瀏覽器或裝置碼驗證。
+3. 以 `auth_status` 能力確認登入成功，寫入 profile 表。
+
+執行中依 adapter 的 `error_signatures` 辨識出「未登入」時：
+
+1. profile 標為 `expired`。
+2. 卡片放回 `queued`，**不算打回**。
+3. 開一張「需要人類：重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
+
+## 模型目錄：`runner/providers.yaml`
+
+org repo 內、人工維護的**政策**：哪些模型允許使用、各等級對應哪個模型。CLI 的呼叫方式不寫在這裡（在 adapter manifest）。
+
+```yaml
+tiers: [high, medium, low]          # 卡片與 role.yaml 只用等級
+
+providers:
+  codex:
+    tiers:
+      high:   {model: gpt-6.2-sol,   effort: high}
+      medium: {model: gpt-6.2-sol,   effort: medium}
+      low:    {model: gpt-6.1-terra, effort: low}
+  claude:
+    tiers:
+      high:   {model: opus}
+      medium: {model: sonnet}
+      low:    {model: haiku}
+  agy:
+    quota_groups:                    # 同一組內的模型共用額度
+      gemini: [gemini-4-neon-*, gemini-4-carbon-*, gemini-helium-*, gemini-4-hydrogen-*]
+      third_party: [claude-opus-5-5-*, claude-sonnet-5-5-*]
+    tiers:
+      high:   {model: gemini-4-neon-high}
+      medium: {model: gemini-4-neon-medium}
+      low:    {model: gemini-4-neon-low}
+```
+
+- 模型對應只是範例，實際以使用者的政策為準。
+- 有 `list_models` 能力的 CLI，Runner 定期檢查目錄裡的模型是否仍存在；不存在就標記該等級不可用，並提醒人更新目錄。
+
+## 額度：`provider_status` 表（runtime `state.db`）
+
+由 adapter 的 `quota_snapshot` 能力取得，盡量**附帶在正常執行上**；資料過舊又需要決策時，才用最便宜的方式主動探測。adapter 負責把各 CLI 的格式正規化成「額度桶」：
+
+| 欄位 | 說明 |
+|---|---|
+| `provider`、`profile`、`bucket` | 例如 `codex/default/5h`、`agy/default/gemini-weekly` |
+| `remaining` | 0～1 的剩餘比例 |
+| `resets_at` | 重置時間（UTC） |
+| `state` | `ok` / `low` / `exhausted` / `unknown`；門檻寫在 `runner/config.yaml` |
+| `source`、`observed_at` | `run:<run_id>` 或 `probe`，以及觀察時間 |
+
+一個模型可用，必須它所屬的**每一個**桶（例如 5 小時與每週）都不是 `exhausted`。
+
+## 路由：等級到實際模型
+
+**欄位**：
+
+- 卡片：`model_tier`（`high` / `medium` / `low`，可省略，省略時用職位預設）、`provider_pref`（可省略）。由 orchestrator 填。
+- `role.yaml`：`routing.model_tier`、`routing.allowed_cli`、`preferred_cli`、`fallback_cli`（見 [roles.md](roles.md#roleyaml-最小欄位規格)）。
+
+**Runner 的選擇規則（確定性）**：
+
+1. **候選**：`allowed_cli` ∩ `provider_pref`（有填才取交集）∩ 目錄裡有該等級、且 `run_headless` 能力可用的 provider。
+2. **過濾**：profile 已登入、相關額度桶都不是 `exhausted`、並發未滿。
+3. **排序**：
+   1. 能 resume 既有 session 的優先（session 不能跨 provider 搬移）。
+   2. `preferred_cli`，再來 `fallback_cli`。
+   3. 額度餘裕較多者；`unknown` 排在有數據的之後。
+4. **沒有可用候選**：
+   - 額度問題：卡片留在 `queued`，標上 `waiting_capacity` 與最早的重置時間。
+   - 登入問題：照上方「登入」開卡請人處理。
+
+實際選到的 provider、profile、模型、等級寫進 run log。
+
+**orchestrator 看到什麼**：透過工具 `get_capacity()` 取得精簡摘要，每個 provider 一行（狀態、可用等級、各桶剩餘與重置時間、觀察時間）。用途是規劃與回答使用者，不是指定模型；看不到原始數據與帳號資訊。
+
+## 錯誤處理
+
+| 狀況（由 adapter 的 `error_signatures` 辨識） | Runner 的處理 | 打回次數 |
+|---|---|---|
+| 未登入 | profile 標 `expired`，開卡請人登入 | 不計 |
+| 額度用完 | 桶標 `exhausted` 到 `resets_at`，卡片回 `queued` 改派 | 不計 |
+| session 忙碌（另一個寫入者） | 卡片回 `queued`（見 [session.md](session.md#lease-與併發)） | 不計 |
+| 無法辨識的失敗 | 一般失敗 | 計入 |

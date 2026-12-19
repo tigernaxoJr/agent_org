@@ -7,6 +7,7 @@
 ### orchestrator（調度 AI）
 
 - **定位**：人類唯一對話窗口。負責拆解目標、查 `roles/registry.yaml`、建立看板任務卡、設定驗收標準。
+- **開卡時**：檢索相關歷史與教訓寫進卡片（[retrieval.md](retrieval.md)）；只寫需要的模型等級，不指定實際模型（[providers.md](providers.md)）。
 - **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更。
 - **缺職位處理**：產出 `role_request` 卡片給 `role-architect`；待新職位通過 Schema 檢核與核准後再派工。
 
@@ -29,14 +30,19 @@ capabilities:
   - planning
   - delegation
   - acceptance-criteria
-routing:
-  preferred_cli: claude         # claude | codex | agy
+routing:                        # 見 providers.md
+  model_tier: medium            # 預設等級：high | medium | low
+  allowed_cli: [claude, codex]  # 允許的 provider
+  preferred_cli: claude
   fallback_cli: codex
   timeout_seconds: 600
 tools:
   allow:
     - read_repo
     - write_task_card
+    - get_capacity              # 額度摘要（providers.md）
+    - search_history            # 檢索工具（retrieval.md）
+    - search_lessons
   deny:
     - destructive_shell
 context_budget:
