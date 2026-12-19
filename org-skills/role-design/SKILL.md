@@ -10,11 +10,13 @@ Phase 1 由人搭配開發 agent 使用本 skill；之後 role-architect 職位�
 
 ## 原則 1：先問四題，再決定要不要新職位
 
+**寫程式不是職位。** agent 天生會寫程式，每個執行職位需要改程式時都自己改（在自己的 worktree、經 Runner 驗收）。職位依**職責**劃分（負責哪個領域、交付什麼），不要設「開發者」「工程師」這類只代表寫程式能力的職位。
+
 先比對 `roles/registry.yaml`。以下四題**至少一題答「是」**才新增職位；全部答「否」就改為替既有職位加 skill。
 
 | 問題 | 答「是」的例子 |
 |---|---|
-| 權限不同？ | 一個要寫程式碼，一個只能讀、只能審查 |
+| 權限不同？ | 一個要改 repo，一個只能讀、只能審查 |
 | 需要獨立驗證？ | 做的人不能自己驗自己（reviewer 與 implementer） |
 | 上下文差異大到會互相污染？ | 前端設計稿與資料庫遷移，各自的固定前綴互不相關 |
 | 節奏或模型不同？ | 一個要 high 等級慢慢想，一個要 low 等級大量跑 |
@@ -76,11 +78,11 @@ soul 只回答三件事，其餘都是多餘的：
 ## role.yaml 範本
 
 ```yaml
-id: backend-dev                 # 小寫、連字號；與資料夾同名
+id: billing-owner               # 小寫、連字號；與資料夾同名；以職責命名
 version: "1"
 status: draft                   # draft | active | deprecated
-title: "Backend Developer"
-capabilities: [python, api, tests]    # 檢索與比對用的能力標籤
+title: "Billing Owner"
+capabilities: [billing, payments-api]  # 職責領域標籤（寫程式是基本能力，不必列）
 routing:
   model_tier: medium
   allowed_cli: [codex, claude]
