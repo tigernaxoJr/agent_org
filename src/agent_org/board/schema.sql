@@ -60,3 +60,13 @@ CREATE TABLE IF NOT EXISTS board_settings (
 );
 
 INSERT OR IGNORE INTO board_settings (id, stopped) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS interactive_runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    role_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    exit_code INTEGER,
+    skills TEXT NOT NULL DEFAULT '[]'
+);

@@ -1,0 +1,2 @@
+{"type":"thread.started","thread_id":"fixture-thread"}
+{"type":"turn.completed","usage":{"input_tokens":11752,"cached_input_tokens":9728,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}

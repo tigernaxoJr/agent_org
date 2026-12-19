@@ -16,6 +16,11 @@
 
 ```yaml
 id: T-0123
+title: 支援付款重試
+description: 讓重送同一筆付款請求時沿用原付款結果。
+acceptance:
+  - 同一個冪等鍵重送時只扣款一次。
+kind: task                       # task | role_request
 project: billing-service          # 所屬專案；檢索範圍過濾用
 role_id: backend-dev
 lane_id: epic-42                  # 可省略

@@ -1,0 +1,1 @@
+{"conversation_id":"fixture-conversation","status":"SUCCESS","response":"","duration_seconds":8.905996,"num_turns":1,"usage":{"input_tokens":13499,"output_tokens":580,"thinking_tokens":404,"cache_read_tokens":0,"total_tokens":14079},"denied_actions":[{"action":"mcp","display_name":"McpTool"}]}

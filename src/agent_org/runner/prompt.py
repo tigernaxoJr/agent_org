@@ -1,0 +1,92 @@
+"""Deterministic role instructions and per-card prompt assembly."""
+
+import json
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from agent_org.board import Card
+
+
+@dataclass(frozen=True)
+class Skill:
+    path: str
+    name: str
+    description: str
+    text: str
+    version: str
+    preload: bool
+
+    def log_entry(self) -> dict[str, str]:
+        return {"name": self.name, "path": self.path, "version": self.version}
+
+
+def _read_under(root: Path, path: Path) -> str:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(f"File is outside the allowed directory: {path}")
+    return resolved.read_text(encoding="utf-8")
+
+
+def load_skills(root: Path, role: dict[str, Any]) -> dict[str, Skill]:
+    skills: dict[str, Skill] = {}
+    for entry in role["skills"]:
+        path = Path(entry["path"])
+        text = _read_under(root, root / path / "SKILL.md")
+        opening, delimiter, body = text.partition("\n")
+        header, closing, _ = body.partition("\n---\n")
+        if opening != "---" or not delimiter or not closing:
+            raise ValueError(f"Missing skill front matter: {path}")
+        metadata = yaml.safe_load(header)
+        if not isinstance(metadata, dict):
+            raise TypeError(f"Invalid skill front matter: {path}")
+        name, description = metadata.get("name"), metadata.get("description")
+        if not isinstance(name, str) or not name or not isinstance(description, str):
+            raise ValueError(f"Invalid skill name or description: {path}")
+        if name in skills:
+            raise ValueError(f"Duplicate skill name: {name}")
+        skills[name] = Skill(
+            path=path.as_posix(),
+            name=name,
+            description=" ".join(description.split()),
+            text=text,
+            version=str(
+                metadata.get("version") or sha256(text.encode("utf-8")).hexdigest()
+            ),
+            preload=bool(entry.get("preload")),
+        )
+    return skills
+
+
+def fixed_prefix(root: Path, role_dir: Path, skills: dict[str, Skill]) -> str:
+    soul = _read_under(root, role_dir / "soul.md")
+    catalog = "\n".join(
+        f"- {skill.name}: {skill.description}" for skill in skills.values()
+    )
+    sections = [soul.rstrip(), f"## Skill catalog\n\n{catalog or '(empty)'}"]
+    sections.extend(
+        f"## Preloaded skill {skill.name}\n\n{skill.text.rstrip()}"
+        for skill in skills.values()
+        if skill.preload
+    )
+    architecture = role_dir / "architecture.md"
+    if not architecture.is_file():
+        architecture = root / "doc" / "agent-org-bootstrap" / "agent-org-bootstrap.md"
+    map_text = (
+        _read_under(root, architecture).rstrip()
+        if architecture.is_file()
+        else "Use the board MCP tools to exchange task state and artifacts."
+    )
+    sections.append(f"## Architecture map\n\n{map_text}")
+    return "\n\n".join(sections) + "\n"
+
+
+def task_prompt(prefix: str, card: Card, target_context: str = "") -> str:
+    body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
+    suffix = f"\n## Task card (including context and rejections)\n\n{body}\n"
+    if target_context:
+        suffix += f"\n## Target repository instructions\n\n{target_context.rstrip()}\n"
+    return prefix + suffix

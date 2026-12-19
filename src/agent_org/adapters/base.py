@@ -1,5 +1,6 @@
 """Provider-neutral Headless Runner interface and capability names."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -21,6 +22,8 @@ class Capability(StrEnum):
     LIST_MODELS = "list_models"
     SYSTEM_INSTRUCTIONS = "system_instructions"
     ERROR_SIGNATURES = "error_signatures"
+    MCP_STDIO = "mcp_stdio"
+    WORKSPACE_WRITE_SANDBOX = "workspace_write_sandbox"
 
 
 class RunError(StrEnum):
@@ -40,6 +43,9 @@ class RunRequest:
     session_id: str | None = None
     fork: bool = False
     auto_compact_tokens: int | None = None
+    mcp_cmd: tuple[str, ...] = ()
+    writable_root: Path | None = None
+    token_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -59,10 +65,18 @@ class RunResult:
     session_id: str | None = None
     resumed: bool = False
     forked: bool = False
+    model: str | None = None
+    profile: str | None = None
+    cli_version: str | None = None
 
 
 class Adapter(Protocol):
-    """Capabilities describe which optional request and result fields are supported."""
+    """Run with the requested write scope and connect the trusted MCP command.
+
+    A headless implementation must close stdin and enforce timeout for the CLI
+    and its children. The MCP argv is a trusted server launch, separate from
+    model tools. Workspace sandbox support covers files and scoped Git commits.
+    """
 
     @property
     def provider(self) -> str: ...
@@ -70,4 +84,10 @@ class Adapter(Protocol):
     @property
     def capabilities(self) -> frozenset[Capability]: ...
 
-    def run_headless(self, request: RunRequest) -> RunResult: ...
+    def run_headless(
+        self, request: RunRequest, *, tools: Mapping[str, Sequence[str]] | None = None
+    ) -> RunResult: ...
+
+    def launch_interactive(
+        self, workdir: Path, instructions: str, mcp_cmd: tuple[str, ...]
+    ) -> int: ...

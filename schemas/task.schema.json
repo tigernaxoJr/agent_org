@@ -3,9 +3,16 @@
   "title": "Agent Org task card",
   "type": "object",
   "additionalProperties": false,
-  "required": ["id", "project", "role_id", "scope", "labels", "context"],
+  "required": [
+    "id", "title", "description", "acceptance", "kind", "project", "role_id",
+    "scope", "labels", "context"
+  ],
   "properties": {
     "id": {"$ref": "#/$defs/text"},
+    "title": {"$ref": "#/$defs/text"},
+    "description": {"$ref": "#/$defs/text"},
+    "acceptance": {"$ref": "#/$defs/textList"},
+    "kind": {"enum": ["task", "role_request"]},
     "project": {"$ref": "#/$defs/text"},
     "role_id": {"$ref": "#/$defs/text"},
     "lane_id": {"$ref": "#/$defs/text"},

@@ -1,0 +1,247 @@
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_org.adapters import _process
+from agent_org.adapters.agy import create_adapter as agy
+from agent_org.adapters.base import Capability, RunError, RunRequest, Usage
+from agent_org.adapters.claude import create_adapter as claude
+from agent_org.adapters.codex import create_adapter as codex
+from agent_org.adapters.outbox import read_outbox
+from agent_org.adapters.registry import default_registry
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def recorded(provider, name):
+    return (FIXTURES / provider / name).read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def process(monkeypatch):
+    calls = []
+    outputs = []
+
+    def capture(argv, cwd, env, timeout):
+        calls.append((argv, cwd, env, timeout))
+        code, stdout, stderr = outputs.pop(0) if outputs else (0, "", "")
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    monkeypatch.setattr(_process, "capture", capture)
+    return calls, outputs
+
+
+@pytest.mark.parametrize(
+    ("provider", "factory", "seed", "resume", "session_id", "env_name", "first", "delta"),
+    [
+        ("codex", codex, "seed.jsonl", "resume.jsonl", "fixture-thread", "CODEX_HOME",
+         Usage(9728, 2024, 5), Usage(35452, 248, 117)),
+        ("agy", agy, "seed.json", "resume.json", "fixture-conversation", "USERPROFILE",
+         Usage(0, 13499, 580), Usage(0, 14475, 46)),
+    ],
+)
+def test_cumulative_usage(
+    process, tmp_path, provider, factory, seed, resume, session_id, env_name, first, delta,
+):
+    calls, outputs = process
+    outputs.extend((0, recorded(provider, name), "") for name in (seed, resume, resume))
+    profile = tmp_path / "profile"
+    req = RunRequest("first", tmp_path, 17, config_dir=profile)
+    adapter = factory()
+    initial = adapter.run_headless(req)
+    assert initial.session_id == session_id
+    assert initial.usage == first
+    continued = adapter.resume(req, session_id)
+    assert continued.resumed and continued.usage == delta
+    assert factory().resume(req, session_id).usage is None
+    assert calls[0][1] == tmp_path
+    assert calls[0][2][env_name] == str(profile)
+    assert calls[0][3] == 17
+
+
+def test_codex_command(process, tmp_path):
+    calls, _ = process
+    request = RunRequest(
+        "-prompt", tmp_path, 8, model="economy", session_id="thread",
+        mcp_cmd=("python", 'file "quoted".py'), writable_root=tmp_path,
+        auto_compact_tokens=170000,
+    )
+    codex().run_headless(
+        request, instructions='Use "care".\nBegin.',
+        tools={"allow": ["get_card"], "deny": ["destructive_shell"]},
+    )
+    argv, *_ = calls[0]
+    assert argv[:5] == ["codex", "exec", "--json", "-c", "approval_policy=never"]
+    assert argv[argv.index("-C") + 1] == str(tmp_path)
+    assert argv[argv.index("-s") + 1] == "workspace-write"
+    assert argv[-4:] == ["resume", "thread", "--", "-prompt"]
+    assert "shell_tool" in argv
+    assert "model_auto_compact_token_limit=170000" in argv
+    assert 'mcp_servers.org.default_tools_approval_mode="approve"' in argv
+    assert 'mcp_servers.org.enabled_tools=["get_card"]' in argv
+    assert json.loads(next(x.split("=", 1)[1] for x in argv if x.startswith("developer_instructions="))) == (
+        'Use "care".\nBegin.'
+    )
+    assert "--ignore-user-config" not in argv
+    assert not any("dangerously" in part for part in argv)
+
+
+def test_claude_command_and_usage(process, tmp_path):
+    calls, outputs = process
+    outputs.extend((0, recorded("claude", name), "") for name in ("seed.jsonl", "resume.json"))
+    request = RunRequest(
+        "-hello", tmp_path, 15, config_dir=tmp_path / "config", model="haiku",
+        mcp_cmd=("python", "-m", "server"), writable_root=tmp_path,
+    )
+    adapter = claude()
+    first = adapter.run_headless(
+        request, instructions="Follow role instructions.",
+        tools={"allow": ["read_repo", "shell", "get_card", "write_task_card"],
+               "deny": ["write_task_card"]},
+    )
+    assert first.usage == Usage(15351, 13669, 4)
+    resumed = adapter.resume(request, first.session_id)
+    raw = json.loads(recorded("claude", "resume.json"))["usage"]
+    assert resumed.resumed and resumed.usage == Usage(
+        raw["cache_read_input_tokens"], raw["input_tokens"] + raw["cache_creation_input_tokens"],
+        raw["output_tokens"],
+    )
+    argv, _, env, _ = calls[0]
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert argv[argv.index("--append-system-prompt") + 1] == "Follow role instructions."
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--tools") + 1] == "Glob,Grep,Read"
+    assert argv[argv.index("--allowedTools") + 1] == "mcp__org__get_card"
+    assert json.loads(argv[argv.index("--mcp-config") + 1]) == {
+        "mcpServers": {"org": {"command": "python", "args": ["-m", "server"]}},
+    }
+    assert argv[-2:] == ["--", "-hello"]
+    assert env["CLAUDE_CONFIG_DIR"] == str(request.config_dir)
+    assert calls[1][0][-4:] == ["--resume", "fixture-session", "--", "-hello"]
+
+
+def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
+    calls, _ = process
+    adapter = agy()
+    request = RunRequest("do it", tmp_path, 15, mcp_cmd=("unused-server",))
+    adapter.run_headless(request, instructions="ROLE")
+    argv = calls[0][0]
+    assert argv[-2] == "-p"
+    assert argv[-1].startswith("ROLE\n")
+    assert ".org-outbox" in argv[-1] and argv[-1].endswith("do it")
+    assert "unused-server" not in argv
+    assert Capability.MCP_STDIO not in adapter.capabilities
+    assert Capability.WORKSPACE_WRITE_SANDBOX not in adapter.capabilities
+    assert adapter.run_headless(RunRequest("x", tmp_path, 1, writable_root=tmp_path)).error == (
+        RunError.OTHER
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("factory", "code", "stdout", "stderr", "expected"),
+    [
+        (codex, 1, "", recorded("codex", "busy.stderr"), RunError.SESSION_BUSY),
+        (codex, 1, "", "Error: Not logged in", RunError.AUTH),
+        (claude, 1, '{"type":"result","is_error":true,"result":"Not logged in"}', "", RunError.AUTH),
+        (claude, 0, '{"type":"result","is_error":true,"errors":["Quota exceeded"]}', "", RunError.QUOTA),
+        (agy, 1, '{"status":"ERROR","error":"Conversation is locked"}', "", RunError.SESSION_BUSY),
+        (agy, 1, '{"status":"ERROR","error":"Quota exhausted"}', "", RunError.QUOTA),
+        (agy, 1, "unexpected format", "", RunError.OTHER),
+        (codex, 0, "unknown future format", "", None),
+    ],
+)
+def test_error_classification(process, tmp_path, factory, code, stdout, stderr, expected):
+    _, outputs = process
+    outputs.append((code, stdout, stderr))
+    result = factory().run_headless(RunRequest("check", tmp_path, 5))
+    assert result.error == expected
+    assert result.usage is None
+    assert bool(result.exit_code) == bool(expected)
+
+
+def test_interactive_inherits_terminal(monkeypatch, tmp_path):
+    calls = []
+
+    def run(argv, **kwargs):
+        if argv[0] == "agy":
+            content = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+            assert "role details" in content
+            assert ".org-outbox" in content
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for factory in (codex, claude, agy):
+        assert factory().launch_interactive(tmp_path, "role details", ("server",)) == 0
+    assert "developer_instructions=" in " ".join(calls[0][0])
+    assert "--append-system-prompt" in calls[1][0]
+    assert not (tmp_path / "AGENTS.md").exists()
+    assert all("stdin" not in opts and opts["cwd"] == tmp_path for _, opts in calls)
+
+
+def test_version_and_auth_discovery(process, tmp_path):
+    calls, outputs = process
+    outputs.extend([(0, "codex-cli 0.179.0\n", ""), (0, "", ""), (1, "", ""), (124, "", "")])
+    adapter = codex()
+    assert adapter.version(cwd=tmp_path) == "codex-cli 0.179.0"
+    assert adapter.auth_status(cwd=tmp_path) is True
+    assert adapter.auth_status(cwd=tmp_path) is False
+    assert adapter.auth_status(cwd=tmp_path) is None
+    assert calls[0][0] == ["codex", "--version"]
+    assert calls[1][0] == ["codex", "login", "status"]
+    registry = default_registry()
+    assert [registry.get(x).provider for x in ("codex", "claude", "agy")] == ["codex", "claude", "agy"]
+
+
+def test_process_stdin_is_closed(tmp_path):
+    completed = _process.capture(
+        [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+        tmp_path, os.environ.copy(), 5,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "0"
+
+
+def test_timeout_kills_process_tree(tmp_path):
+    marker = tmp_path / "marker"
+    worker = (
+        "import sys, time; from pathlib import Path; "
+        "print('worker started', flush=True); time.sleep(3); Path(sys.argv[1]).touch()"
+    )
+    parent = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]).wait()"
+    )
+    result = _process.capture(
+        [sys.executable, "-c", parent, worker, str(marker)], tmp_path, os.environ.copy(), 1,
+    )
+    assert result.returncode == 124
+    assert "timed out" in result.stderr
+    assert "worker started" in result.stdout
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
+def test_read_outbox_validates_results_and_cards(tmp_path, card):
+    assert read_outbox(tmp_path) == []
+    directory = tmp_path / ".org-outbox"
+    directory.mkdir()
+    card_file = directory / "02.json"
+    result_file = directory / "01.json"
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["a/b"]}))
+    card_file.write_text(json.dumps({"kind": "card", "card": card}))
+    (directory / "partial.tmp").write_text("{")
+    assert [path for path, _ in read_outbox(tmp_path)] == [result_file, card_file]
+    card_file.write_text(json.dumps({"kind": "card", "card": {}}))
+    with pytest.raises(ValueError, match="02.json"):
+        read_outbox(tmp_path)
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["../a"]}))
+    with pytest.raises(ValueError, match="01.json"):
+        read_outbox(tmp_path)

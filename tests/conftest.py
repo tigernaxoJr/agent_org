@@ -7,6 +7,10 @@ from agent_org.board import Board
 def card():
     return {
         "id": "T-0123",
+        "title": "Support payment retries",
+        "description": "Make retries idempotent.",
+        "acceptance": ["A retry cannot debit the account twice."],
+        "kind": "task",
         "project": "billing-service",
         "role_id": "backend-dev",
         "scope": {"paths": ["src/billing/**"]},

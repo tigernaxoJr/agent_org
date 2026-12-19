@@ -1,0 +1,64 @@
+cli: claude
+verified_with: Claude Code 2.1.353
+verified_at: 2026-12-20
+contract_model: haiku
+capabilities:
+  version: {cmd: [claude, --version]}
+  run_headless: {cmd: [claude, -p, --output-format, stream-json, --verbose], test: tests/test_live.py}
+  interactive: {cmd: [claude]}
+  prompt: {args: ['--', '{prompt}']}
+  set_cwd: true
+  model: {args: [--model, '{model}']}
+  resume: {args: [--resume, '{session_id}'], test: tests/test_live.py}
+  fork: {args: [--resume, '{session_id}', --fork-session]}
+  concurrent_writer_guard: false
+  auto_compact_threshold: {args: [--autocompact, '{tokens}']} # help
+  usage_per_call:
+    format: jsonl_or_json
+    session_key: session_id
+    usage_event: result
+    failure_field: is_error
+    error_text_keys: [result, errors, terminal_reason]
+    input: input_tokens
+    cache_read: cache_read_input_tokens
+    cache_write: cache_creation_input_tokens
+    output: output_tokens
+    cumulative: false
+  quota_snapshot: {source: rate_limit_event}
+  auth_status: {cmd: [claude, auth, status, --json], ok_exit: 0, test: tests/test_live.py}
+  login: {cmd: [claude, auth, login]}
+  config_dir: {env: CLAUDE_CONFIG_DIR}
+  list_models: false
+  system_instructions: {args: [--append-system-prompt, '{instructions}']}
+  write_scope: {args: [--permission-mode, acceptEdits]}
+  tool_allowlist:
+    strategy: tool_list
+    args: [--tools, '{builtin_tools}']
+    default: [Read, Glob, Grep, Edit, Write]
+    role_tools:
+      read_repo: [Read, Glob, Grep]
+      write_repo: [Edit, Write]
+      edit_repo: [Edit, Write]
+      shell: [Bash]
+      bash: [Bash]
+      run_tests: [Bash]
+      git_commit: [Bash]
+    deny_shell: [destructive_shell]
+    shell_tools: [Bash]
+  mcp_inline:
+    strategy: json
+    server: org
+    args: [--mcp-config, '{mcp_json}']
+    allowed: [--allowedTools, '{mcp_tools}']
+    tool_name: 'mcp__{server}__{tool}'
+    trusted_server: 'mcp__{server}__*'
+  isolate_user_config:
+    args: [--setting-sources, '', --strict-mcp-config]
+  error_signatures:
+    auth: ['not logged in', 'authentication required', 'invalid api key']
+    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    session_busy: ['session (?:is )?(?:busy|locked|already in use)']
+notes:
+  - acceptEdits controls file tools. Bash breaks the workspace write boundary.
+  - Resumed sessions can retain the original system prompt snapshot.
+  - Quota and session busy signatures are conservative fallbacks and are not verified.

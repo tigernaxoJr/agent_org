@@ -1,0 +1,1 @@
+{"conversation_id":"fixture-conversation","status":"SUCCESS","response":"PINEAPPLE-42\n","duration_seconds":13.6067227,"num_turns":2,"usage":{"input_tokens":27974,"output_tokens":626,"thinking_tokens":444,"cache_read_tokens":0,"total_tokens":28600}}

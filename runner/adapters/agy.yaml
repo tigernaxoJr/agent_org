@@ -1,0 +1,45 @@
+cli: agy
+verified_with: agy 1.6.1
+verified_at: 2026-12-20
+contract_model: gemini-4-neon-low
+capabilities:
+  version: {cmd: [agy, --version]}
+  run_headless: {cmd: [agy, --output-format, json], test: tests/test_live.py}
+  interactive: {cmd: [agy]}
+  prompt: {args: [-p, '{prompt}']}
+  set_cwd: true
+  model: {args: [--model, '{model}']}
+  resume: {args: [--conversation, '{session_id}'], test: tests/test_live.py}
+  fork: false
+  concurrent_writer_guard: false
+  auto_compact_threshold: false
+  usage_per_call:
+    format: json
+    session_key: conversation_id
+    failure_field: status
+    success_value: SUCCESS
+    error_text_keys: [error, message, response, status]
+    input: input_tokens
+    cache_read: cache_read_tokens
+    output: output_tokens
+    input_includes_cache: true
+    cumulative: true
+  quota_snapshot: {cmd: [agy, usage, --json]}
+  auth_status: {cmd: [agy, login, --status], ok_exit: 0, test: tests/test_live.py}
+  login: {cmd: [agy, login]}
+  config_dir: {env: USERPROFILE}
+  list_models: {cmd: [agy, models]}
+  system_instructions: {strategy: first_message, interactive_file: AGENTS.md}
+  write_scope: false
+  tool_allowlist: false
+  mcp_inline: false
+  isolate_user_config: {source: profile_env}
+  error_signatures:
+    auth: ['not logged in', 'authentication required', 'invalid api key']
+    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    session_busy: ['(?:session|conversation) (?:is )?(?:busy|locked|already in use)']
+notes:
+  - USERPROFILE is the profile root. The CLI config lives under .gemini/antigravity-cli.
+  - Interactive instructions use the workdir instruction file. An existing file is preserved and instructions are shown to the operator.
+  - Usage appears cumulative on resume. The error signatures are unverified fallbacks.
+  - Sandbox does not constrain writes. Headless MCP tool calls were denied.

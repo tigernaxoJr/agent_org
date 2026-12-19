@@ -12,7 +12,7 @@ from time import monotonic, sleep, time
 from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
-from agent_org.config import RunnerConfig
+from agent_org.config import Limits, RunnerConfig
 from agent_org.validation import validate_card, validate_lesson
 
 type State = Literal["queued", "claimed", "in_review", "done", "blocked"]
@@ -47,6 +47,7 @@ class RunLog:
     uncached_input_tokens: int | None = None
     output_tokens: int | None = None
     retrieval: tuple[dict[str, Any], ...] = ()
+    error_kind: str | None = None
 
 
 class Board:
@@ -70,6 +71,30 @@ class Board:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
+        with self._write() as db:
+            self._ensure_columns(
+                db,
+                "cards",
+                {
+                    field: f"TEXT GENERATED ALWAYS AS (json_extract(body, '$.{field}')) VIRTUAL"
+                    for field in ("title", "description", "acceptance", "kind")
+                }
+                | {"dispatch_hold": "TEXT"},
+            )
+            self._ensure_columns(
+                db,
+                "runs",
+                {"submission": "TEXT", "base_head": "TEXT", "error_kind": "TEXT"},
+            )
+
+    @staticmethod
+    def _ensure_columns(
+        db: sqlite3.Connection, table: str, definitions: dict[str, str]
+    ) -> None:
+        columns = {row["name"] for row in db.execute(f"PRAGMA table_xinfo({table})")}
+        for name, definition in definitions.items():
+            if name not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
     @classmethod
     def from_config(cls, config: RunnerConfig) -> Self:
@@ -117,6 +142,7 @@ class Board:
             lease_expires_at=row["lease_expires_at"],
             waiting_capacity=bool(row["waiting_capacity"]),
             capacity_reset_at=row["capacity_reset_at"],
+            dispatch_hold=row["dispatch_hold"],
         )
         if row["state"] in ("done", "blocked"):
             body["outcome"] = row["state"]
@@ -178,7 +204,15 @@ class Board:
             return [self._card(row) for row in rows]
 
     def claim(
-        self, card_id: str, *, lease_seconds: float, run_id: str | None = None
+        self,
+        card_id: str,
+        *,
+        lease_seconds: float,
+        run_id: str | None = None,
+        limits: Limits | None = None,
+        provider: str | None = None,
+        role_version: str | None = None,
+        model_tier: str | None = None,
     ) -> Card | None:
         """Atomically claim an eligible queued card or return None."""
         if not math.isfinite(lease_seconds) or lease_seconds <= 0:
@@ -188,11 +222,23 @@ class Board:
             raise ValueError("run_id must be non-empty")
         with self._write() as db:
             now = time()
+            budget: int | None = None
+            if limits is not None:
+                budget = self._dispatch_budget(db, card_id, limits, now)
+                if budget <= 0:
+                    return None
+                if (
+                    db.execute(
+                        "SELECT COUNT(*) FROM cards WHERE state IN ('claimed', 'in_review')"
+                    ).fetchone()[0]
+                    >= limits.max_concurrency
+                ):
+                    return None
             rows = db.execute(
                 """
                 UPDATE cards
                 SET state = 'claimed', run_id = :run_id, lease_expires_at = :expires_at,
-                    waiting_capacity = 0, capacity_reset_at = NULL
+                    waiting_capacity = 0, capacity_reset_at = NULL, dispatch_hold = NULL
                 WHERE id = :card_id AND state = 'queued'
                   AND (waiting_capacity = 0 OR capacity_reset_at <= :now)
                   AND (SELECT stopped FROM board_settings WHERE id = 1) = 0
@@ -209,11 +255,65 @@ class Board:
                 return None
             card = self._card(rows[0])
             db.execute(
-                "INSERT INTO runs (run_id, card_id, role_id, claimed_at) VALUES (?, ?, ?, ?)",
-                (run_id, card_id, card["role_id"], now),
+                """
+                INSERT INTO runs
+                    (run_id, card_id, role_id, claimed_at, provider, role_version, model_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    card_id,
+                    card["role_id"],
+                    now,
+                    provider,
+                    role_version,
+                    model_tier,
+                ),
             )
             self._transition(db, card_id, run_id, "queued", "claimed", now)
+            card["token_budget"] = budget
             return card
+
+    @staticmethod
+    def _dispatch_budget(
+        db: sqlite3.Connection, card_id: str, limits: Limits, now: float
+    ) -> int:
+        tokens = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
+                    + COALESCE(output_tokens, 0)"""
+        card_spent = db.execute(
+            f"SELECT COALESCE(SUM({tokens}), 0) FROM runs WHERE card_id = ?", (card_id,)
+        ).fetchone()[0]
+        day_spent = db.execute(
+            f"SELECT COALESCE(SUM({tokens}), 0) FROM runs WHERE recorded_at >= ?",
+            (now // 86400 * 86400,),
+        ).fetchone()[0]
+        card_left = limits.tokens_per_card - card_spent
+        day_left = limits.tokens_per_day - day_spent
+        reason = None
+        if card_left <= 0:
+            reason = "card_token_budget"
+        elif day_left <= 0:
+            reason = "daily_token_budget"
+        db.execute(
+            "UPDATE cards SET dispatch_hold = ? WHERE id = ? AND state = 'queued'"
+            " AND dispatch_hold IS NOT ?",
+            (reason, card_id, reason),
+        )
+        return int(min(card_left, day_left))
+
+    @contextmanager
+    def watch(self) -> Iterator[sqlite3.Connection]:
+        """Keep a connection open to observe other connections' commits via data_version."""
+        with self._connect() as db:
+            yield db
+
+    def refresh_budget_holds(self, limits: Limits) -> None:
+        with self._write() as db:
+            now = time()
+            for row in db.execute(
+                "SELECT id FROM cards WHERE state = 'queued' AND dispatch_hold IS NOT NULL"
+            ).fetchall():
+                self._dispatch_budget(db, row["id"], limits, now)
 
     @staticmethod
     def _require(
@@ -328,14 +428,27 @@ class Board:
             )
 
     def requeue_no_penalty(
-        self, card_id: str, run_id: str, *, reason: TemporaryFailure
+        self,
+        card_id: str,
+        run_id: str,
+        *,
+        reason: TemporaryFailure,
+        retry_at: float | None = None,
     ) -> Card:
         if reason not in ("auth", "quota", "session_busy"):
             raise ValueError(f"Invalid temporary failure: {reason}")
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "claimed", run_id, now)
-            return self._move(db, row, "queued", now, reason=reason)
+            return self._move(
+                db,
+                row,
+                "queued",
+                now,
+                reason=reason,
+                waiting=retry_at is not None,
+                reset_at=retry_at,
+            )
 
     def waiting_capacity(
         self, card_id: str, *, reset_at: float | None, run_id: str | None = None
@@ -435,7 +548,7 @@ class Board:
     def record_run(self, run_id: str, log: RunLog) -> None:
         """Save observed results of a claimed run, independently of its card's current state."""
         fields = asdict(log)
-        fields["skills"] = json.dumps(log.skills, ensure_ascii=False)
+        del fields["skills"]
         fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
         with self._write() as db:
             assignments = ", ".join(f"{name} = :{name}" for name in fields)
@@ -445,18 +558,111 @@ class Board:
             )
             if not result.rowcount:
                 raise KeyError(run_id)
+            for skill in log.skills:
+                self._append_skill(db, "runs", run_id, skill)
+
+    def prepare_run(self, card_id: str, run_id: str, base_head: str) -> None:
+        with self._write() as db:
+            self._require_run(db, card_id, "claimed", run_id, time())
+            db.execute(
+                "UPDATE runs SET base_head = ? WHERE run_id = ?", (base_head, run_id)
+            )
+
+    def submit_result(
+        self, card_id: str, run_id: str, submission: dict[str, Any]
+    ) -> None:
+        with self._write() as db:
+            self._require_run(db, card_id, "claimed", run_id, time())
+            db.execute(
+                "UPDATE runs SET submission = ? WHERE run_id = ?",
+                (json.dumps(submission, ensure_ascii=False), run_id),
+            )
+
+    def start_interactive(self, role_id: str, provider: str) -> str:
+        run_id = uuid4().hex
+        with self._write() as db:
+            db.execute(
+                """INSERT INTO interactive_runs (run_id, role_id, provider, started_at)
+                   VALUES (?, ?, ?, ?)""",
+                (run_id, role_id, provider, time()),
+            )
+        return run_id
+
+    def finish_interactive(self, run_id: str, exit_code: int) -> None:
+        with self._write() as db:
+            db.execute(
+                "UPDATE interactive_runs SET finished_at = ?, exit_code = ? WHERE run_id = ?",
+                (time(), exit_code, run_id),
+            )
+
+    def record_skill(
+        self, role_id: str, run_id: str, skill: dict[str, Any], *, card_id: str | None
+    ) -> None:
+        with self._write() as db:
+            if card_id is not None:
+                row = self._require_run(db, card_id, "claimed", run_id, time())
+                if json.loads(row["body"])["role_id"] != role_id:
+                    raise PermissionError("Run belongs to another role")
+                table = "runs"
+            else:
+                active = db.execute(
+                    """SELECT 1 FROM interactive_runs
+                       WHERE run_id = ? AND role_id = ? AND finished_at IS NULL""",
+                    (run_id, role_id),
+                ).fetchone()
+                if active is None:
+                    raise PermissionError(
+                        "Interactive run is inactive or belongs to another role"
+                    )
+                table = "interactive_runs"
+            self._append_skill(db, table, run_id, skill)
+
+    @staticmethod
+    def _append_skill(
+        db: sqlite3.Connection, table: str, run_id: str, skill: dict[str, Any]
+    ) -> None:
+        skills = json.loads(
+            db.execute(
+                f"SELECT skills FROM {table} WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        )
+        if skill not in skills:
+            skills.append(skill)
+            db.execute(
+                f"UPDATE {table} SET skills = ? WHERE run_id = ?",
+                (json.dumps(skills, ensure_ascii=False), run_id),
+            )
+
+    @staticmethod
+    def _run(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            **dict(row),
+            "resumed": bool(row["resumed"]),
+            "forked": bool(row["forked"]),
+            "skills": json.loads(row["skills"]),
+            "retrieval": json.loads(row["retrieval"]),
+            "submission": json.loads(row["submission"]) if row["submission"] else None,
+        }
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
                 "SELECT * FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
-            if row is None:
-                return None
-            return {
-                **dict(row),
-                "resumed": bool(row["resumed"]),
-                "forked": bool(row["forked"]),
-                "skills": json.loads(row["skills"]),
-                "retrieval": json.loads(row["retrieval"]),
-            }
+            return self._run(row) if row is not None else None
+
+    def runs_for_card(self, card_id: str) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM runs WHERE card_id = ? ORDER BY claimed_at, run_id",
+                (card_id,),
+            )
+            return [self._run(row) for row in rows]
+
+    def active_runs(self) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT runs.*, cards.state FROM runs JOIN cards USING (run_id)
+                   ORDER BY claimed_at, runs.run_id"""
+            )
+            return [self._run(row) for row in rows]

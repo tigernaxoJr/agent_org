@@ -2,7 +2,7 @@
 
 import json
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from threading import Lock
 from typing import Self
@@ -18,12 +18,15 @@ class FakeAdapter:
             Capability.SET_CWD,
             Capability.USAGE_PER_CALL,
             Capability.ERROR_SIGNATURES,
+            Capability.MCP_STDIO,
+            Capability.WORKSPACE_WRITE_SANDBOX,
         }
     )
 
     def __init__(self, recordings: Iterable[RunResult]) -> None:
         self._recordings = deque(recordings)
         self._requests: list[RunRequest] = []
+        self.interactive_calls: list[tuple[Path, str, tuple[str, ...]]] = []
         self._lock = Lock()
 
     @classmethod
@@ -48,9 +51,18 @@ class FakeAdapter:
         with self._lock:
             return tuple(self._requests)
 
-    def run_headless(self, request: RunRequest) -> RunResult:
+    def run_headless(
+        self, request: RunRequest, *, tools: Mapping[str, Sequence[str]] | None = None
+    ) -> RunResult:
         with self._lock:
             if not self._recordings:
                 raise RuntimeError("Fake adapter has no recordings left")
             self._requests.append(request)
             return self._recordings.popleft()
+
+    def launch_interactive(
+        self, workdir: Path, instructions: str, mcp_cmd: tuple[str, ...]
+    ) -> int:
+        with self._lock:
+            self.interactive_calls.append((workdir, instructions, mcp_cmd))
+            return self._recordings.popleft().exit_code if self._recordings else 0
