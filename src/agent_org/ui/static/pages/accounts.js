@@ -78,15 +78,28 @@ function profileCard(profile, buckets, now) {
           "div",
           { class: "tiers" },
           h("span", { class: "tiers-label" }, "可用等級"),
-          ...tiers.map(([tier, state]) =>
-            h("span", { class: cls("tier-chip", `tone-${TIER_TONE[state] ?? "muted"}`), "data-tip": `${label(TIER_LABEL, tier)}等級：${label(TIER_STATE_LABEL, state)}`, tabindex: 0 }, h("span", { class: "dot" }), label(TIER_LABEL, tier), h("span", { class: "tier-state" }, label(TIER_STATE_LABEL, state))),
-          ),
+          ...tiers.map(([tier, state]) => {
+            const model = profile.tier_models?.[tier];
+            return h(
+              "span",
+              { class: cls("tier-chip", `tone-${TIER_TONE[state] ?? "muted"}`), "data-tip": `${label(TIER_LABEL, tier)}等級${model ? ` → ${model}` : ""}：${label(TIER_STATE_LABEL, state)}`, tabindex: 0 },
+              h("span", { class: "dot" }),
+              h("span", { class: "tier-name" }, label(TIER_LABEL, tier)),
+              model ? h("span", { class: "mono tier-model" }, model) : null,
+              h("span", { class: "tier-state" }, label(TIER_STATE_LABEL, state)),
+            );
+          }),
         )
       : null,
     buckets.length
       ? h("div", { class: "buckets" }, ...buckets.map((b) => bucketRow(b, now)))
       : h("div", { class: "muted small pad-y" }, "尚未觀察到額度數據。Runner 探測或下一次執行後會出現。"),
   );
+}
+
+function modelList(models) {
+  if (!models?.length) return null;
+  return h("div", { class: "models" }, h("span", { class: "models-label" }, "執行中觀察到的模型"), ...models.map((m) => h("span", { class: "mono model-chip" }, m)));
 }
 
 function adapterSummary(adapters) {
@@ -174,6 +187,7 @@ export default {
               { class: "panel provider" },
               h("header", { class: "provider-head" }, h("h2", { class: "provider-name" }, provider), h("div", { class: "provider-meta" }, ...adapterSummary(mine))),
               adapterWarning(mine),
+              modelList(data.available_models?.[provider]),
               cards.length ? h("div", { class: "profiles" }, ...cards) : h("div", { class: "muted small pad" }, `還沒有登入的帳號。執行 org login ${provider}。`),
               capabilityList(mine, provider, openSet),
             );

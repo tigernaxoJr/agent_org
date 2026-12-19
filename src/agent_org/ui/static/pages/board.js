@@ -58,7 +58,12 @@ function summary(data) {
   );
 }
 
-function activeTable(runs) {
+function cardCell(id, title) {
+  const href = `#/history/${encodeURIComponent(id)}`;
+  return h("a", { class: "card-cell", href }, h("span", { class: "card-cell-title" }, title ?? id ?? "—"), title ? h("span", { class: "mono card-cell-id" }, id) : null);
+}
+
+function activeTable(runs, titles) {
   if (!runs.length) {
     return h("div", { class: "panel quiet" }, h("div", { class: "quiet-line" }, icon("pulse", 16), "目前沒有執行中的工作。新卡被領取後會出現在這裡。"));
   }
@@ -80,7 +85,7 @@ function activeTable(runs) {
           h(
             "tr",
             { class: "row-link", onclick: () => (location.hash = `#/history/${encodeURIComponent(run.card_id)}`) },
-            h("td", null, h("a", { class: "mono strong", href: `#/history/${encodeURIComponent(run.card_id)}` }, run.card_id ?? "—")),
+            h("td", null, cardCell(run.card_id, titles.get(run.card_id))),
             h("td", null, statePill(run.state)),
             h("td", null, run.role_id ?? "—"),
             h("td", null, runLine(run)),
@@ -114,6 +119,7 @@ function cardItem(card, run) {
       h("span", { class: "mono kcard-id" }, card.id ?? "（無法顯示的 ID）"),
       card.model_tier ? h("span", { class: "tier", "data-tip": "路由等級" }, label(TIER_LABEL, card.model_tier)) : null,
     ),
+    card.title ? h("div", { class: "kcard-title" }, card.title) : null,
     h("div", { class: "kcard-meta" }, card.project ?? "—", h("span", { class: "sep" }, "·"), card.role_id ?? "—"),
     run
       ? h(
@@ -172,7 +178,7 @@ export default {
       }
       body.replaceChildren(
         summary(data),
-        section("正在進行", `${runs.size} 個 run`, activeTable(data.active_runs ?? [])),
+        section("正在進行", `${runs.size} 個 run`, activeTable(data.active_runs ?? [], new Map(STATES.flatMap((s) => data.cards[s] ?? []).map((c) => [c.id, c.title])))),
         section(
           "各狀態",
           null,

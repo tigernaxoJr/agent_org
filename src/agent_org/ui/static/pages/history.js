@@ -27,14 +27,14 @@ function indexRows(cards, filter, state) {
   return cards.filter(
     (card) =>
       (state === "all" || card.state === state) &&
-      (!needle || [card.id, card.project, card.role_id].some((v) => v && v.toLowerCase().includes(needle))),
+      (!needle || [card.id, card.title, card.project, card.role_id].some((v) => v && v.toLowerCase().includes(needle))),
   );
 }
 
 function mountIndex(root) {
   let cards = [];
   let state = "all";
-  const input = h("input", { class: "search", type: "search", placeholder: "搜尋卡片 ID、專案或職位", "aria-label": "搜尋卡片" });
+  const input = h("input", { class: "search", type: "search", placeholder: "搜尋標題、卡片 ID、專案或職位", "aria-label": "搜尋卡片" });
   const filters = h("div");
   const list = h("div", { class: "page-body" });
   const draw = () => {
@@ -71,7 +71,11 @@ function mountIndex(root) {
                   return h(
                     "tr",
                     { class: "row-link", onclick: () => (location.hash = href) },
-                    h("td", null, h("a", { class: "mono strong", href }, card.id ?? "—"), card.kind === "role_request" ? [" ", tag("職位申請", "info")] : null),
+                    h(
+                      "td",
+                      { class: "card-col" },
+                      h("a", { class: "card-cell", href }, h("span", { class: "card-cell-title" }, card.title ?? card.id ?? "—", card.kind === "role_request" ? [" ", tag("職位申請", "info")] : null), card.title ? h("span", { class: "mono card-cell-id" }, card.id) : null),
+                    ),
                     h("td", null, statePill(card.state)),
                     h("td", null, card.project ?? "—"),
                     h("td", null, card.role_id ?? "—"),
@@ -188,18 +192,21 @@ function timeline(data) {
   const runIndex = new Map(runs.map((run, i) => [run.run_id, i + 1]));
   const placed = new Set();
   const events = [];
+  const reasons = [...(data.rejections ?? [])];
+  const takeReason = (t) => {
+    const index = reasons.findIndex((r) => r.run_id === t.run_id && (r.occurred_at == null || Math.abs(r.occurred_at - t.occurred_at) < 1));
+    return index < 0 ? null : reasons.splice(index, 1)[0].reason;
+  };
   for (const t of data.transitions ?? []) {
     const key = `${t.from_state ?? "null"}>${t.to_state}`;
     const [title, note, tone] = TRANSITIONS[key] ?? [`${label(STATE_LABEL, t.from_state, "（無）")} → ${label(STATE_LABEL, t.to_state)}`, null, "neutral"];
     const run = key === "queued>claimed" ? runs.find((r) => r.run_id === t.run_id) : null;
     const extras = [];
-    if (t.has_reason) {
-      const rejected = t.from_state === "in_review";
-      extras.push(tag(rejected ? "已記錄打回原因" : "已記錄原因", rejected ? "warn" : "muted", "原因全文不經讀取 API 公開"));
-    }
+    const reason = t.from_state === "in_review" && t.has_reason ? takeReason(t) : null;
+    if (t.has_reason && !reason) extras.push(tag("已記錄原因", "muted", "原因內容不經讀取 API 公開"));
     if (t.has_lesson) extras.push(tag("附教訓", "muted", "下次執行會帶上這則教訓"));
     if (run) placed.add(run.run_id);
-    events.push({ at: t.occurred_at, title, note, tone, extras, run });
+    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason });
   }
   for (const run of runs) {
     if (!placed.has(run.run_id)) events.push({ at: run.claimed_at, title: "執行", tone: "info", extras: [], run });
@@ -220,6 +227,7 @@ function timeline(data) {
           { class: "tl-body" },
           h("div", { class: "tl-title" }, event.title, ...event.extras.map((x) => [" ", x])),
           event.note ? h("div", { class: "tl-note" }, event.note) : null,
+          event.reason ? h("blockquote", { class: "reason" }, h("div", { class: "reason-label" }, "打回原因"), h("div", { class: "reason-text" }, event.reason)) : null,
           event.run ? runBlock(event.run, runIndex.get(event.run.run_id), data.card.run_id === event.run.run_id && event.run.recorded_at == null) : null,
         ),
       ),
@@ -250,6 +258,22 @@ function cardSummary(data) {
   );
 }
 
+function cardContent(card) {
+  const acceptance = (card.acceptance ?? []).filter(Boolean);
+  if (!card.description && !acceptance.length) return null;
+  return h(
+    "div",
+    { class: "panel pad content" },
+    card.description ? [h("div", { class: "content-label" }, "描述"), h("p", { class: "content-text" }, card.description)] : null,
+    acceptance.length
+      ? [
+          h("div", { class: "content-label" }, `驗收標準（${acceptance.length}）`),
+          h("ul", { class: "checklist" }, ...acceptance.map((item) => h("li", { class: card.state === "done" ? "is-done" : null }, h("span", { class: "check", "aria-hidden": "true" }), h("span", null, item)))),
+        ]
+      : null,
+  );
+}
+
 function mountCard(root, route) {
   const head = h("div");
   const body = h("div", { class: "page-body" });
@@ -258,17 +282,20 @@ function mountCard(root, route) {
   const update = (data) => {
     const card = data.card;
     const meta = [card.project, card.role_id, card.kind === "role_request" ? "職位申請" : "任務", card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null].filter(Boolean).join(" · ");
-    head.replaceChildren(pageHead(h("span", { class: "mono" }, card.id ?? route.param), meta, statePill(card.state)));
+    head.replaceChildren(pageHead(card.title ?? h("span", { class: "mono" }, card.id ?? route.param), h("span", null, card.title ? [h("span", { class: "mono id-chip" }, card.id), " "] : null, meta), statePill(card.state)));
+    document.title = `${card.title ?? card.id} · 任務歷史 · Agent Org`;
     const notes = [];
     if (card.dispatch_hold) notes.push(tag("暫停派工：token 預算不足", "warn"));
     if (card.waiting_capacity) notes.push(tag("等待 provider 額度", "warn"));
     if (card.has_lesson) notes.push(tag("附有教訓", "muted"));
+    const content = cardContent(card);
+    const flow = section("時間軸", `${(data.transitions ?? []).length} 次狀態變更 · ${(data.runs ?? []).length} 次執行`, h("div", { class: "panel pad" }, timeline(data)));
     body.replaceChildren(
       ...[
         cardSummary(data),
-      notes.length ? h("div", { class: "note-row" }, ...notes) : null,
-      section("時間軸", `${(data.transitions ?? []).length} 次狀態變更 · ${(data.runs ?? []).length} 次執行`, h("div", { class: "panel pad" }, timeline(data))),
-        h("p", { class: "footnote" }, "卡片標題、描述與打回原因全文不經讀取 API 提供；這裡只顯示可公開的中繼資料。"),
+        notes.length ? h("div", { class: "note-row" }, ...notes) : null,
+        content ? h("div", { class: "card-layout" }, flow, h("aside", { class: "card-aside" }, section("卡片內容", null, content))) : flow,
+        h("p", { class: "footnote" }, "文字內容經讀取 API 過濾，疑似憑證的字串會顯示為 [redacted]。"),
       ].filter(Boolean),
     );
   };

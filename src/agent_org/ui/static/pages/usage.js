@@ -31,15 +31,18 @@ function options(route) {
   };
 }
 
+const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+// 本機日期（YYYY-MM-DD）；用量 API 以同一個時區分組。
 function isoDay(date) {
-  return date.toISOString().slice(0, 10);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
 function sinceDay(range) {
   if (range === "all") return null;
   const day = new Date();
-  day.setUTCHours(0, 0, 0, 0);
-  day.setUTCDate(day.getUTCDate() - Number(range) + 1);
+  day.setHours(0, 0, 0, 0);
+  day.setDate(day.getDate() - Number(range) + 1);
   return isoDay(day);
 }
 
@@ -79,10 +82,10 @@ function dateChart(rows, range) {
   let days = rows.map((r) => r.group);
   if (range !== "all") {
     days = [];
-    const start = new Date(`${sinceDay(range)}T00:00:00Z`);
+    const start = new Date(`${sinceDay(range)}T00:00:00`);
     for (let i = 0; i < Number(range); i += 1) {
       const day = new Date(start);
-      day.setUTCDate(start.getUTCDate() + i);
+      day.setDate(start.getDate() + i);
       days.push(isoDay(day));
     }
   }
@@ -169,7 +172,18 @@ export default {
   async load(route) {
     const { group, range } = options(route);
     const since = sinceDay(range);
-    const data = await get(`/usage?group_by=${group}${since ? `&since=${since}` : ""}`);
+    const params = new URLSearchParams({ group_by: group });
+    if (since) params.set("since", since);
+    if (group === "date" && TIME_ZONE) params.set("tz", TIME_ZONE);
+    let data;
+    try {
+      data = await get(`/usage?${params}`);
+    } catch (error) {
+      // 伺服器不認得瀏覽器的時區名稱時，改用伺服器的本機時區。
+      if (error.status !== 400 || !params.has("tz")) throw error;
+      params.delete("tz");
+      data = await get(`/usage?${params}`);
+    }
     return { ...data, range };
   },
   mount(root, route) {
@@ -208,7 +222,7 @@ export default {
           stat("快取命中率", pct(cacheRate(totals), 1), "全部輸入加權"),
           stat("執行次數", num(totals.runs)),
         ),
-        section(`依${groupName}`, data.group_by === "date" ? h("div", { class: "legend-row" }, h("span", { class: "muted" }, "日期以 UTC 計"), legend()) : legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
+        section(`依${groupName}`, legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
         section("明細", rangeText === "全部" ? "全部期間" : `最近 ${rangeText}`, table(rows, data.group_by)),
       );
     };

@@ -75,15 +75,18 @@ def test_ui_serves_static_files_and_api(org, card):
             status, headers, body = fetch(conn, path)
             assert status == 200, path
             assert headers["Content-Type"].startswith("application/json")
-            assert "private title" not in body.decode()
+            assert b"ghp_secret" not in body
             json.loads(body)
         status, _, body = fetch(conn, "/api/board")
-        assert json.loads(body)["counts"]["queued"] == 1
+        board = json.loads(body)
+        assert board["counts"]["queued"] == 1
+        assert board["cards"]["queued"][0]["title"] == "private title [redacted]"
 
         for path, expected in (
             ("/api/card_history/unknown", 404),
             ("/api/nope", 404),
             ("/api/usage?group_by=bogus", 400),
+            ("/api/usage?tz=Invalid%2FZone", 400),
             ("/missing.js", 404),
             ("/../pyproject.toml", 404),
             ("/%2e%2e/pyproject.toml", 404),
