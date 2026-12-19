@@ -1,0 +1,7 @@
+projects:
+  - id: example
+    # Relative paths are resolved from this file's directory.
+    repo: ../../example-test-repo
+    default_branch: main
+    test: uv run pytest
+    lint: uv run ruff check

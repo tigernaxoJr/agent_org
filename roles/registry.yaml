@@ -1,0 +1,11 @@
+# 職位總表。派工與新增職位前先查這份（規格見 doc/agent-org-bootstrap/roles.md）。
+# 只有 status: active 的職位可被派工；新職位先登記為 draft，經人核准才改 active。
+roles:
+  - id: orchestrator
+    title: "Task Orchestrator"
+    version: "1"
+    status: active
+    path: roles/orchestrator
+    capabilities: [planning, delegation, acceptance-criteria]
+    model_tier: medium
+    preferred_cli: codex

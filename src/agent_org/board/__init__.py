@@ -1,0 +1,462 @@
+"""SQLite storage for the Runner and the future board MCP server."""
+
+import builtins
+import json
+import math
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import monotonic, sleep, time
+from typing import Any, Literal, Self, cast
+from uuid import uuid4
+
+from agent_org.config import RunnerConfig
+from agent_org.validation import validate_card, validate_lesson
+
+type State = Literal["queued", "claimed", "in_review", "done", "blocked"]
+type Card = dict[str, Any]
+type TemporaryFailure = Literal["auth", "quota", "session_busy"]
+
+_BUSY_TIMEOUT_MS = 5000
+
+
+class InvalidTransition(ValueError):
+    """The card state, lease or run ID does not permit this operation."""
+
+
+@dataclass(frozen=True)
+class RunLog:
+    """Observed metadata for one run. Unavailable measurements are None."""
+
+    role_version: str | None = None
+    skill_commit_sha: str | None = None
+    skills: tuple[dict[str, Any], ...] = ()
+    exit_code: int | None = None
+    artifact_path: str | None = None
+    provider: str | None = None
+    profile: str | None = None
+    model: str | None = None
+    model_tier: Literal["high", "medium", "low"] | None = None
+    cli_version: str | None = None
+    session_id: str | None = None
+    resumed: bool = False
+    forked: bool = False
+    cached_input_tokens: int | None = None
+    uncached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    retrieval: tuple[dict[str, Any], ...] = ()
+
+
+class Board:
+    """A process-safe board. Each call opens its own connection.
+
+    All timestamps are Unix seconds in UTC. Pass the run ID from claim()
+    to worker/reviewer operations so an old run cannot change a reclaimed card.
+    """
+
+    def __init__(self, path: Path, *, max_retries: int = 3) -> None:
+        if (
+            isinstance(max_retries, bool)
+            or not isinstance(max_retries, int)
+            or max_retries < 0
+        ):
+            raise ValueError("max_retries must be a non-negative integer")
+        self.path = path.resolve()
+        self.max_retries = max_retries
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as db:
+            self._enable_wal(db)
+            schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
+
+    @classmethod
+    def from_config(cls, config: RunnerConfig) -> Self:
+        return cls(config.board_path, max_retries=config.limits.max_retries)
+
+    @staticmethod
+    def _enable_wal(db: sqlite3.Connection) -> None:
+        # A concurrent first open may briefly lock the journal mode change.
+        deadline = monotonic() + _BUSY_TIMEOUT_MS / 1000
+        while True:
+            try:
+                mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            except sqlite3.OperationalError as error:
+                if (
+                    error.sqlite_errorcode != sqlite3.SQLITE_BUSY
+                    or monotonic() >= deadline
+                ):
+                    raise
+                sleep(0.01)
+            else:
+                if mode != "wal":
+                    raise RuntimeError(f"Could not enable SQLite WAL mode: {mode}")
+                return
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self._connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def _card(row: sqlite3.Row) -> Card:
+        body = cast(Card, json.loads(row["body"]))
+        body.update(
+            state=row["state"],
+            run_id=row["run_id"],
+            lease_expires_at=row["lease_expires_at"],
+            waiting_capacity=bool(row["waiting_capacity"]),
+            capacity_reset_at=row["capacity_reset_at"],
+        )
+        if row["state"] in ("done", "blocked"):
+            body["outcome"] = row["state"]
+        return body
+
+    @staticmethod
+    def _transition(
+        db: sqlite3.Connection,
+        card_id: str,
+        run_id: str | None,
+        before: str | None,
+        after: State,
+        now: float,
+        *,
+        reason: str | None = None,
+        lesson: str | None = None,
+    ) -> None:
+        db.execute(
+            """
+            INSERT INTO transitions (card_id, run_id, from_state, to_state, occurred_at, reason,
+                                     lesson)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (card_id, run_id, before, after, now, reason, lesson),
+        )
+
+    def create_card(self, card: Card) -> Card:
+        validate_card(card)
+        if (
+            card.get("retry_count")
+            or card.get("rejections")
+            or {"lesson", "outcome"} & card.keys()
+        ):
+            raise ValueError("New cards cannot include prior outcomes or rejections")
+        body = json.dumps(
+            {**card, "retry_count": 0, "rejections": []}, ensure_ascii=False
+        )
+        with self._write() as db:
+            row = db.execute(
+                "INSERT INTO cards (id, body, state) VALUES (?, ?, 'queued') RETURNING *",
+                (card["id"], body),
+            ).fetchall()[0]
+            self._transition(db, card["id"], None, None, "queued", time())
+            return self._card(row)
+
+    def get(self, card_id: str) -> Card | None:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+            return self._card(row) if row is not None else None
+
+    def list(self, *, state: State | None = None) -> list[Card]:
+        with self._connect() as db:
+            if state is None:
+                rows = db.execute("SELECT * FROM cards ORDER BY id")
+            else:
+                rows = db.execute(
+                    "SELECT * FROM cards WHERE state = ? ORDER BY id", (state,)
+                )
+            return [self._card(row) for row in rows]
+
+    def claim(
+        self, card_id: str, *, lease_seconds: float, run_id: str | None = None
+    ) -> Card | None:
+        """Atomically claim an eligible queued card or return None."""
+        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive and finite")
+        run_id = uuid4().hex if run_id is None else run_id
+        if not run_id.strip():
+            raise ValueError("run_id must be non-empty")
+        with self._write() as db:
+            now = time()
+            rows = db.execute(
+                """
+                UPDATE cards
+                SET state = 'claimed', run_id = :run_id, lease_expires_at = :expires_at,
+                    waiting_capacity = 0, capacity_reset_at = NULL
+                WHERE id = :card_id AND state = 'queued'
+                  AND (waiting_capacity = 0 OR capacity_reset_at <= :now)
+                  AND (SELECT stopped FROM board_settings WHERE id = 1) = 0
+                RETURNING *
+                """,
+                {
+                    "run_id": run_id,
+                    "expires_at": now + lease_seconds,
+                    "card_id": card_id,
+                    "now": now,
+                },
+            ).fetchall()
+            if not rows:
+                return None
+            card = self._card(rows[0])
+            db.execute(
+                "INSERT INTO runs (run_id, card_id, role_id, claimed_at) VALUES (?, ?, ?, ?)",
+                (run_id, card_id, card["role_id"], now),
+            )
+            self._transition(db, card_id, run_id, "queued", "claimed", now)
+            return card
+
+    @staticmethod
+    def _require(
+        db: sqlite3.Connection,
+        card_id: str,
+        *states: State,
+    ) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if row is None:
+            raise KeyError(card_id)
+        if row["state"] not in states:
+            raise InvalidTransition(
+                f"{card_id} is {row['state']}; expected {' or '.join(states)}"
+            )
+        return cast(sqlite3.Row, row)
+
+    def _require_run(
+        self,
+        db: sqlite3.Connection,
+        card_id: str,
+        state: State,
+        run_id: str,
+        now: float,
+    ) -> sqlite3.Row:
+        row = self._require(db, card_id, state)
+        if run_id != row["run_id"]:
+            raise InvalidTransition(f"{card_id} belongs to another run")
+        if state == "claimed" and row["lease_expires_at"] <= now:
+            raise InvalidTransition(f"{card_id} has an expired lease")
+        return row
+
+    def _move(
+        self,
+        db: sqlite3.Connection,
+        row: sqlite3.Row,
+        state: State,
+        now: float,
+        *,
+        reason: str | None = None,
+        lesson: str | None = None,
+        body: str | None = None,
+        waiting: bool = False,
+        reset_at: float | None = None,
+    ) -> Card:
+        updated = db.execute(
+            """
+            UPDATE cards SET state = ?, run_id = ?, lease_expires_at = NULL,
+                body = COALESCE(?, body), waiting_capacity = ?, capacity_reset_at = ?
+            WHERE id = ? RETURNING *
+            """,
+            (
+                state,
+                row["run_id"] if state == "in_review" else None,
+                body,
+                waiting,
+                reset_at,
+                row["id"],
+            ),
+        ).fetchall()[0]
+        self._transition(
+            db,
+            row["id"],
+            row["run_id"],
+            row["state"],
+            state,
+            now,
+            reason=reason,
+            lesson=lesson,
+        )
+        return self._card(updated)
+
+    def complete(self, card_id: str, run_id: str) -> Card:
+        """Submit a run for acceptance checks."""
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "claimed", run_id, now)
+            return self._move(db, row, "in_review", now)
+
+    def review(self, card_id: str, run_id: str) -> Card:
+        """Accept a submitted run and mark the card done."""
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", run_id, now)
+            return self._move(db, row, "done", now)
+
+    def reject(
+        self, card_id: str, run_id: str, *, reason: str, lesson: dict[str, Any]
+    ) -> Card:
+        if not reason.strip():
+            raise ValueError("A rejection requires a reason")
+        validate_lesson(lesson)
+        if lesson["source_card"] != card_id:
+            raise ValueError("lesson.source_card must identify the rejected card")
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", run_id, now)
+            body = json.loads(row["body"])
+            body["retry_count"] += 1
+            body["rejections"].append(reason)
+            body["lesson"] = lesson
+            state: State = (
+                "blocked" if body["retry_count"] > self.max_retries else "queued"
+            )
+            return self._move(
+                db,
+                row,
+                state,
+                now,
+                reason=reason,
+                lesson=json.dumps(lesson, ensure_ascii=False),
+                body=json.dumps(body, ensure_ascii=False),
+            )
+
+    def requeue_no_penalty(
+        self, card_id: str, run_id: str, *, reason: TemporaryFailure
+    ) -> Card:
+        if reason not in ("auth", "quota", "session_busy"):
+            raise ValueError(f"Invalid temporary failure: {reason}")
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "claimed", run_id, now)
+            return self._move(db, row, "queued", now, reason=reason)
+
+    def waiting_capacity(
+        self, card_id: str, *, reset_at: float | None, run_id: str | None = None
+    ) -> Card:
+        """Defer a queued card, or requeue its active run without penalty."""
+        if reset_at is not None and not math.isfinite(reset_at):
+            raise ValueError("reset_at must be finite when known")
+        with self._write() as db:
+            now = time()
+            if run_id is not None:
+                row = self._require_run(db, card_id, "claimed", run_id, now)
+                return self._move(
+                    db,
+                    row,
+                    "queued",
+                    now,
+                    reason="waiting_capacity",
+                    waiting=True,
+                    reset_at=reset_at,
+                )
+            self._require(db, card_id, "queued")
+            rows = db.execute(
+                """
+                UPDATE cards SET waiting_capacity = 1, capacity_reset_at = ? WHERE id = ?
+                RETURNING *
+                """,
+                (reset_at, card_id),
+            ).fetchall()
+            return self._card(rows[0])
+
+    def clear_waiting_capacity(self, card_id: str) -> Card:
+        """Make a queued card eligible when capacity returns before a known reset."""
+        with self._write() as db:
+            self._require(db, card_id, "queued")
+            rows = db.execute(
+                """
+                UPDATE cards SET waiting_capacity = 0, capacity_reset_at = NULL WHERE id = ?
+                RETURNING *
+                """,
+                (card_id,),
+            ).fetchall()
+            return self._card(rows[0])
+
+    def reclaim_expired_leases(self) -> builtins.list[str]:
+        with self._write() as db:
+            now = time()
+            expired = db.execute(
+                """
+                SELECT * FROM cards WHERE state = 'claimed' AND lease_expires_at <= ?
+                ORDER BY lease_expires_at, id
+                """,
+                (now,),
+            ).fetchall()
+            for row in expired:
+                self._move(db, row, "queued", now, reason="lease_expired")
+            return [row["id"] for row in expired]
+
+    def block(self, card_id: str, *, reason: str) -> Card:
+        if not reason.strip():
+            raise ValueError("Blocking requires a reason")
+        with self._write() as db:
+            now = time()
+            row = self._require(db, card_id, "queued", "claimed", "in_review")
+            return self._move(db, row, "blocked", now, reason=reason)
+
+    def unblock(self, card_id: str) -> Card:
+        with self._write() as db:
+            now = time()
+            row = self._require(db, card_id, "blocked")
+            return self._move(db, row, "queued", now)
+
+    def set_stopped(self, stopped: bool = True) -> None:
+        with self._write() as db:
+            db.execute("UPDATE board_settings SET stopped = ? WHERE id = 1", (stopped,))
+
+    def is_stopped(self) -> bool:
+        with self._connect() as db:
+            return bool(
+                db.execute(
+                    "SELECT stopped FROM board_settings WHERE id = 1"
+                ).fetchone()[0]
+            )
+
+    def history(self, card_id: str) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM transitions WHERE card_id = ? ORDER BY id", (card_id,)
+            )
+            return [
+                {
+                    **dict(row),
+                    "lesson": json.loads(row["lesson"]) if row["lesson"] else None,
+                }
+                for row in rows
+            ]
+
+    def record_run(self, run_id: str, log: RunLog) -> None:
+        """Save observed results of a claimed run, independently of its card's current state."""
+        fields = asdict(log)
+        fields["skills"] = json.dumps(log.skills, ensure_ascii=False)
+        fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
+        with self._write() as db:
+            assignments = ", ".join(f"{name} = :{name}" for name in fields)
+            result = db.execute(
+                f"UPDATE runs SET {assignments}, recorded_at = :now WHERE run_id = :run_id",
+                {**fields, "run_id": run_id, "now": time()},
+            )
+            if not result.rowcount:
+                raise KeyError(run_id)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                **dict(row),
+                "resumed": bool(row["resumed"]),
+                "forked": bool(row["forked"]),
+                "skills": json.loads(row["skills"]),
+                "retrieval": json.loads(row["retrieval"]),
+            }

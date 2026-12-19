@@ -1,0 +1,62 @@
+CREATE TABLE IF NOT EXISTS cards (
+    id TEXT PRIMARY KEY NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'in_review', 'done', 'blocked')),
+    body TEXT NOT NULL,
+    run_id TEXT,
+    lease_expires_at REAL,
+    waiting_capacity INTEGER NOT NULL DEFAULT 0 CHECK (waiting_capacity IN (0, 1)),
+    capacity_reset_at REAL,
+    CHECK ((run_id IS NOT NULL) = (state IN ('claimed', 'in_review'))),
+    CHECK ((lease_expires_at IS NOT NULL) = (state = 'claimed')),
+    CHECK (state = 'queued' OR waiting_capacity = 0),
+    CHECK (capacity_reset_at IS NULL OR waiting_capacity = 1)
+);
+
+CREATE INDEX IF NOT EXISTS card_leases ON cards (lease_expires_at) WHERE state = 'claimed';
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    card_id TEXT NOT NULL REFERENCES cards(id),
+    role_id TEXT NOT NULL,
+    claimed_at REAL NOT NULL,
+    recorded_at REAL,
+    role_version TEXT,
+    skill_commit_sha TEXT,
+    skills TEXT NOT NULL DEFAULT '[]',
+    exit_code INTEGER,
+    artifact_path TEXT,
+    provider TEXT,
+    profile TEXT,
+    model TEXT,
+    model_tier TEXT CHECK (model_tier IN ('high', 'medium', 'low')),
+    cli_version TEXT,
+    session_id TEXT,
+    resumed INTEGER NOT NULL DEFAULT 0 CHECK (resumed IN (0, 1)),
+    forked INTEGER NOT NULL DEFAULT 0 CHECK (forked IN (0, 1)),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0),
+    uncached_input_tokens INTEGER CHECK (uncached_input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    retrieval TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, claimed_at);
+
+CREATE TABLE IF NOT EXISTS transitions (
+    id INTEGER PRIMARY KEY,
+    card_id TEXT NOT NULL REFERENCES cards(id),
+    run_id TEXT REFERENCES runs(run_id),
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    occurred_at REAL NOT NULL,
+    reason TEXT,
+    lesson TEXT
+);
+
+CREATE INDEX IF NOT EXISTS transitions_by_card ON transitions (card_id, id);
+
+CREATE TABLE IF NOT EXISTS board_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1))
+);
+
+INSERT OR IGNORE INTO board_settings (id, stopped) VALUES (1, 0);

@@ -1,0 +1,7 @@
+# Relative paths are resolved from this file's directory.
+runtime_root: ../../agent_org-runtime
+limits:
+  tokens_per_card: 200000
+  tokens_per_day: 1000000
+  max_retries: 3
+  max_concurrency: 2

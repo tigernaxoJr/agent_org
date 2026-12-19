@@ -1,0 +1,129 @@
+"""Load Runner and target-project definitions."""
+
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+import yaml
+
+
+def read_yaml(path: Path) -> object:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _mapping(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        raise ValueError(f"{label} must be a mapping with string keys")
+    return cast(dict[str, object], value)
+
+
+def _text(values: dict[str, object], field: str) -> str:
+    value = values.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def _integer(
+    values: dict[str, object],
+    field: str,
+    *,
+    minimum: int = 1,
+    default: int | None = None,
+) -> int:
+    value = values.get(field, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    return value
+
+
+def _resolve(path: Path, value: str) -> Path:
+    return (path.resolve().parent / Path(value).expanduser()).resolve()
+
+
+@dataclass(frozen=True)
+class Project:
+    id: str
+    repo: Path
+    default_branch: str
+    test: str
+    lint: str
+
+
+def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Project]:
+    data = _mapping(read_yaml(path), str(path))
+    entries = data.get("projects")
+    if not isinstance(entries, list):
+        raise TypeError("projects must be a list")
+    projects: dict[str, Project] = {}
+    for entry in entries:
+        fields = _mapping(entry, "project")
+        project = Project(
+            id=_text(fields, "id"),
+            repo=_resolve(path, _text(fields, "repo")),
+            default_branch=_text(fields, "default_branch"),
+            test=_text(fields, "test"),
+            lint=_text(fields, "lint"),
+        )
+        if project.id in projects:
+            raise ValueError(f"Duplicate project id: {project.id}")
+        projects[project.id] = project
+    return projects
+
+
+@dataclass(frozen=True)
+class Limits:
+    tokens_per_card: int
+    tokens_per_day: int
+    max_concurrency: int
+    max_retries: int = 3
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    runtime_root: Path
+    limits: Limits
+
+    @property
+    def board_path(self) -> Path:
+        return self.runtime_root / "board.db"
+
+
+def _temp_roots() -> set[Path]:
+    roots = {Path(tempfile.gettempdir()).resolve()}
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if value := os.environ.get(name):
+            roots.add(Path(value).resolve())
+    if os.name == "nt":
+        for name in ("SystemRoot", "LOCALAPPDATA"):
+            if value := os.environ.get(name):
+                roots.add((Path(value) / "Temp").resolve())
+    else:
+        roots.update(
+            Path(value).resolve() for value in ("/tmp", "/var/tmp", "/usr/tmp")
+        )
+    return roots
+
+
+def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
+    data = _mapping(read_yaml(path), str(path))
+    runtime_root = _resolve(path, _text(data, "runtime_root"))
+    if any(runtime_root.is_relative_to(temp) for temp in _temp_roots()):
+        raise ValueError(
+            "runtime_root must be outside the system temporary directories"
+        )
+    config_dir = path.resolve().parent
+    if config_dir.name == "runner" and runtime_root.is_relative_to(config_dir.parent):
+        raise ValueError("runtime_root must be outside the org repo")
+    fields = _mapping(data.get("limits"), "limits")
+    return RunnerConfig(
+        runtime_root=runtime_root,
+        limits=Limits(
+            tokens_per_card=_integer(fields, "tokens_per_card"),
+            tokens_per_day=_integer(fields, "tokens_per_day"),
+            max_concurrency=_integer(fields, "max_concurrency"),
+            max_retries=_integer(fields, "max_retries", minimum=0, default=3),
+        ),
+    )

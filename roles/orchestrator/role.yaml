@@ -1,0 +1,36 @@
+id: orchestrator
+version: "1"
+status: active
+title: "Task Orchestrator"
+capabilities:
+  - planning
+  - delegation
+  - acceptance-criteria
+routing:
+  model_tier: medium
+  allowed_cli: [codex, claude, agy]
+  preferred_cli: codex
+  fallback_cli: claude
+  timeout_seconds: 600          # 互動模式（org chat）由 Runner 另行處理；此值供非互動呼叫使用
+tools:
+  allow:
+    - read_repo
+    - write_task_card           # 開卡（看板 MCP；唯一的看板寫入管道）
+    - get_card
+    - get_skill
+    - get_capacity
+    - search_history
+    - search_lessons
+  deny:
+    - destructive_shell
+    - write_roles               # 不得寫入 roles/**
+context_budget:
+  max_input_files: 20
+session:
+  reuse: none                   # Phase 1 的 org chat 不做 session 重用；lane 級（human:<使用者>）開啟後改為 lane
+  max_idle_seconds: 3000
+  auto_compact_tokens: 150000   # 對人 session 很長，依實測再調
+  rotate_after_compactions: 2
+skills:
+  - {path: org-skills/verification-gate, preload: true}   # 每張卡都要寫可檢查的驗收標準
+  - {path: org-skills/role-design}                        # 只在需要開 role_request 卡時才 get_skill

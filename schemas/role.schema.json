@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Org role",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id", "version", "status", "title", "capabilities", "routing", "tools",
+    "context_budget", "session", "skills"
+  ],
+  "properties": {
+    "id": {"$ref": "#/$defs/text"},
+    "version": {"$ref": "#/$defs/text"},
+    "status": {"enum": ["draft", "active", "deprecated"]},
+    "title": {"$ref": "#/$defs/text"},
+    "capabilities": {"$ref": "#/$defs/textList"},
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_tier", "allowed_cli", "preferred_cli", "fallback_cli", "timeout_seconds"],
+      "properties": {
+        "model_tier": {"enum": ["high", "medium", "low"]},
+        "allowed_cli": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/cli"}
+        },
+        "preferred_cli": {"$ref": "#/$defs/cli"},
+        "fallback_cli": {"$ref": "#/$defs/cli"},
+        "timeout_seconds": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allow", "deny"],
+      "properties": {
+        "allow": {"$ref": "#/$defs/textList"},
+        "deny": {"$ref": "#/$defs/textList"}
+      }
+    },
+    "context_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_input_files"],
+      "properties": {"max_input_files": {"type": "integer", "minimum": 0}}
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reuse", "max_idle_seconds", "auto_compact_tokens", "rotate_after_compactions"
+      ],
+      "properties": {
+        "reuse": {"enum": ["none", "task", "lane"]},
+        "max_idle_seconds": {"$ref": "#/$defs/positive"},
+        "auto_compact_tokens": {"$ref": "#/$defs/positive"},
+        "rotate_after_compactions": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": {"$ref": "#/$defs/text"},
+          "preload": {"type": "boolean", "default": false}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "cli": {"enum": ["codex", "claude", "agy"]},
+    "positive": {"type": "integer", "minimum": 1},
+    "text": {"type": "string", "minLength": 1},
+    "textList": {"type": "array", "items": {"$ref": "#/$defs/text"}}
+  }
+}

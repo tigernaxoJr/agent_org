@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Org task card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "project", "role_id", "scope", "labels", "context"],
+  "properties": {
+    "id": {"$ref": "#/$defs/text"},
+    "project": {"$ref": "#/$defs/text"},
+    "role_id": {"$ref": "#/$defs/text"},
+    "lane_id": {"$ref": "#/$defs/text"},
+    "model_tier": {"enum": ["high", "medium", "low"]},
+    "provider_pref": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["codex", "claude", "agy"]}
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["paths"],
+      "properties": {"paths": {"$ref": "#/$defs/textList"}}
+    },
+    "labels": {"$ref": "#/$defs/textList"},
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["related_cards", "lessons"],
+      "properties": {
+        "related_cards": {"$ref": "#/$defs/textList"},
+        "lessons": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "summary"],
+            "properties": {
+              "id": {"$ref": "#/$defs/text"},
+              "summary": {"$ref": "#/$defs/text"}
+            }
+          }
+        }
+      }
+    },
+    "retry_count": {"type": "integer", "minimum": 0, "default": 0},
+    "rejections": {"$ref": "#/$defs/textList", "default": []},
+    "outcome": {"enum": ["done", "blocked"]},
+    "lesson": {"$ref": "#/$defs/lesson"}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "textList": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "lesson": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "applies_to", "source_card"],
+      "properties": {
+        "summary": {"$ref": "#/$defs/text"},
+        "source_card": {"$ref": "#/$defs/text"},
+        "applies_to": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paths", "labels"],
+          "properties": {
+            "paths": {"$ref": "#/$defs/textList"},
+            "labels": {"$ref": "#/$defs/textList"}
+          }
+        }
+      }
+    }
+  }
+}
