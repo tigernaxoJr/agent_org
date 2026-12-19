@@ -29,6 +29,10 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 | `config_dir` | 用環境變數指定設定目錄 | 只支援 `default` 一個 profile |
 | `list_models` | 列出可用模型 | 只依 `providers.yaml` 的人工目錄 |
 | `system_instructions` | 互動模式下交付指示 | 改用「第一則訊息」交付 |
+| `write_scope` | 把檔案寫入限制在工作目錄（或唯讀） | 該 provider 不可用於需要寫入隔離的職位；改靠 Runner 的 OS 層級限制 |
+| `tool_allowlist` | 限制可用工具／指令（唯讀、禁止 shell） | 該 provider 不可用於需要工具限制的職位 |
+| `mcp_inline` | 無頭模式掛載本次專用的 stdio MCP server，且不載入全域 MCP | 該 provider 不可用於需要 MCP 的職位 |
+| `isolate_user_config` | 無頭執行時不載入使用者的 hooks、設定、全域 MCP | 只能接受使用者設定的影響，並在契約測試標警告 |
 | `error_signatures` | 辨識未登入、額度用完、session 忙碌 | 無法辨識的失敗一律當一般失敗處理（計入打回） |
 
 ## Adapter manifest
@@ -74,8 +78,8 @@ capabilities:
 |---|---|---|---|
 | `run_headless` | `codex exec --json -c approval_policy=never`（實測） | `claude -p --output-format stream-json --verbose`（實測） | `agy --model X --output-format json -p "<prompt>"`，`-p` 會吃掉下一個參數，要放最後（實測） |
 | stdin | 未關閉 stdin 會等待而卡住，一律 `< /dev/null`（實測） | 同樣 `< /dev/null`（實測） | 同樣 `< /dev/null`（實測） |
-| `set_cwd` | resume 時**必須**加 `-C <dir>`，否則在建立 session 時的舊目錄執行（實測）；fork 不加也正確，仍統一加上 | 以行程 cwd 為準，resume 時也會跟著換（實測） | ? |
-| `resume` | `codex exec -C <dir> resume <id>`，可從任何目錄（實測） | `claude -p --resume <id>`，可從任何目錄（實測） | `--conversation <id>`（help；行為 ?） |
+| `set_cwd` | resume 時**必須**加 `-C <dir>`，否則在建立 session 時的舊目錄執行（實測）；fork 不加也正確，仍統一加上 | 以行程 cwd 為準，resume 時也會跟著換（實測） | 以行程 cwd 為準；從另一個目錄 `--conversation` resume 也正常，`--add-dir` 另加目錄（實測） |
+| `resume` | `codex exec -C <dir> resume <id>`，可從任何目錄（實測） | `claude -p --resume <id>`，可從任何目錄（實測） | `--conversation <id>`：實測真的接續記憶（從另一個 cwd 呼叫，答出先前交代的字），`conversation_id` 不變；usage 看起來是整段對話累計值（實測） |
 | `fork` | `codex exec fork`；第一次呼叫全價重讀母 session 歷史（實測） | `--resume <id> --fork-session`；幾乎完全命中母 session 快取（實測） | ? |
 | `concurrent_writer_guard` | 拒絕第二個寫入者：`already has an active writer`，exit 1（實測） | **沒有保護**：兩個都成功，歷史分岔、一支靜默遺失（實測） | ? |
 | `auto_compact_threshold` | `-c model_auto_compact_token_limit=<N>`；`codex exec` 中 `/compact` 無效（既有使用經驗，本專案未實測） | `--autocompact <tokens>`，至少 100k（help） | 執行檔內有 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（?） |
@@ -83,16 +87,26 @@ capabilities:
 | `quota_snapshot` | 標準輸出沒有；讀 `<CODEX_HOME>/sessions/**/*<thread_id>.jsonl` 最後一個 `token_count` 的 `rate_limits`（實測） | 只有 `stream-json` 的 `rate_limit_event`；`json` 輸出沒有（實測） | `agy usage --json`，不呼叫模型（實測） |
 | `auth_status` | `codex login status`：已登入 exit 0，未登入 exit 1（實測） | `claude auth status --json`：未登入 exit 1；輸出含 email，只取必要欄位（實測） | `agy login --status`：已登入 exit 0（實測），未登入 exit 1（help） |
 | `login` | `codex login`（`--device-auth`）（help） | `claude auth login`（help） | `agy login`（`--no-browser`）（help） |
-| `config_dir` | `CODEX_HOME`；放在系統暫存目錄下會警告（實測） | `CLAUDE_CONFIG_DIR`（實測） | 未找到（?） |
+| `config_dir` | `CODEX_HOME`；放在系統暫存目錄下會警告（實測） | `CLAUDE_CONFIG_DIR`（實測） | 只有 `USERPROFILE` 有效：設定目錄是 `%USERPROFILE%\.gemini\antigravity-cli`；`GEMINI_HOME`、`HOME` 等無效；登入狀態不受影響（實測） |
 | `list_models` | `codex debug models`，JSON（實測） | 無；`--model` 接受別名或完整名稱 | `agy models`（實測） |
-| `system_instructions` | ? | `--system-prompt` / `--append-system-prompt`；`--system-prompt-snapshot` 預設 on：第一次請求時記錄，之後 resume 即使傳入新文字也沿用舊的，直到壓縮（help） | ? |
+| `system_instructions` | `-c developer_instructions="…"`、`-c model_instructions_file=<檔>`、cwd 的 `AGENTS.md`（非 git 目錄也會注入）；`codex debug prompt-input` 可免費驗證；前兩者實際呼叫時模型有引用（實測） | `--system-prompt` / `--append-system-prompt`；`--system-prompt-snapshot` 預設 on：第一次請求時記錄，之後 resume 即使傳入新文字也沿用舊的，直到壓縮（help）；`--append-system-prompt` 實測有效 | cwd 的 `AGENTS.md` 會讀（實測）；設定目錄內的 `AGENTS.md` 在 `USERPROFILE` 隔離下沒生效（實測）；沒有系統指示旗標（help） |
+| `write_scope` | `-s workspace-write -C <dir>`：可寫 cwd 與**系統暫存目錄**，家目錄下其他路徑被拒（以 `codex sandbox` 驗證）；`-s read-only`：連 cwd 都不能寫；使用者設定可能是 `danger-full-access`，所以一律明確傳 `-s`（實測）。`codex sandbox -P :workspace\|:read-only -C <dir> -- <cmd>` 可免費驗證（實測） | `--permission-mode acceptEdits` 下，cwd 內寫入成功、cwd 外在無頭模式被拒（實測）；`--restricted`：檔案工具限制在工作目錄、移除指令工具（實測） | `--sandbox` **不擋**工作目錄外的寫入（`--mode auto` 下家目錄下的外部路徑可寫；預設 mode 下外部暫存路徑可寫）；`--mode plan` 拒絕 shell（實測） |
+| `tool_allowlist` | `--disable shell_tool` 移除 shell（實測）；沒有逐指令白名單；MCP server 有 `enabled_tools`／`disabled_tools` 設定鍵（二進位字串，?） | `--tools "<清單>"`（`""` 為全部停用）限制內建工具、`--allowedTools` 放行（含 `mcp__<名>__<工具>`）（實測） | 無白名單旗標；只有 `--mode accept-edits\|auto\|plan`（help，plan 實測） |
+| `mcp_inline` | `-c mcp_servers.<名>.command=… -c mcp_servers.<名>.args=[…]`；無頭需加 `default_tools_approval_mode="approve"`，否則 `approval_policy=never` 拒絕呼叫（實測）。`--ignore-user-config` 後使用者的 MCP 不載入（實測） | `--mcp-config <json>` ＋ `--strict-mcp-config` 只用本次設定，init 事件的 `mcp_servers` 只剩本次（實測）；放行用 `--allowedTools`（實測） | 無單次旗標：`agy mcp add [旗標] <名> <command> [args…]` 寫進設定目錄，要搭配 `USERPROFILE` 隔離；stdio server 會連線但工具呼叫被拒，`denied_actions: [{action: mcp}]`，預設與 `--mode auto` 都是（實測） |
+| `isolate_user_config` | `--ignore-user-config`（實測有效，`--ignore-rules`、`--ephemeral` 見 help）；**Windows 副作用**：連使用者的 `windows.sandbox` 一併忽略，workspace-write 下 shell 寫入全回 `command rejected by policy`（實測）；`CODEX_HOME` 放暫存目錄下會警告（實測） | `--setting-sources ""`：hook 事件 4 → 0、使用者 MCP 不載入（實測）；`--restricted` 也忽略 user/project/local 設定（help+實測）；`--bare` 需 API key（help） | 改 `USERPROFILE`（實測）；`--settings <json\|file>` 為單次設定（help） |
+| `usage_format`（無頭 json） | `turn.completed` 的 usage 為 thread 累計值（見 `usage_per_call`） | `result.usage`：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 等（實測） | `usage.{input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens}`；頂層另有 `conversation_id`、`status`、`response`、`num_turns`、`duration_seconds`、`denied_actions`（實測） |
 | `error_signatures`：未登入 | stderr `Error: Not logged in...`，exit 1（實測） | `is_error: true`、`terminal_reason: api_error`、`result: "Not logged in..."`，exit 1（實測） | ? |
 | `error_signatures`：額度用完 | ? | ? | ? |
 
 其他已知陷阱：
 
 - claude `--allowedTools` 會把後面的位置參數當成工具清單，prompt 要放在 `--` 之後（實測）。
-- claude 無頭執行會跑使用者層級的 hooks（實測）；能否用 `--setting-sources` 排除 ?
-- codex 會從 git 根目錄往下自動讀 `AGENTS.md`（?）。
+- claude 無頭執行會跑使用者層級的 hooks（實測）；`--setting-sources ""` 可排除，hook 事件 4 → 0（實測，2.1.353，2026-12-20）。
+- codex 會讀 cwd 的 `AGENTS.md`（非 git 目錄也會，`codex debug prompt-input` 實測，0.179.0，2026-12-20）；從 git 根目錄往下的行為 ?。
+- codex workspace-write 可寫系統暫存目錄，測「工作目錄外」要用家目錄下的路徑（實測）。
+- agy 無頭 `-p` 的 json 輸出在「只有工具呼叫被拒」時 `response` 可能是空字串，要看 `denied_actions`（實測）。
+- agy 的 `--sandbox` 不是寫入沙盒（實測）；不要拿它當隔離依據。
+
+沙盒、工具限制、MCP 的細節與 Runner 建議：[提案 04](../../proposal/04-cli-sandbox-mcp/cli-sandbox-mcp.md)。
 
 實驗數據：[提案 01 附錄 A](../../proposal/01-roles-sessions-context/roles-sessions-context.md)、[提案 02 附錄 A](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)。
