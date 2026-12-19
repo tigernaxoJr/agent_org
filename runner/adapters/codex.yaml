@@ -12,6 +12,7 @@ capabilities:
   prompt: {args: ['--', '{prompt}']}
   set_cwd: {args: [-C, '{cwd}']}
   model: {args: [--model, '{model}']}
+  effort: {args: [-c, 'model_reasoning_effort="{effort}"']}
   resume: {args: [resume, '{session_id}'], test: tests/test_live.py}
   fork: {args: [fork, '{session_id}']}
   concurrent_writer_guard: true

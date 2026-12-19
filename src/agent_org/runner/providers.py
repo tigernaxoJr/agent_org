@@ -1,0 +1,412 @@
+"""Provider profile controls, version checks and capacity-aware task routing."""
+
+import re
+import subprocess
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+from time import time
+from typing import Any
+
+from agent_org.adapters.base import Adapter, Capability, Quota, RunError, RunResult
+from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
+from agent_org.board import Card
+from agent_org.config import RunnerConfig, read_yaml
+from agent_org.runner.worktree import safe_component
+from agent_org.state import (
+    QUOTA_RECHECK_SECONDS,
+    RuntimeState,
+    SessionKey,
+    provider_records,
+)
+
+_TIER_NAMES = {"high", "medium", "low"}
+_VERSION = re.compile(r"(?<!\d)\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?")
+_WRITE_TOOLS = {"write_repo", "edit_repo", "shell", "bash", "run_tests", "git_commit"}
+_PROBE_FAILURES = (
+    OSError,
+    AttributeError,
+    KeyError,
+    TypeError,
+    ValueError,
+    subprocess.SubprocessError,
+)
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    effort: str | None = None
+    quota_group: str | None = None
+
+
+def load_models(path: Path) -> dict[str, dict[str, Model]]:
+    if not path.is_file():
+        return {}
+    data = read_yaml(path)
+    if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
+        raise TypeError("providers.yaml must contain a providers mapping")
+    if not isinstance(data.get("tiers"), list) or set(data["tiers"]) != _TIER_NAMES:
+        raise ValueError("providers.yaml must declare high, medium and low tiers")
+    models = {}
+    for provider, spec in data["providers"].items():
+        if (
+            provider not in PROVIDERS
+            or not isinstance(spec, dict)
+            or not isinstance(spec.get("tiers"), dict)
+        ):
+            raise ValueError(f"Invalid provider model mapping: {provider}")
+        groups = spec.get("quota_groups", {})
+        if not isinstance(groups, dict) or any(
+            not isinstance(patterns, list)
+            or not all(isinstance(pattern, str) for pattern in patterns)
+            for patterns in groups.values()
+        ):
+            raise ValueError(f"Invalid quota_groups for {provider}")
+        tiers = {}
+        for tier, value in spec["tiers"].items():
+            if tier not in _TIER_NAMES or not isinstance(value, dict):
+                raise ValueError(f"Invalid model tier: {provider}/{tier}")
+            name, effort = value.get("model"), value.get("effort")
+            if (
+                not isinstance(name, str)
+                or not name
+                or (effort is not None and effort not in _TIER_NAMES)
+            ):
+                raise ValueError(f"Invalid model or effort: {provider}/{tier}")
+            matched = [
+                group
+                for group, patterns in groups.items()
+                if any(fnmatchcase(name, p) for p in patterns)
+            ]
+            if len(matched) > 1:
+                raise ValueError(f"Overlapping quota groups: {provider}/{tier}")
+            tiers[tier] = Model(name, effort, next(iter(matched), None))
+        models[provider] = tiers
+    return models
+
+
+@dataclass(frozen=True)
+class Route:
+    adapter: Adapter
+    capabilities: frozenset[Capability]
+    profile: str
+    config_dir: Path | None
+    model: Model | None
+    session_key: SessionKey | None
+    cli_version: str | None
+    read_only: bool
+
+
+def profile_directory(runtime: Path, provider: str, profile: str) -> Path | None:
+    safe_component(profile)
+    if profile == "default":
+        return None
+    path = runtime.resolve() / "profiles" / provider / profile
+    if path.resolve() != path:
+        raise ValueError(
+            "Profile directory must be a real directory under runtime/profiles"
+        )
+    return path
+
+
+def login(
+    runtime: Path, registry: AdapterRegistry, provider: str, profile: str
+) -> bool:
+    adapter = registry.get(provider)
+    if (
+        adapter is None
+        or not {Capability.LOGIN, Capability.AUTH_STATUS} <= adapter.capabilities
+    ):
+        raise ValueError(f"Login and authentication status unavailable for {provider}")
+    directory = profile_directory(runtime, provider, profile)
+    if directory is not None:
+        if Capability.CONFIG_DIR not in adapter.capabilities:
+            raise ValueError(f"{provider} supports only the default profile")
+        directory.mkdir(parents=True, exist_ok=True)
+    result = adapter.login(config_dir=directory)
+    status = adapter.auth_status(config_dir=directory)
+    RuntimeState(runtime).auth(provider, profile, directory, status)
+    return result == 0 and status is True
+
+
+def _version_number(raw: str | None) -> str | None:
+    match = _VERSION.search(raw or "")
+    return match[0] if match else None
+
+
+def capacity_windows(
+    rows: list[dict[str, Any]],
+    provider: str,
+    profile: str,
+    quota_group: str | None,
+    now: float,
+) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if row["provider"] == provider
+        and row["profile"] == profile
+        and (row["resets_at"] is None or row["resets_at"] > now)
+        and not (
+            row["state"] == "exhausted"
+            and row["resets_at"] is None
+            and row["observed_at"] + QUOTA_RECHECK_SECONDS <= now
+        )
+        and (
+            row["bucket"] in {"all", "run-limit", "5h", "7d", "weekly"}
+            or (quota_group and row["bucket"].startswith(f"{quota_group}-"))
+        )
+    ]
+
+
+class ProviderRouter:
+    def __init__(
+        self, root: Path, config: RunnerConfig, registry: AdapterRegistry
+    ) -> None:
+        self.config = config
+        self.registry = registry
+        self.state = RuntimeState(config.runtime_root)
+        self.models = load_models(root / "runner" / "providers.yaml")
+        self.enabled: dict[str, tuple[str | None, frozenset[Capability]]] = {}
+        self.degraded: set[tuple[str, str | None, Capability]] = set()
+
+    def refresh(self) -> None:
+        for provider in PROVIDERS:
+            try:
+                adapter = self.registry.get(provider)
+                if adapter is not None and adapter.provider == provider:
+                    self._refresh(adapter)
+            except _PROBE_FAILURES:
+                self.enabled[provider] = None, frozenset()
+                self.state.adapter_report(
+                    provider,
+                    None,
+                    None,
+                    {"version": "unknown", "run_headless": "unknown"},
+                )
+
+    def _refresh(self, adapter: Adapter) -> None:
+        provider = adapter.provider
+        version = _version_number(adapter.version())
+        manifest = getattr(adapter, "manifest", {})
+        verified = _version_number(manifest.get("verified_with"))
+        capabilities = adapter.capabilities
+        if version is None:
+            capabilities = frozenset()
+        elif verified is not None and version != verified:
+            offline = getattr(adapter, "offline_contract", None)
+            capabilities = capabilities & frozenset(offline() if offline else ())
+        capabilities = frozenset(
+            item
+            for item in capabilities
+            if (provider, version, item) not in self.degraded
+        )
+        self.enabled[provider] = version, capabilities
+        states = {
+            item.value: "ok" if item in capabilities else "unknown"
+            for item in adapter.capabilities
+        }
+        states["version"] = (
+            "unknown"
+            if version is None
+            else ("changed" if verified and version != verified else "ok")
+        )
+        self.state.adapter_report(provider, version, verified, states)
+        if version is None:
+            return
+        accounts = self.state.accounts(provider)
+        if all(account["profile"] != "default" for account in accounts):
+            accounts.append({"profile": "default"})
+        for account in accounts:
+            profile = account["profile"]
+            if profile != "default" and Capability.CONFIG_DIR not in capabilities:
+                continue
+            directory = profile_directory(self.config.runtime_root, provider, profile)
+            if Capability.AUTH_STATUS in capabilities:
+                try:
+                    status = adapter.auth_status(config_dir=directory)
+                except _PROBE_FAILURES:
+                    status = None
+                if status is None:
+                    self.state.adapter_report(
+                        provider, version, verified, {"auth_status": "unknown"}
+                    )
+                if status is not None or account.get("auth_status") != "expired":
+                    self.state.auth(provider, profile, directory, status)
+            elif profile == "default" and "auth_status" not in account:
+                self.state.auth(provider, profile, directory, None)
+            if Capability.QUOTA_SNAPSHOT in capabilities:
+                try:
+                    observations = adapter.quota_snapshot(config_dir=directory)
+                except _PROBE_FAILURES:
+                    observations = ()
+                probe = manifest.get("capabilities", {}).get("quota_snapshot", {})
+                if isinstance(probe, dict) and "cmd" in probe and not observations:
+                    self.state.adapter_report(
+                        provider, version, verified, {"quota_snapshot": "unknown"}
+                    )
+                self.state.quota(
+                    provider,
+                    profile,
+                    observations,
+                    source="probe",
+                    low_at=self.config.quota_low_at,
+                )
+
+    def select(
+        self, role: dict[str, Any], card: Card, cwd: Path
+    ) -> tuple[Route | None, float | None]:
+        routing, settings = role["routing"], role["session"]
+        tier = card.get("model_tier", routing["model_tier"])
+        preferences = (routing["preferred_cli"], routing["fallback_cli"])
+        allowed = set(routing["allowed_cli"])
+        if card.get("provider_pref"):
+            allowed.intersection_update(card["provider_pref"])
+        access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+        write = bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+        records = provider_records(self.config.runtime_root)
+        available = []
+        blocked_until = []
+        now = time()
+        for provider in (*PROVIDERS, "fake"):
+            if provider != "fake" and provider not in allowed:
+                continue
+            if provider != "fake" and provider not in self.enabled:
+                continue
+            adapter = self.registry.get(provider)
+            if adapter is None or adapter.provider != provider:
+                continue
+            version, caps = self.enabled.get(provider, (None, adapter.capabilities))
+            if not {Capability.RUN_HEADLESS, Capability.SET_CWD} <= caps:
+                continue
+            unscoped = Capability.WORKSPACE_WRITE_SANDBOX not in caps
+            if unscoped and write and not routing.get("allow_unscoped_writes", False):
+                continue
+            if unscoped and not write and Capability.READ_ONLY not in caps:
+                continue
+            model = self.models.get(provider, {}).get(tier)
+            if provider != "fake" and model is None:
+                continue
+            # A degraded MCP contract may not be silently substituted for a normally MCP-capable CLI.
+            if (
+                Capability.MCP_STDIO in adapter.capabilities
+                and Capability.MCP_STDIO not in caps
+            ):
+                continue
+            accounts = [
+                item for item in records["profiles"] if item["provider"] == provider
+            ]
+            if provider == "fake" and not accounts:
+                accounts = [{"profile": "default", "auth_status": "ok"}]
+            for account in accounts:
+                profile = account["profile"]
+                if account["auth_status"] == "expired":
+                    continue
+                if profile != "default" and Capability.CONFIG_DIR not in caps:
+                    continue
+                directory = profile_directory(
+                    self.config.runtime_root, provider, profile
+                )
+                quota_group = model.quota_group if model else None
+                rows = capacity_windows(
+                    records["provider_status"], provider, profile, quota_group, now
+                )
+                exhausted = [
+                    row["resets_at"] or row["observed_at"] + QUOTA_RECHECK_SECONDS
+                    for row in rows
+                    if row["state"] == "exhausted"
+                ]
+                if exhausted:
+                    blocked_until.append(max(exhausted))
+                    continue
+                remaining = [
+                    row["remaining"] for row in rows if row["remaining"] is not None
+                ]
+                headroom = min(remaining, default=-1.0)
+                key = (
+                    SessionKey(
+                        role["id"],
+                        role["version"],
+                        provider,
+                        profile,
+                        model.name if model else "",
+                        f"task:{card['id']}",
+                    )
+                    if settings["reuse"] == "task"
+                    else None
+                )
+                saved = (
+                    self.state.session(key)
+                    if key and Capability.RESUME in caps
+                    else None
+                )
+                resume = bool(
+                    saved
+                    and saved.fresh(settings["max_idle_seconds"], cwd, now=now)
+                    and saved.compactions < settings["rotate_after_compactions"]
+                )
+                rank = (
+                    provider == "fake",
+                    not resume,
+                    headroom < 0 or account["auth_status"] != "ok",
+                    preferences.index(provider)
+                    if provider in preferences
+                    else len(preferences),
+                    -headroom,
+                    provider,
+                    profile,
+                )
+                available.append(
+                    (
+                        rank,
+                        Route(
+                            adapter,
+                            caps,
+                            profile,
+                            directory,
+                            model,
+                            key,
+                            version,
+                            unscoped and not write,
+                        ),
+                    )
+                )
+        if available:
+            return min(available, key=lambda pair: pair[0])[1], None
+        return None, min(blocked_until, default=None)
+
+    def observe(
+        self, route: Route, run_id: str, result: RunResult, *, retry_at: float
+    ) -> None:
+        provider = route.adapter.provider
+        if result.error == RunError.AUTH:
+            self.state.auth(provider, route.profile, route.config_dir, False)
+        observations = result.quota
+        if result.error == RunError.QUOTA and not any(
+            value.exhausted or value.remaining == 0 for value in observations
+        ):
+            group = route.model.quota_group if route.model else None
+            observations += (
+                Quota(f"{group}-run-limit" if group else "run-limit", 0, retry_at),
+            )
+        self.state.quota(
+            provider,
+            route.profile,
+            observations,
+            source=f"run:{run_id}",
+            low_at=self.config.quota_low_at,
+        )
+        if result.unknown_capabilities:
+            self.degraded.update(
+                (provider, route.cli_version, cap)
+                for cap in result.unknown_capabilities
+            )
+            self.state.adapter_report(
+                provider,
+                route.cli_version,
+                _version_number(
+                    getattr(route.adapter, "manifest", {}).get("verified_with")
+                ),
+                {cap.value: "unknown" for cap in result.unknown_capabilities},
+            )

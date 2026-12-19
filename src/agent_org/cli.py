@@ -13,12 +13,16 @@ from jsonschema import ValidationError
 from yaml import YAMLError
 
 from agent_org import api
+from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
+from agent_org.api.http import server
 from agent_org.board import Board
 from agent_org.config import load_config
 from agent_org.mcp_server import create_server, mcp_command
-from agent_org.runner.dispatch import ISOLATION, Runner
+from agent_org.runner.dispatch import Runner
+from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills
+from agent_org.runner.providers import ProviderRouter, login, profile_directory
 from agent_org.validation import validate_files
 
 
@@ -39,6 +43,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("stop", "stop dispatching new cards"),
         ("resume-dispatch", "allow new dispatches"),
         ("chat", "start an interactive orchestrator"),
+        ("login", "authenticate a provider profile using its CLI"),
+        ("api", "serve read-only JSON on localhost"),
     ):
         sub = commands.add_parser(command, help=help_text)
         sub.add_argument(
@@ -53,6 +59,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--once", action="store_true")
         elif command == "chat":
             sub.add_argument("--provider", required=True, choices=PROVIDERS)
+            sub.add_argument("--profile", default="default")
+        elif command == "login":
+            sub.add_argument("provider", choices=PROVIDERS)
+            sub.add_argument("--profile", default="default")
+        elif command == "api":
+            sub.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     if args.command == "validate":
         errors = validate_files(args.root, args.cards)
@@ -66,6 +78,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     config_path = args.config or root / "runner" / "config.yaml"
     try:
         config = load_config(config_path)
+        if args.command == "login":
+            ok = login(
+                config.runtime_root, default_registry(), args.provider, args.profile
+            )
+            print(
+                f"{args.provider}/{args.profile} auth={'ok' if ok else 'unconfirmed'}"
+            )
+            return 0 if ok else 1
         store = Board.from_config(config)
         if args.command == "mcp":
             return _serve(store, root, args.role, args.card, args.run_id)
@@ -74,13 +94,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             runner = Runner(root, config_path, config, default_registry())
             runner.run_once() if args.once else runner.run()
         elif args.command == "status":
-            _status(store)
+            _status(store, root)
         elif args.command in ("stop", "resume-dispatch"):
             stopped = args.command == "stop"
             store.set_stopped(stopped)
             print("Dispatch stopped." if stopped else "Dispatch resumed.")
         elif args.command == "chat":
-            return _chat(store, root, config_path, args.provider)
+            return _chat(store, root, config_path, args.provider, args.profile)
+        elif args.command == "api":
+            if not 0 <= args.port <= 65535:
+                raise ValueError("port must be between 0 and 65535")
+            with server(store, root, args.port) as http:
+                print(f"http://127.0.0.1:{http.server_port}", flush=True)
+                http.serve_forever()
     except KeyboardInterrupt:
         return 130
     except (
@@ -119,11 +145,14 @@ def _serve(
             store.finish_interactive(run_id, exit_code)
 
 
-def _status(store: Board) -> None:
+def _status(store: Board, root: Path) -> None:
     summary = api.board(store)
     print("Dispatch stopped" if summary["stopped"] else "Dispatch enabled")
     for state, count in summary["counts"].items():
         print(f"{state}: {count}")
+    waiting = sum(card["waiting_capacity"] for card in summary["cards"]["queued"])
+    if waiting:
+        print(f"waiting_capacity: {waiting}")
     holds = Counter(
         card["dispatch_hold"]
         for card in summary["cards"]["queued"]
@@ -137,15 +166,37 @@ def _status(store: Board) -> None:
         print(
             f"{run['card_id']} {run['role_id']} {provider}/{model} {run['elapsed_seconds']:.0f}s"
         )
+    print(f"Capacity: {api.capacity_summary(store.path.parent, root=root)}")
+    for adapter in api.providers(store.path.parent)["adapters"]:
+        if adapter["state"] != "ok":
+            print(
+                f"{adapter['provider']} {adapter['capability']}={adapter['state']}"
+                f" (CLI {adapter['cli_version'] or 'unknown'}, manifest {adapter['verified_with'] or 'unknown'})"
+            )
 
 
-def _chat(store: Board, root: Path, config_path: Path, provider: str) -> int:
+def _chat(
+    store: Board, root: Path, config_path: Path, provider: str, profile: str
+) -> int:
     registry = default_registry()
     adapter = registry.get(provider)
-    if adapter is None or not ISOLATION <= adapter.capabilities:
-        raise ValueError(
-            f"Adapter unavailable for isolated interactive use: {provider}"
-        )
+    if adapter is None:
+        raise ValueError(f"Adapter unavailable for interactive use: {provider}")
+    caps = adapter.capabilities
+    if adapter.provider == provider:
+        router = ProviderRouter(root, load_config(config_path), registry)
+        router.refresh()
+        version, caps = router.enabled.get(provider, (None, frozenset()))
+        if version is None or (
+            Capability.MCP_STDIO in adapter.capabilities
+            and Capability.MCP_STDIO not in caps
+        ):
+            raise ValueError(f"Adapter version or MCP unavailable: {provider}")
+    directory = profile_directory(store.path.parent, provider, profile)
+    if directory is not None and (
+        Capability.CONFIG_DIR not in caps or not directory.is_dir()
+    ):
+        raise ValueError(f"Run org login for {provider}/{profile} first")
     role_id = "orchestrator"
     role_dir, role = api.role_package(root, role_id)
     if provider not in role["routing"]["allowed_cli"]:
@@ -168,9 +219,17 @@ def _chat(store: Board, root: Path, config_path: Path, provider: str) -> int:
         for skill in skills.values():
             if skill.preload:
                 store.record_skill(role_id, run_id, skill.log_entry(), card_id=None)
-        exit_code = adapter.launch_interactive(
-            workdir, instructions, mcp_command(root, config_path, role_id, run_id)
+        use_mcp = Capability.MCP_STDIO in caps
+        command = mcp_command(root, config_path, role_id, run_id) if use_mcp else ()
+        run_directory = runs / run_id
+        if not use_mcp:
+            archive(workdir, run_directory / "previous-outbox")
+        result = adapter.launch_interactive(
+            workdir, instructions, command, config_dir=directory, tools=role["tools"]
         )
+        if not use_mcp and result == 0:
+            ingest(store, workdir, run_directory, role, run_id)
+        exit_code = result
         return exit_code
     finally:
         store.finish_interactive(run_id, exit_code)

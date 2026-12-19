@@ -100,7 +100,7 @@ def create_server(
 
     def get_capacity() -> str:
         """Read a one-line summary of recorded provider capacity."""
-        return api.capacity_summary(store.path.parent)
+        return api.capacity_summary(store.path.parent, root=root)
 
     skills = load_skills(root, role) if "get_skill" in allowed else {}
     for tool in (

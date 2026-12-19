@@ -85,6 +85,7 @@ class Limits:
 class RunnerConfig:
     runtime_root: Path
     limits: Limits
+    quota_low_at: float = 0.2
 
     @property
     def board_path(self) -> Path:
@@ -118,6 +119,9 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
     if config_dir.name == "runner" and runtime_root.is_relative_to(config_dir.parent):
         raise ValueError("runtime_root must be outside the org repo")
     fields = _mapping(data.get("limits"), "limits")
+    low = data.get("quota_low_at", 0.2)
+    if isinstance(low, bool) or not isinstance(low, (float, int)) or not 0 <= low <= 1:
+        raise ValueError("quota_low_at must be a fraction between 0 and 1")
     return RunnerConfig(
         runtime_root=runtime_root,
         limits=Limits(
@@ -126,4 +130,5 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
             max_concurrency=_integer(fields, "max_concurrency"),
             max_retries=_integer(fields, "max_retries", minimum=0, default=3),
         ),
+        quota_low_at=float(low),
     )

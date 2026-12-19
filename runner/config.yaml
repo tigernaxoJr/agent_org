@@ -1,5 +1,6 @@
 # Relative paths are resolved from this file's directory.
 runtime_root: ../../agent_org-runtime
+quota_low_at: 0.2
 limits:
   tokens_per_card: 200000
   tokens_per_day: 1000000

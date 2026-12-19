@@ -1,13 +1,15 @@
 """Shared read-only views for the CLI, MCP and future UI."""
 
-import sqlite3
-from contextlib import closing
+from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 from time import time
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from agent_org.board import Board, Card, State
 from agent_org.config import read_yaml
+from agent_org.runner.providers import capacity_windows, load_models
+from agent_org.state import QUOTA_RECHECK_SECONDS, provider_records
 from agent_org.validation import validate_role
 
 STATES: tuple[State, ...] = ("queued", "claimed", "in_review", "done", "blocked")
@@ -33,6 +35,7 @@ def active_runs(store: Board, *, now: float | None = None) -> list[dict[str, Any
                     "state",
                     "role_id",
                     "provider",
+                    "profile",
                     "model",
                 )
             },
@@ -55,7 +58,11 @@ def board(store: Board) -> dict[str, Any]:
 
 
 def card_history(store: Board, card_id: str) -> dict[str, Any]:
-    return {"transitions": store.history(card_id), "runs": store.runs_for_card(card_id)}
+    return {
+        "card": store.get(card_id),
+        "transitions": store.history(card_id),
+        "runs": store.runs_for_card(card_id),
+    }
 
 
 def roles(root: Path) -> list[dict[str, Any]]:
@@ -87,27 +94,125 @@ def role_package(root: Path, role_id: str) -> tuple[Path, dict[str, Any]]:
     return path.parent, role
 
 
-def capacity_summary(runtime_root: Path) -> str:
-    state_db = runtime_root / "state.db"
-    if not state_db.is_file():
-        return "unknown"
-    with closing(
-        sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)
-    ) as db:
-        if (
-            db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_status'"
-            ).fetchone()
-            is None
+def providers(
+    runtime_root: Path, *, root: Path | None = None, now: float | None = None
+) -> dict[str, Any]:
+    now = time() if now is None else now
+    data = provider_records(runtime_root)
+    for bucket in data["provider_status"]:
+        reset = bucket["resets_at"]
+        if (reset is not None and reset <= now) or (
+            reset is None
+            and bucket["state"] == "exhausted"
+            and bucket["observed_at"] + QUOTA_RECHECK_SECONDS <= now
         ):
-            return "unknown"
-        rows = db.execute(
-            """
-            SELECT provider, state, COUNT(*) FROM provider_status
-            GROUP BY provider, state ORDER BY provider, state
-            """
+            bucket["remaining"] = None
+            bucket["state"] = "unknown"
+    models = load_models(root / "runner" / "providers.yaml") if root else {}
+    adapters = {
+        item["provider"]: item["state"]
+        for item in data["adapter_status"]
+        if item["capability"] == "run_headless"
+    }
+    for account in data["profiles"]:
+        provider, profile = account["provider"], account["profile"]
+        tiers = {}
+        for tier, model in models.get(provider, {}).items():
+            windows = capacity_windows(
+                data["provider_status"], provider, profile, model.quota_group, now
+            )
+            if (
+                account["auth_status"] == "expired"
+                or adapters.get(provider) == "unknown"
+                or any(row["state"] == "exhausted" for row in windows)
+            ):
+                state = "unavailable"
+            elif (
+                account["auth_status"] == "ok"
+                and windows
+                and all(row["remaining"] is not None for row in windows)
+            ):
+                state = "available"
+            else:
+                state = "unknown"
+            tiers[tier] = state
+        account["tiers"] = tiers
+    return {
+        "profiles": data["profiles"],
+        "buckets": data["provider_status"],
+        "adapters": data["adapter_status"],
+    }
+
+
+def capacity_summary(runtime_root: Path, *, root: Path | None = None) -> str:
+    data = providers(runtime_root, root=root)
+    parts = []
+    for account in data["profiles"]:
+        provider, profile = account["provider"], account["profile"]
+        windows = []
+        for bucket in data["buckets"]:
+            if (bucket["provider"], bucket["profile"]) != (provider, profile):
+                continue
+            value = (
+                f" {bucket['remaining']:.0%}" if bucket["remaining"] is not None else ""
+            )
+            reset = (
+                f" reset={datetime.fromtimestamp(bucket['resets_at'], UTC).isoformat()}"
+                if bucket["resets_at"] is not None
+                else ""
+            )
+            windows.append(
+                f"{bucket['bucket']}={bucket['state']}{value}{reset}"
+                f" ({bucket['source']} at {datetime.fromtimestamp(bucket['observed_at'], UTC).isoformat()})"
+            )
+        tiers = " ".join(f"{tier}={state}" for tier, state in account["tiers"].items())
+        parts.append(
+            f"{provider}/{profile} auth={account['auth_status']} {tiers} [{', '.join(windows) or 'unknown'}]"
         )
-        return (
-            ", ".join(f"{provider} {state}={count}" for provider, state, count in rows)
-            or "unknown"
+    return " | ".join(parts) or "unknown"
+
+
+type UsageGroup = Literal["role", "provider", "date"]
+USAGE_GROUPS = ("role", "provider", "date")
+TOKEN_FIELDS = ("cached_input_tokens", "uncached_input_tokens", "output_tokens")
+
+
+def usage(
+    store: Board, group_by: UsageGroup = "date", since: float = 0.0
+) -> list[dict[str, Any]]:
+    if group_by not in USAGE_GROUPS:
+        raise ValueError("group_by must be role, provider or date")
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for run in store.measured_runs(since):
+        if group_by == "date":
+            key = datetime.fromtimestamp(run["claimed_at"], UTC).date().isoformat()
+        else:
+            key = (
+                run["role_id"] if group_by == "role" else run["provider"]
+            ) or "unknown"
+        grouped[key].append(run)
+    output = []
+    for key, rows in sorted(grouped.items()):
+        totals = {}
+        measured = {}
+        for name in TOKEN_FIELDS:
+            recorded = [row[name] for row in rows if row[name] is not None]
+            totals[name] = sum(recorded) if recorded else None
+            measured[name] = len(recorded)
+        paired = [
+            row
+            for row in rows
+            if all(row[name] is not None for name in TOKEN_FIELDS[:2])
+        ]
+        hits = sum(row["cached_input_tokens"] for row in paired)
+        inputs = hits + sum(row["uncached_input_tokens"] for row in paired)
+        output.append(
+            {
+                "group": key,
+                "runs": len(rows),
+                **totals,
+                "measured_runs": measured,
+                "cache_hit_rate": hits / inputs if inputs else None,
+            }
         )
+    return output

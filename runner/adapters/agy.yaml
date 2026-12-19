@@ -31,6 +31,7 @@ capabilities:
   list_models: {cmd: [agy, models]}
   system_instructions: {strategy: first_message, interactive_file: AGENTS.md}
   write_scope: false
+  read_only: {args: [--mode, plan]}
   tool_allowlist: false
   mcp_inline: false
   isolate_user_config: {source: profile_env}

@@ -150,6 +150,14 @@ class Worktree:
         result = git(self.path, "show", f"{baseline}:AGENTS.md", check=False)
         return result.stdout if result.returncode == 0 else ""
 
+    def verify_read_only(self, baseline: str) -> None:
+        self._verify_link()
+        if (
+            self.head() != baseline
+            or git(self.path, "status", "--porcelain", "--untracked-files=all").stdout
+        ):
+            raise ValueError("A read-only run changed the branch or worktree")
+
     def cleanup(self) -> None:
         if self.path.exists():
             self._verify_link()

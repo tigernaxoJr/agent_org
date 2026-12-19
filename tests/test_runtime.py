@@ -1,0 +1,305 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from http.client import HTTPConnection
+from pathlib import Path
+from threading import Thread
+from time import time
+
+import pytest
+import yaml
+
+from agent_org import api
+from agent_org.adapters.base import Capability, Quota, Usage
+from agent_org.adapters.fake import FakeAdapter
+from agent_org.adapters.observations import grouped_windows, rate_windows
+from agent_org.adapters.registry import AdapterRegistry
+from agent_org.api.http import server
+from agent_org.board import Board, RunLog
+from agent_org.cli import main
+from agent_org.config import Limits, RunnerConfig
+from agent_org.runner.providers import ProviderRouter
+from agent_org.state import RuntimeState, Session, SessionKey
+
+
+def test_session_lease_is_atomic_across_connections_and_fences_expired_holder(tmp_path):
+    store = RuntimeState(tmp_path)
+    key = SessionKey("dev", "1", "codex", "default", "model", "task:T-1")
+    expires = time() + 60
+
+    def acquire(holder):
+        return RuntimeState(tmp_path).acquire(key, holder, expires)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        winners = [
+            i
+            for i, record in enumerate(pool.map(acquire, map(str, range(6))))
+            if record is not None
+        ]
+    assert len(winners) == 1
+    winner = str(winners[0])
+    current = Session("new", str(tmp_path), time(), Usage(2, 3, 4), 0, None)
+    store.finish(key, "expired", update=current)
+    assert store.session(key).session_id is None
+    store.finish(key, winner, update=current)
+    saved = store.session(key)
+    assert saved == current
+    assert saved.fresh(60, tmp_path)
+    assert not saved.fresh(60, tmp_path, now=current.last_used_at + 60)
+    assert (
+        store.session(SessionKey("dev", "2", "codex", "default", "model", "task:T-1"))
+        is None
+    )
+    assert (
+        store.session(SessionKey("dev", "1", "codex", "default", "changed", "task:T-1"))
+        is None
+    )
+    assert store.acquire(key, "already-expired", time() - 1) == current
+    assert store.acquire(key, "replacement", time() + 60) == current
+    store.finish(
+        key, "already-expired", update=Session("stale", None, None, None, 0, None)
+    )
+    assert store.session(key) == current
+    assert store.acquire(key, "other", time() + 60) is None
+
+
+class ProfileAdapter(FakeAdapter):
+    provider = "codex"
+    capabilities = FakeAdapter.capabilities | {
+        Capability.LOGIN,
+        Capability.CONFIG_DIR,
+        Capability.AUTH_STATUS,
+        Capability.QUOTA_SNAPSHOT,
+        Capability.RESUME,
+    }
+
+    def __init__(self):
+        super().__init__([])
+        self.login_dir = None
+        self.manifest = {"verified_with": "codex-cli 1.2.3"}
+        self.installed = "codex-cli 1.2.3"
+
+    def version(self, *, config_dir=None):
+        return self.installed
+
+    def login(self, *, config_dir=None):
+        self.login_dir = config_dir
+        return 0
+
+    def auth_status(self, *, config_dir=None):
+        return True
+
+    def offline_contract(self):
+        return {Capability.RUN_HEADLESS, Capability.SET_CWD}
+
+
+def test_profile_login_version_downgrade_and_capacity_routing(
+    tmp_path, card, monkeypatch
+):
+    adapter = ProfileAdapter()
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: adapter)
+    for provider in ("claude", "agy"):
+        registry.register(provider, lambda: FakeAdapter([]))
+    config_path = tmp_path / "config.yaml"
+    runtime = tmp_path / "runtime"
+    limits = Limits(1000, 1000, 1)
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "runtime_root": str(runtime),
+                "limits": {
+                    "tokens_per_card": 1000,
+                    "tokens_per_day": 1000,
+                    "max_concurrency": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("agent_org.cli.default_registry", lambda: registry)
+    monkeypatch.setattr("agent_org.config._temp_roots", lambda: set())
+    assert (
+        main(["login", "codex", "--profile", "backup", "--config", str(config_path)])
+        == 0
+    )
+    assert adapter.login_dir == runtime / "profiles" / "codex" / "backup"
+    root = tmp_path / "org"
+    providers = root / "runner" / "providers.yaml"
+    providers.parent.mkdir(parents=True)
+    providers.write_text(
+        "tiers: [high, medium, low]\nproviders: {codex: {tiers: {medium: {model: fixed}}}}\n",
+        encoding="utf-8",
+    )
+    router = ProviderRouter(root, RunnerConfig(runtime, limits), registry)
+    router.refresh()
+    role = {
+        "id": card["role_id"],
+        "version": "1",
+        "routing": {
+            "model_tier": "medium",
+            "allowed_cli": ["codex"],
+            "preferred_cli": "codex",
+            "fallback_cli": "agy",
+        },
+        "session": {
+            "reuse": "task",
+            "max_idle_seconds": 60,
+            "rotate_after_compactions": 3,
+        },
+        "tools": {"allow": [], "deny": []},
+    }
+    state = router.state
+    state.quota("codex", "backup", (Quota("5h", 0.5),), source="probe", low_at=0.2)
+    state.quota("codex", "default", (Quota("5h", 0.7),), source="probe", low_at=0.2)
+    assert router.select(role, card, tmp_path)[0].profile == "default"
+    key = SessionKey(
+        card["role_id"], "1", "codex", "backup", "fixed", f"task:{card['id']}"
+    )
+    assert state.acquire(key, "owner", time() + 60) is not None
+    state.finish(
+        key, "owner", update=Session("history", str(tmp_path), time(), None, 0, None)
+    )
+    assert router.select(role, card, tmp_path)[0].profile == "backup"
+    reset = time() + 3600
+    state.quota("codex", "backup", (Quota("7d", 0, reset),), source="probe", low_at=0.2)
+    assert router.select(role, card, tmp_path)[0].profile == "default"
+    state.quota(
+        "codex", "default", (Quota("5h", 0, reset + 20),), source="probe", low_at=0.2
+    )
+    assert router.select(role, card, tmp_path) == (None, reset)
+    adapter.installed = "codex-cli 2.0.0"
+    router.refresh()
+    assert Capability.RUN_HEADLESS in router.enabled["codex"][1]
+    assert Capability.RESUME not in router.enabled["codex"][1]
+    report = {
+        row["capability"]: row["state"] for row in api.providers(runtime)["adapters"]
+    }
+    assert report["version"] == "changed"
+    assert report["resume"] == "unknown"
+
+
+def test_observed_quota_formats():
+    cutoff = datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+    assert rate_windows(
+        [
+            {
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "unifiedWindows": {
+                        "five_hour": {"utilization": 0.75, "resetsAt": cutoff}
+                    }
+                },
+            }
+        ]
+    ) == (Quota("5h", 0.25, cutoff),)
+    assert rate_windows(
+        [
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {"secondary": {"used_percent": 75}},
+                },
+            }
+        ]
+    ) == (Quota("7d", 0.25),)
+    assert grouped_windows(
+        [
+            {
+                "groups": [
+                    {
+                        "name": "Gemini",
+                        "quotas": {
+                            "weekly": {
+                                "remaining_fraction": 0,
+                                "reset_time": "2030-01-01T00:00:00Z",
+                            }
+                        },
+                    }
+                ]
+            }
+        ]
+    ) == (Quota("gemini-weekly", 0, cutoff),)
+
+
+def test_loopback_api_and_public_payloads(tmp_path, card):
+    private = "person@example.test org name token ghp_secret"
+    roles = tmp_path / "roles"
+    roles.mkdir()
+    (roles / "registry.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "roles": [
+                    {
+                        "id": card["role_id"],
+                        "version": "1",
+                        "status": "active",
+                        "title": private,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = Board(tmp_path / "board.db")
+    runtime = RuntimeState(tmp_path)
+    runtime.auth("codex", "default", Path(private), True)
+    runtime.quota("codex", "default", (Quota("5h", 0.25),), source="probe", low_at=0.2)
+    store.create_card({**card, "title": private})
+    claimed = store.claim(card["id"], provider="codex", lease_seconds=30)
+    store.submit_result(card["id"], claimed["run_id"], {"summary": private})
+    store.record_run(
+        claimed["run_id"],
+        RunLog(
+            provider="codex",
+            artifact_path=private,
+            session_id=private,
+            cached_input_tokens=8,
+            uncached_input_tokens=2,
+            output_tokens=3,
+        ),
+    )
+    with server(store, tmp_path, 0) as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", http.server_port, timeout=5)
+            for path in (
+                "/board",
+                f"/card_history/{card['id']}",
+                "/providers",
+                "/roles",
+                "/usage?group_by=role&since=2000-01-01",
+            ):
+                conn.request("GET", path)
+                response = conn.getresponse()
+                assert response.status == 200
+                body = response.read().decode()
+                assert not any(
+                    text in body
+                    for text in (
+                        "@example.test",
+                        "org name",
+                        "ghp_secret",
+                        "config_dir",
+                        "artifact_path",
+                        "session_id",
+                    )
+                )
+            data = json.loads(body)
+            assert data["rows"][0]["cache_hit_rate"] == pytest.approx(0.8)
+            for path, status in (
+                ("/card_history/unknown", 404),
+                ("/usage?since=NaN", 400),
+            ):
+                conn.request("GET", path)
+                response = conn.getresponse()
+                assert response.status == status
+                response.read()
+            conn.request("GET", "/board", headers={"Host": "external.example"})
+            assert conn.getresponse().status == 403
+            conn.close()
+        finally:
+            http.shutdown()
+            thread.join(timeout=5)

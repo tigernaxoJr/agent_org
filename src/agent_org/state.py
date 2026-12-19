@@ -1,0 +1,312 @@
+"""Runtime sessions, account profiles and observed provider capacity."""
+
+import json
+import math
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import time
+from typing import Any
+
+from agent_org.adapters.base import Quota, Usage
+
+QUOTA_RECHECK_SECONDS = 60
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    role_id TEXT NOT NULL, role_version TEXT NOT NULL, provider TEXT NOT NULL,
+    profile TEXT NOT NULL, model TEXT NOT NULL, lane_id TEXT NOT NULL,
+    session_id TEXT, last_cwd TEXT, last_used_at REAL, usage_cumulative TEXT,
+    compactions INTEGER NOT NULL DEFAULT 0, lease_holder TEXT, lease_expires_at REAL,
+    handoff TEXT,
+    PRIMARY KEY (role_id, role_version, provider, profile, model, lane_id)
+);
+CREATE INDEX IF NOT EXISTS sessions_by_cli_session ON sessions (provider, session_id);
+CREATE TABLE IF NOT EXISTS profiles (
+    provider TEXT NOT NULL, profile TEXT NOT NULL, config_dir TEXT,
+    auth_status TEXT NOT NULL, auth_method TEXT, plan TEXT, login_expires_at REAL,
+    checked_at REAL, PRIMARY KEY (provider, profile)
+);
+CREATE TABLE IF NOT EXISTS provider_status (
+    provider TEXT NOT NULL, profile TEXT NOT NULL, bucket TEXT NOT NULL,
+    remaining REAL, resets_at REAL, state TEXT NOT NULL, source TEXT NOT NULL,
+    observed_at REAL NOT NULL, PRIMARY KEY (provider, profile, bucket)
+);
+CREATE TABLE IF NOT EXISTS adapter_status (
+    provider TEXT NOT NULL, capability TEXT NOT NULL, state TEXT NOT NULL,
+    cli_version TEXT, verified_with TEXT, checked_at REAL NOT NULL,
+    PRIMARY KEY (provider, capability)
+);
+"""
+_KEY = "(role_id, role_version, provider, profile, model, lane_id)"
+_MATCH = f"{_KEY} = (?, ?, ?, ?, ?, ?)"
+
+
+@dataclass(frozen=True)
+class SessionKey:
+    role_id: str
+    role_version: str
+    provider: str
+    profile: str
+    model: str
+    lane_id: str
+
+    def values(self) -> tuple[str, ...]:
+        return (
+            self.role_id,
+            self.role_version,
+            self.provider,
+            self.profile,
+            self.model,
+            self.lane_id,
+        )
+
+
+@dataclass(frozen=True)
+class Session:
+    session_id: str | None
+    last_cwd: str | None
+    last_used_at: float | None
+    usage_cumulative: Usage | None
+    compactions: int
+    handoff: str | None
+
+    def fresh(self, max_idle: float, cwd: Path, *, now: float | None = None) -> bool:
+        now = time() if now is None else now
+        return bool(
+            self.session_id
+            and self.last_used_at is not None
+            and now - self.last_used_at < max_idle
+            and self.last_cwd == str(cwd)
+        )
+
+
+class RuntimeState:
+    def __init__(self, runtime_root: Path) -> None:
+        self.path = runtime_root / "state.db"
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(_SCHEMA)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+    @staticmethod
+    def _session(row: sqlite3.Row) -> Session:
+        total = row["usage_cumulative"]
+        return Session(
+            row["session_id"],
+            row["last_cwd"],
+            row["last_used_at"],
+            Usage(**json.loads(total)) if total else None,
+            row["compactions"],
+            row["handoff"],
+        )
+
+    def session(self, key: SessionKey) -> Session | None:
+        with self._connect() as db:
+            row = db.execute(
+                f"SELECT * FROM sessions WHERE {_MATCH}", key.values()
+            ).fetchone()
+            return self._session(row) if row else None
+
+    def acquire(
+        self, key: SessionKey, holder: str, expires_at: float
+    ) -> Session | None:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time()
+            db.execute(
+                f"INSERT OR IGNORE INTO sessions {_KEY} VALUES (?, ?, ?, ?, ?, ?)",
+                key.values(),
+            )
+            row = db.execute(
+                f"SELECT * FROM sessions WHERE {_MATCH}", key.values()
+            ).fetchone()
+            if row["lease_holder"] and row["lease_expires_at"] > now:
+                return None
+            if (
+                row["session_id"]
+                and db.execute(
+                    """SELECT 1 FROM sessions WHERE provider = ? AND session_id = ?
+                   AND lease_expires_at > ?""",
+                    (key.provider, row["session_id"], now),
+                ).fetchone()
+            ):
+                return None
+            db.execute(
+                """DELETE FROM sessions WHERE role_id = ? AND lane_id = ?
+                   AND (role_version != ? OR (provider = ? AND profile = ? AND model != ?))
+                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?)""",
+                (
+                    key.role_id,
+                    key.lane_id,
+                    key.role_version,
+                    key.provider,
+                    key.profile,
+                    key.model,
+                    now,
+                ),
+            )
+            db.execute(
+                f"UPDATE sessions SET lease_holder = ?, lease_expires_at = ? WHERE {_MATCH}",
+                (holder, expires_at, *key.values()),
+            )
+            return self._session(row)
+
+    def finish(
+        self, key: SessionKey, holder: str, *, update: Session | None = None
+    ) -> None:
+        with self._connect() as db:
+            now = time()
+            if update is not None:
+                db.execute(
+                    f"""UPDATE sessions SET session_id = ?, last_cwd = ?, last_used_at = ?,
+                        usage_cumulative = ?, compactions = ?, handoff = ?
+                        WHERE {_MATCH} AND lease_holder = ? AND lease_expires_at > ?""",
+                    (
+                        update.session_id,
+                        update.last_cwd,
+                        update.last_used_at,
+                        json.dumps(asdict(update.usage_cumulative))
+                        if update.usage_cumulative
+                        else None,
+                        update.compactions,
+                        update.handoff,
+                        *key.values(),
+                        holder,
+                        now,
+                    ),
+                )
+            db.execute(
+                f"""UPDATE sessions SET lease_holder = NULL, lease_expires_at = NULL
+                    WHERE {_MATCH} AND lease_holder = ?""",
+                (*key.values(), holder),
+            )
+
+    def accounts(self, provider: str) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM profiles WHERE provider = ? ORDER BY profile",
+                    (provider,),
+                )
+            ]
+
+    def auth(
+        self, provider: str, profile: str, config_dir: Path | None, status: bool | None
+    ) -> None:
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO profiles (provider, profile, config_dir, auth_status, checked_at)
+                   VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, profile) DO UPDATE SET
+                   config_dir = excluded.config_dir, auth_status = excluded.auth_status,
+                   checked_at = excluded.checked_at""",
+                (
+                    provider,
+                    profile,
+                    str(config_dir) if config_dir else None,
+                    {True: "ok", False: "expired", None: "unknown"}[status],
+                    time(),
+                ),
+            )
+
+    def quota(
+        self,
+        provider: str,
+        profile: str,
+        observations: tuple[Quota, ...],
+        *,
+        source: str,
+        low_at: float,
+    ) -> None:
+        now = time()
+        with self._connect() as db:
+            for observation in observations:
+                remaining, resets_at = observation.remaining, observation.resets_at
+                if remaining is not None and not 0 <= remaining <= 1:
+                    remaining = None
+                if resets_at is not None and (
+                    not math.isfinite(resets_at) or not 0 <= resets_at <= 253402300799
+                ):
+                    resets_at = None
+                if observation.exhausted or remaining == 0:
+                    state = "exhausted"
+                elif remaining is None:
+                    state = "unknown"
+                else:
+                    state = "low" if remaining <= low_at else "ok"
+                db.execute(
+                    """INSERT INTO provider_status VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (provider, profile, bucket) DO UPDATE SET
+                       remaining = excluded.remaining, resets_at = excluded.resets_at,
+                       state = excluded.state, source = excluded.source, observed_at = excluded.observed_at
+                       WHERE excluded.observed_at >= provider_status.observed_at""",
+                    (
+                        provider,
+                        profile,
+                        observation.bucket,
+                        remaining,
+                        resets_at,
+                        state,
+                        source,
+                        now,
+                    ),
+                )
+
+    def adapter_report(
+        self,
+        provider: str,
+        version: str | None,
+        verified: str | None,
+        statuses: dict[str, str],
+    ) -> None:
+        with self._connect() as db:
+            db.executemany(
+                """INSERT INTO adapter_status VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (provider, capability) DO UPDATE SET state = excluded.state,
+                   cli_version = excluded.cli_version, verified_with = excluded.verified_with,
+                   checked_at = excluded.checked_at""",
+                [
+                    (provider, name, status, version, verified, time())
+                    for name, status in statuses.items()
+                ],
+            )
+
+
+def provider_records(runtime_root: Path) -> dict[str, list[dict[str, Any]]]:
+    """Read public account metadata, omitting the profile directory and raw probe output."""
+    path = runtime_root / "state.db"
+    fields = {
+        "profiles": "provider, profile, auth_status, auth_method, plan, login_expires_at, checked_at",
+        "provider_status": "provider, profile, bucket, remaining, resets_at, state, source, observed_at",
+        "adapter_status": "provider, capability, state, cli_version, verified_with, checked_at",
+    }
+    tables: dict[str, list[dict[str, Any]]] = {table: [] for table in fields}
+    if path.is_file():
+        with closing(
+            sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            existing = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            for table, columns in fields.items():
+                if table in existing:
+                    tables[table] = [
+                        dict(row)
+                        for row in db.execute(
+                            f"SELECT {columns} FROM {table} ORDER BY 1, 2, 3"
+                        )
+                    ]
+    return tables

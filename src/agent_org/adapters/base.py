@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class Capability(StrEnum):
@@ -24,6 +24,7 @@ class Capability(StrEnum):
     ERROR_SIGNATURES = "error_signatures"
     MCP_STDIO = "mcp_stdio"
     WORKSPACE_WRITE_SANDBOX = "workspace_write_sandbox"
+    READ_ONLY = "read_only"
 
 
 class RunError(StrEnum):
@@ -46,6 +47,10 @@ class RunRequest:
     mcp_cmd: tuple[str, ...] = ()
     writable_root: Path | None = None
     token_budget: int | None = None
+    effort: str | None = None
+    instructions: str = ""
+    persistent_accounting: bool = False
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,14 @@ class Usage:
     cached_input_tokens: int | None = None
     uncached_input_tokens: int | None = None
     output_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class Quota:
+    bucket: str
+    remaining: float | None = None  # fraction in [0, 1]
+    resets_at: float | None = None  # UTC Unix seconds
+    exhausted: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,14 @@ class RunResult:
     model: str | None = None
     profile: str | None = None
     cli_version: str | None = None
+    usage_cumulative: Usage | None = None
+    exploration_usage: Usage | None = None
+    modification_usage: Usage | None = None
+    compactions: int = 0
+    quota: tuple[Quota, ...] = ()
+    unknown_capabilities: tuple[Capability, ...] = ()
+    retrieval: tuple[dict[str, Any], ...] = ()
+    message: str | None = None
 
 
 class Adapter(Protocol):
@@ -84,10 +105,23 @@ class Adapter(Protocol):
     @property
     def capabilities(self) -> frozenset[Capability]: ...
 
+    def version(self, *, config_dir: Path | None = None) -> str | None: ...
+    def auth_status(self, *, config_dir: Path | None = None) -> bool | None: ...
+    def quota_snapshot(
+        self, *, config_dir: Path | None = None
+    ) -> tuple[Quota, ...]: ...
+    def login(self, *, config_dir: Path | None = None) -> int: ...
+
     def run_headless(
         self, request: RunRequest, *, tools: Mapping[str, Sequence[str]] | None = None
     ) -> RunResult: ...
 
     def launch_interactive(
-        self, workdir: Path, instructions: str, mcp_cmd: tuple[str, ...]
+        self,
+        workdir: Path,
+        instructions: str,
+        mcp_cmd: tuple[str, ...],
+        *,
+        config_dir: Path | None = None,
+        tools: Mapping[str, Sequence[str]] | None = None,
     ) -> int: ...

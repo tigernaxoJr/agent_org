@@ -4,6 +4,7 @@ import logging
 import subprocess
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import monotonic, sleep, time
 from typing import Any
@@ -13,7 +14,6 @@ from yaml import YAMLError
 
 from agent_org import api
 from agent_org.adapters.base import (
-    Adapter,
     Capability,
     RunError,
     RunRequest,
@@ -24,15 +24,18 @@ from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
 from agent_org.config import RunnerConfig, load_projects
 from agent_org.mcp_server import mcp_command
+from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
+from agent_org.runner.providers import ProviderRouter, Route
+from agent_org.runner.sessions import execute_session
 from agent_org.runner.worktree import Worktree, card_lock, git, safe_component
+from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 1
 SWEEP_SECONDS = 60
 CHECK_TIMEOUT = 600
 ISOLATION = frozenset({Capability.WORKSPACE_WRITE_SANDBOX, Capability.MCP_STDIO})
-HEADLESS = ISOLATION | {Capability.RUN_HEADLESS, Capability.SET_CWD}
 
 
 def _summary(text: str) -> str:
@@ -64,7 +67,7 @@ class Runner:
         self.config_path = config_path.resolve()
         self.config = config
         self.store = Board.from_config(config)
-        self.registry = registry
+        self.router = ProviderRouter(self.root, config, registry)
         self.projects = load_projects(
             projects_path or self.root / "runner" / "projects.yaml"
         )
@@ -78,21 +81,7 @@ class Runner:
         )
         self.revision = revision.stdout.strip() if revision.returncode == 0 else None
 
-    def _adapter(self, role: dict[str, Any], card: Card) -> Adapter | None:
-        routing = role["routing"]
-        providers = [routing["preferred_cli"], routing["fallback_cli"]]
-        history = self.store.history(card["id"])
-        if history and history[-1]["reason"] in ("auth", "quota", "session_busy"):
-            previous = self.store.get_run(history[-1]["run_id"])
-            if previous:
-                providers.sort(key=lambda provider: provider == previous["provider"])
-        for provider in (*providers, "fake"):
-            adapter = self.registry.get(provider)
-            if adapter is not None and HEADLESS <= adapter.capabilities:
-                return adapter
-        return None
-
-    def _cards(self) -> Iterable[Card]:
+    def _cards(self, *, reconsider_capacity: bool = False) -> Iterable[Card]:
         for card in self.store.list(state="in_review"):
             yield card
         if not self.store.is_stopped():
@@ -102,7 +91,8 @@ class Runner:
                     card.get("kind", "task") == "task"
                     and not card["dispatch_hold"]
                     and (
-                        not card["waiting_capacity"]
+                        reconsider_capacity
+                        or not card["waiting_capacity"]
                         or (
                             card["capacity_reset_at"] is not None
                             and card["capacity_reset_at"] <= now
@@ -122,6 +112,7 @@ class Runner:
             )
 
     def _maintenance(self) -> None:
+        self.router.refresh()
         self.store.reclaim_expired_leases()
         self.store.refresh_budget_holds(self.config.limits)
         for state in ("done", "blocked"):
@@ -149,7 +140,8 @@ class Runner:
         self._maintenance()
         with ThreadPoolExecutor(max_workers=self.config.limits.max_concurrency) as pool:
             for _ in pool.map(
-                self._process_safely, [card["id"] for card in self._cards()]
+                self._process_safely,
+                [card["id"] for card in self._cards(reconsider_capacity=True)],
             ):
                 pass
 
@@ -176,7 +168,7 @@ class Runner:
                     sweep_at = now + SWEEP_SECONDS
                 if revision != version or finished or sweep_due:
                     version = revision
-                    for card in self._cards():
+                    for card in self._cards(reconsider_capacity=sweep_due):
                         if len(active) >= self.config.limits.max_concurrency:
                             break
                         card_id = card["id"]
@@ -226,21 +218,31 @@ class Runner:
                 self.store.block(card_id, reason=_run_error(error))
                 self._cleanup(worktree)
                 return
-            adapter = self._adapter(role, card)
-            if adapter is None:
-                self.store.waiting_capacity(card_id, reset_at=time() + SWEEP_SECONDS)
+            retry_at = card["capacity_reset_at"]
+            if card["waiting_capacity"] and retry_at and retry_at > time():
+                history = self.store.history(card_id)
+                if history and history[-1]["reason"] == "session_busy":
+                    return
+            route, reset_at = self.router.select(role, card, worktree.path)
+            if route is None:
+                if not card["waiting_capacity"] or retry_at != reset_at:
+                    self.store.waiting_capacity(card_id, reset_at=reset_at)
                 return
+            if card["waiting_capacity"]:
+                self.store.clear_waiting_capacity(card_id)
             timeout = role["routing"]["timeout_seconds"]
             claimed = self.store.claim(
                 card_id,
-                lease_seconds=timeout + 120,
+                lease_seconds=timeout * 2 + 120,
                 limits=self.config.limits,
-                provider=adapter.provider,
+                provider=route.adapter.provider,
+                profile=route.profile,
+                model=route.model.name if route.model else None,
                 role_version=role["version"],
                 model_tier=card.get("model_tier", role["routing"]["model_tier"]),
             )
             if claimed is not None:
-                self._execute(claimed, worktree, role_dir, role, adapter)
+                self._execute(claimed, worktree, role_dir, role, route)
 
     def _execute(
         self,
@@ -248,13 +250,44 @@ class Runner:
         worktree: Worktree,
         role_dir: Path,
         role: dict[str, Any],
-        adapter: Adapter,
+        route: Route,
     ) -> None:
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
+        key = route.session_key
+        saved = (
+            self.router.state.acquire(key, run_id, card["lease_expires_at"])
+            if key
+            else None
+        )
+        if key and saved is None:
+            self.store.record_run(
+                run_id,
+                RunLog(
+                    role_version=role["version"],
+                    provider=route.adapter.provider,
+                    profile=route.profile,
+                    model=route.model.name if route.model else None,
+                    model_tier=card.get("model_tier", role["routing"]["model_tier"]),
+                    cli_version=route.cli_version,
+                    error_kind=RunError.SESSION_BUSY,
+                ),
+            )
+            self.store.requeue_no_penalty(
+                card_id, run_id, reason="session_busy", retry_at=time() + POLL_SECONDS
+            )
+            return
+        update: Session | None = None
         try:
             baseline = worktree.prepare()
             self.store.prepare_run(card_id, run_id, baseline)
+            use_mcp = Capability.MCP_STDIO in route.capabilities
+            if not use_mcp:
+                if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
+                    raise ValueError(
+                        "The repository tracks the reserved .org-outbox directory"
+                    )
+                archive(worktree.path, directory / "previous-outbox")
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -262,19 +295,70 @@ class Runner:
                         role["id"], run_id, skill.log_entry(), card_id=card_id
                     )
             prefix = fixed_prefix(self.root, role_dir, skills)
+            system_prefix = (
+                prefix if Capability.SYSTEM_INSTRUCTIONS in route.capabilities else ""
+            )
+            settings = role["session"]
+            target_context = worktree.target_instructions(baseline)
+            past_runs = self.store.runs_for_card(card_id)
+            previous = next(
+                (row for row in reversed(past_runs[:-1]) if row["submission"]), None
+            )
+            if previous and previous["provider"] != route.adapter.provider:
+                target_context += (
+                    "\n\n## Previous executor handoff\n\n"
+                    + previous["submission"]["summary"]
+                )
             request = RunRequest(
                 prompt=task_prompt(
-                    prefix, card, worktree.target_instructions(baseline)
+                    "" if system_prefix else prefix, card, target_context
                 ),
                 cwd=worktree.path,
                 timeout_seconds=role["routing"]["timeout_seconds"],
                 mcp_cmd=mcp_command(
                     self.root, self.config_path, role["id"], run_id, card_id
-                ),
-                writable_root=worktree.path,
+                )
+                if use_mcp
+                else (),
+                writable_root=worktree.path
+                if Capability.WORKSPACE_WRITE_SANDBOX in route.capabilities
+                else None,
                 token_budget=card["token_budget"],
+                model=route.model.name if route.model else None,
+                effort=route.model.effort if route.model else None,
+                config_dir=route.config_dir,
+                auto_compact_tokens=settings["auto_compact_tokens"]
+                if Capability.AUTO_COMPACT_THRESHOLD in route.capabilities
+                else None,
+                instructions=system_prefix,
+                persistent_accounting=True,
+                read_only=route.read_only,
             )
-            result = adapter.run_headless(request, tools=role["tools"])
+            result, update = execute_session(
+                route,
+                request,
+                saved,
+                max_idle=settings["max_idle_seconds"],
+                rotate_after=settings["rotate_after_compactions"],
+                tools=role["tools"],
+                directory=directory,
+            )
+            if not use_mcp and result.error not in {
+                RunError.AUTH,
+                RunError.QUOTA,
+                RunError.SESSION_BUSY,
+            }:
+                try:
+                    if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
+                        raise ValueError("The executor must not commit outbox files")
+                    ingest(self.store, worktree.path, directory, role, run_id, card_id)
+                except (OSError, ValueError, ValidationError) as error:
+                    result = replace(
+                        result,
+                        exit_code=1,
+                        error=RunError.OTHER,
+                        stderr=_run_error(error),
+                    )
         except (
             OSError,
             TypeError,
@@ -286,6 +370,11 @@ class Runner:
             result = RunResult(
                 exit_code=1, stderr=_run_error(error), error=RunError.OTHER
             )
+        finally:
+            if key:
+                self.router.state.finish(key, run_id, update=update)
+        retry_at = time() + SWEEP_SECONDS
+        self.router.observe(route, run_id, result, retry_at=retry_at)
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
         usage = result.usage or Usage()
@@ -296,17 +385,25 @@ class Runner:
                 skill_commit_sha=self.revision,
                 exit_code=result.exit_code,
                 artifact_path=str(directory),
-                provider=adapter.provider,
-                profile=result.profile,
-                model=result.model,
+                provider=route.adapter.provider,
+                profile=route.profile,
+                model=result.model or (route.model.name if route.model else None),
                 model_tier=card.get("model_tier", role["routing"]["model_tier"]),
-                cli_version=result.cli_version,
+                cli_version=route.cli_version,
                 session_id=result.session_id,
                 resumed=result.resumed,
                 forked=result.forked,
                 cached_input_tokens=usage.cached_input_tokens,
                 uncached_input_tokens=usage.uncached_input_tokens,
                 output_tokens=usage.output_tokens,
+                exploration_usage=asdict(result.exploration_usage)
+                if result.exploration_usage
+                else None,
+                modification_usage=asdict(result.modification_usage)
+                if result.modification_usage
+                else None,
+                retrieval=result.retrieval,
+                read_only=route.read_only,
                 error_kind=result.error,
             ),
         )
@@ -316,12 +413,18 @@ class Runner:
             RunError.SESSION_BUSY: "session_busy",
         }
         if result.error is not None and result.error in temporary_errors:
-            self.store.requeue_no_penalty(
+            queued = self.store.requeue_no_penalty(
                 card_id,
                 run_id,
                 reason=temporary_errors[result.error],
-                retry_at=time() + SWEEP_SECONDS,
+                retry_at=time() + POLL_SECONDS
+                if result.error == RunError.SESSION_BUSY
+                else None,
             )
+            if result.error in (RunError.AUTH, RunError.QUOTA):
+                alternative, reset_at = self.router.select(role, queued, worktree.path)
+                if alternative is None:
+                    self.store.waiting_capacity(card_id, reset_at=reset_at)
             return
         reviewed = self.store.complete(card_id, run_id)
         self._review(reviewed, worktree)
@@ -368,17 +471,22 @@ class Runner:
                     else "The executor did not finish successfully"
                 )
             baseline = run["base_head"]
-            head = worktree.verify_commit(baseline)
-            for name, command in (
-                ("test", worktree.project.test),
-                ("lint", worktree.project.lint),
-            ):
-                if failure := self._check(worktree, directory, name, command):
-                    failures.append(failure)
-            if worktree.verify_commit(baseline) != head:
-                failures.append(
-                    "The branch changed while acceptance checks were running"
-                )
+            if run["read_only"]:
+                worktree.verify_read_only(baseline)
+                if not run["submission"]:
+                    failures.append("A read-only run must submit its result")
+            else:
+                head = worktree.verify_commit(baseline)
+                for name, command in (
+                    ("test", worktree.project.test),
+                    ("lint", worktree.project.lint),
+                ):
+                    if failure := self._check(worktree, directory, name, command):
+                        failures.append(failure)
+                if worktree.verify_commit(baseline) != head:
+                    failures.append(
+                        "The branch changed while acceptance checks were running"
+                    )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
         if failures:

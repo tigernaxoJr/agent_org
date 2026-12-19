@@ -48,6 +48,9 @@ class RunLog:
     output_tokens: int | None = None
     retrieval: tuple[dict[str, Any], ...] = ()
     error_kind: str | None = None
+    exploration_usage: dict[str, int | None] | None = None
+    modification_usage: dict[str, int | None] | None = None
+    read_only: bool = False
 
 
 class Board:
@@ -84,7 +87,14 @@ class Board:
             self._ensure_columns(
                 db,
                 "runs",
-                {"submission": "TEXT", "base_head": "TEXT", "error_kind": "TEXT"},
+                {
+                    "submission": "TEXT",
+                    "base_head": "TEXT",
+                    "error_kind": "TEXT",
+                    "exploration_usage": "TEXT",
+                    "modification_usage": "TEXT",
+                    "read_only": "INTEGER NOT NULL DEFAULT 0",
+                },
             )
 
     @staticmethod
@@ -170,6 +180,10 @@ class Board:
         )
 
     def create_card(self, card: Card) -> Card:
+        with self._write() as db:
+            return self._create_card(db, card)
+
+    def _create_card(self, db: sqlite3.Connection, card: Card) -> Card:
         validate_card(card)
         if (
             card.get("retry_count")
@@ -180,13 +194,43 @@ class Board:
         body = json.dumps(
             {**card, "retry_count": 0, "rejections": []}, ensure_ascii=False
         )
+        row = db.execute(
+            "INSERT INTO cards (id, body, state) VALUES (?, ?, 'queued') RETURNING *",
+            (card["id"], body),
+        ).fetchall()[0]
+        self._transition(db, card["id"], None, None, "queued", time())
+        return self._card(row)
+
+    def submit_outbox(
+        self,
+        run_id: str,
+        cards: builtins.list[Card],
+        *,
+        card_id: str | None = None,
+        submission: dict[str, Any] | None = None,
+    ) -> None:
         with self._write() as db:
-            row = db.execute(
-                "INSERT INTO cards (id, body, state) VALUES (?, ?, 'queued') RETURNING *",
-                (card["id"], body),
-            ).fetchall()[0]
-            self._transition(db, card["id"], None, None, "queued", time())
-            return self._card(row)
+            if card_id is not None:
+                self._require_run(db, card_id, "claimed", run_id, time())
+            elif (
+                submission is not None
+                or not db.execute(
+                    "SELECT 1 FROM interactive_runs WHERE run_id = ? AND finished_at IS NULL",
+                    (run_id,),
+                ).fetchone()
+            ):
+                raise PermissionError("Outbox requires an active run")
+            if submission is not None:
+                db.execute(
+                    "UPDATE runs SET submission = ? WHERE run_id = ?",
+                    (json.dumps(submission, ensure_ascii=False), run_id),
+                )
+            for card in cards:
+                if db.execute(
+                    "SELECT 1 FROM cards WHERE id = ?", (card["id"],)
+                ).fetchone():
+                    raise ValueError(f"Duplicate outbox card: {card['id']}")
+                self._create_card(db, card)
 
     def get(self, card_id: str) -> Card | None:
         with self._connect() as db:
@@ -211,6 +255,8 @@ class Board:
         run_id: str | None = None,
         limits: Limits | None = None,
         provider: str | None = None,
+        profile: str | None = None,
+        model: str | None = None,
         role_version: str | None = None,
         model_tier: str | None = None,
     ) -> Card | None:
@@ -257,8 +303,8 @@ class Board:
             db.execute(
                 """
                 INSERT INTO runs
-                    (run_id, card_id, role_id, claimed_at, provider, role_version, model_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (run_id, card_id, role_id, claimed_at, provider, profile, model, role_version, model_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -266,6 +312,8 @@ class Board:
                     card["role_id"],
                     now,
                     provider,
+                    profile,
+                    model,
                     role_version,
                     model_tier,
                 ),
@@ -550,6 +598,9 @@ class Board:
         fields = asdict(log)
         del fields["skills"]
         fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
+        for field in ("exploration_usage", "modification_usage"):
+            if fields[field] is not None:
+                fields[field] = json.dumps(fields[field])
         with self._write() as db:
             assignments = ", ".join(f"{name} = :{name}" for name in fields)
             result = db.execute(
@@ -639,9 +690,14 @@ class Board:
             **dict(row),
             "resumed": bool(row["resumed"]),
             "forked": bool(row["forked"]),
+            "read_only": bool(row["read_only"]),
             "skills": json.loads(row["skills"]),
             "retrieval": json.loads(row["retrieval"]),
             "submission": json.loads(row["submission"]) if row["submission"] else None,
+            **{
+                field: json.loads(row[field]) if row[field] else None
+                for field in ("exploration_usage", "modification_usage")
+            },
         }
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -666,3 +722,15 @@ class Board:
                    ORDER BY claimed_at, runs.run_id"""
             )
             return [self._run(row) for row in rows]
+
+    def measured_runs(self, since: float) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    """SELECT role_id, provider, claimed_at, cached_input_tokens,
+                          uncached_input_tokens, output_tokens FROM runs
+                   WHERE claimed_at >= ? AND recorded_at IS NOT NULL""",
+                    (since,),
+                )
+            ]

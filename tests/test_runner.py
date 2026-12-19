@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from time import time
 
 import pytest
 import yaml
@@ -12,7 +13,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from agent_org import api
-from agent_org.adapters.base import RunResult, Usage
+from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.cli import main
@@ -176,6 +177,209 @@ def _runner(
     registry.get("codex").capabilities = frozenset()
     registry.get("claude").capabilities = frozenset()
     return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+class SessionProvider(FakeAdapter):
+    provider = "codex"
+    capabilities = FakeAdapter.capabilities | {
+        Capability.RESUME,
+        Capability.AUTO_COMPACT_THRESHOLD,
+        Capability.AUTH_STATUS,
+        Capability.QUOTA_SNAPSHOT,
+        Capability.SYSTEM_INSTRUCTIONS,
+    }
+
+    def __init__(self, *recordings, passing=False):
+        super().__init__(recordings)
+        self.passing = passing
+
+    def version(self, *, config_dir=None):
+        return "codex-cli 1.2.3"
+
+    def quota_snapshot(self, *, config_dir=None):
+        return (Quota("5h", 0.75), Quota("7d", 0.5))
+
+    def run_headless(self, request, *, tools=None):
+        result = super().run_headless(request, tools=tools)
+        if "Write a concise handoff" in request.prompt:
+            return result
+        assert request.instructions.startswith("Role soul")
+        assert request.auto_compact_tokens == 10
+        assert request.persistent_accounting
+        path = request.cwd / "source.txt"
+        with path.open("a", encoding="utf-8") as file:
+            file.write("pass\n" if self.passing else "fail\n")
+        git(request.cwd, "add", "source.txt")
+        git(request.cwd, "commit", "-m", "Session fixture task")
+        return result
+
+
+def _provider_runner(
+    org_repo, adapter, *, reuse="task", rotate=3, allow_unscoped=False
+):
+    root, _ = org_repo
+    role_file = root / "roles" / "backend-dev" / "role.yaml"
+    role = yaml.safe_load(role_file.read_text(encoding="utf-8"))
+    role["session"].update(
+        reuse=reuse, max_idle_seconds=600, rotate_after_compactions=rotate
+    )
+    role["routing"].update(
+        allowed_cli=["codex", "claude", "agy"],
+        preferred_cli=adapter.provider,
+        allow_unscoped_writes=allow_unscoped,
+    )
+    role["tools"]["deny"] = []
+    _write_yaml(role_file, role)
+    _write_yaml(
+        root / "runner" / "providers.yaml",
+        {
+            "tiers": ["high", "medium", "low"],
+            "providers": {
+                provider: {"tiers": {"medium": {"model": "fixture-model"}}}
+                for provider in ("codex", "claude", "agy")
+            },
+        },
+    )
+    registry = AdapterRegistry()
+    for provider in ("codex", "claude", "agy"):
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register(adapter.provider, lambda: adapter)
+    config = RunnerConfig(
+        root.parent / "runtime", Limits(1000, 1000, max_concurrency=1)
+    )
+    return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+def test_resume_and_cumulative_usage_survive_runner_restart(org_repo, card):
+    initial = SessionProvider(
+        RunResult(0, session_id="old", usage_cumulative=Usage(10, 40, 5))
+    )
+    runner = _provider_runner(org_repo, initial)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["retry_count"] == 1
+    assert initial.requests[0].session_id is None
+    retry = SessionProvider(
+        RunResult(0, session_id="old", resumed=True, usage_cumulative=Usage(20, 48, 7)),
+        passing=True,
+    )
+    runner = _provider_runner(org_repo, retry)
+    runner.run_once()
+    assert retry.requests[0].session_id == "old"
+    history = api.card_history(runner.store, card["id"])
+    assert history["card"]["outcome"] == "done"
+    assert [
+        (row["cached_input_tokens"], row["uncached_input_tokens"], row["output_tokens"])
+        for row in history["runs"]
+    ] == [(10, 40, 5), (10, 8, 2)]
+    grouped = api.usage(runner.store, "provider")
+    assert grouped[0]["cache_hit_rate"] == pytest.approx(20 / 68)
+
+
+def test_compaction_rotates_with_handoff(org_repo, card):
+    first = SessionProvider(
+        RunResult(0, session_id="old", compactions=1, usage_cumulative=Usage(0, 10, 5))
+    )
+    runner = _provider_runner(org_repo, first, rotate=1)
+    runner.store.create_card(card)
+    runner.run_once()
+    retry = SessionProvider(
+        RunResult(
+            0,
+            stdout="Progress and pending checks",
+            session_id="old",
+            usage_cumulative=Usage(3, 15, 7),
+        ),
+        RunResult(0, session_id="new", usage_cumulative=Usage(0, 4, 2)),
+        passing=True,
+    )
+    runner = _provider_runner(org_repo, retry, rotate=1)
+    runner.run_once()
+    assert [request.session_id for request in retry.requests] == ["old", None]
+    assert "Progress and pending checks" in retry.requests[1].prompt
+    last = api.card_history(runner.store, card["id"])["runs"][-1]
+    assert (
+        last["session_id"],
+        last["uncached_input_tokens"],
+        last["output_tokens"],
+    ) == ("new", 9, 4)
+
+
+def test_unscoped_provider_requires_opt_in_and_imports_outbox(org_repo, card):
+    class OutboxProvider(SessionProvider):
+        provider = "agy"
+        capabilities = (
+            SessionProvider.capabilities
+            - {Capability.MCP_STDIO, Capability.WORKSPACE_WRITE_SANDBOX}
+        ) | {Capability.READ_ONLY}
+
+        def run_headless(self, request, *, tools=None):
+            result = super(SessionProvider, self).run_headless(request, tools=tools)
+            assert request.writable_root is None
+            assert not request.mcp_cmd
+            outbox = request.cwd / ".org-outbox"
+            outbox.mkdir()
+            (outbox / "result.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "result",
+                        "summary": "Executor assessment",
+                        "artifacts": ["source.txt"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (outbox / "child.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "card",
+                        "card": {**card, "id": card["id"] + "-child"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (request.cwd / "source.txt").write_text("pass\n", encoding="utf-8")
+            git(request.cwd, "add", "source.txt")
+            git(request.cwd, "commit", "-m", "Outbox fixture task")
+            return result
+
+    adapter = OutboxProvider(RunResult(0))
+    runner = _provider_runner(org_repo, adapter)
+    runner.store.create_card({**card, "provider_pref": ["agy"]})
+    runner.run_once()
+    assert not adapter.requests
+    assert runner.store.get(card["id"])["waiting_capacity"]
+    runner = _provider_runner(org_repo, adapter, allow_unscoped=True)
+    runner.run_once()
+    assert runner.store.get(card["id"])["outcome"] == "done"
+    assert runner.store.get(card["id"] + "-child")["state"] == "queued"
+    assert (
+        runner.store.runs_for_card(card["id"])[0]["submission"]["summary"]
+        == "Executor assessment"
+    )
+
+
+def test_quota_denial_goes_to_waiting_capacity_without_rejection(org_repo, card):
+    class AtLimit(SessionProvider):
+        run_headless = FakeAdapter.run_headless
+
+    reset = time() + 3600
+    adapter = AtLimit(
+        RunResult(1, error=RunError.QUOTA, quota=(Quota("5h", 0, reset),))
+    )
+    runner = _provider_runner(org_repo, adapter)
+    runner.store.create_card(card)
+    runner.run_once()
+    queued = runner.store.get(card["id"])
+    assert queued["waiting_capacity"]
+    assert queued["capacity_reset_at"] == reset
+    assert queued["retry_count"] == 0
+    run = runner.store.runs_for_card(card["id"])[0]
+    assert run["error_kind"] == "quota"
+    assert any(
+        row["source"] == f"run:{run['run_id']}"
+        for row in api.providers(runner.store.path.parent)["buckets"]
+    )
 
 
 def _stdio(runner, role, card=None):

@@ -11,7 +11,15 @@ from threading import Lock
 from typing import Any, cast
 
 from agent_org.adapters import _process
-from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult, Usage
+from agent_org.adapters.base import (
+    Capability,
+    Quota,
+    RunError,
+    RunRequest,
+    RunResult,
+    Usage,
+)
+from agent_org.adapters.observations import grouped_windows, rate_windows
 from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
 from agent_org.config import read_yaml
 
@@ -134,6 +142,47 @@ class ManifestAdapter:
             return None
         return completed.returncode == int(self._spec["auth_status"]["ok_exit"])
 
+    def login(self, *, config_dir: Path | None = None) -> int:
+        return subprocess.run(self._spec["login"]["cmd"], env=self._env(config_dir), check=False).returncode
+
+    def quota_snapshot(self, *, config_dir: Path | None = None) -> tuple[Quota, ...]:
+        spec = self._spec.get("quota_snapshot")
+        if not isinstance(spec, dict) or "cmd" not in spec:
+            return ()
+        completed = self._probe("quota_snapshot", None, config_dir, 15)
+        if completed is None or completed.returncode != 0:
+            return ()
+        try:
+            raw = json.loads(completed.stdout)
+        except ValueError:
+            return grouped_windows(_objects(completed.stdout, "jsonl_or_json"))
+        return grouped_windows(raw if isinstance(raw, list) else [raw])
+
+    def offline_contract(self) -> set[Capability]:
+        """Check the installed CLI's non-billing headless syntax after an upgrade."""
+        command = self._spec["run_headless"]["cmd"]
+        prefix = command[:2] if len(command) > 1 and not command[1].startswith("-") else command[:1]
+        try:
+            completed = _process.capture([*prefix, "--help"], Path.cwd(), self._env(None), 15)
+        except OSError:
+            return set()
+        if completed.returncode != 0:
+            return set()
+        flags = set(re.findall(r"(?<![\w-])--?[a-zA-Z][\w-]*", completed.stdout))
+        required = {part for part in command if part.startswith("-")}
+        if not required <= flags:
+            return set()
+        passed = {Capability.RUN_HEADLESS}
+        cwd = self._spec["set_cwd"]
+        if cwd is True or (isinstance(cwd, dict) and cwd["args"][0] in flags):
+            passed.add(Capability.SET_CWD)
+        # Help confirms syntax. Session, usage and write/MCP behavior require live validation.
+        if self.auth_status() is not None:
+            passed.add(Capability.AUTH_STATUS)
+        if self.quota_snapshot():
+            passed.add(Capability.QUOTA_SNAPSHOT)
+        return passed
+
     def _tool_args(self, tools: Mapping[str, Sequence[str]] | None, scoped: bool) -> list[str]:
         spec = self._spec["tool_allowlist"]
         if not spec:
@@ -226,6 +275,12 @@ class ManifestAdapter:
         argv += self._common_args(cwd, instructions, request.mcp_cmd, tools, scoped)
         if request.model:
             argv += self._args("model", model=request.model)
+        if request.effort:
+            argv += self._args("effort", effort=request.effort)
+        if request.read_only:
+            if not self._spec.get("read_only"):
+                raise ValueError(f"{self.provider} has no read-only mode")
+            argv += self._args("read_only")
         if request.auto_compact_tokens:
             argv += self._args("auto_compact_threshold", tokens=request.auto_compact_tokens)
         if request.session_id:
@@ -272,9 +327,25 @@ class ManifestAdapter:
         session = None
         total = None
         failure = False
+        compactions = 0
+        message = None
         errors = [completed.stderr]
         for record in records:
             event = record.get("type")
+            item = record.get("item")
+            if isinstance(item, dict) and event == "item.completed" and item.get("type") == "agent_message":
+                text = item.get("text")
+            elif event == "result" or rules["format"] == "json":
+                text = record.get("result", record.get("response"))
+            else:
+                text = None
+            if isinstance(text, str) and text.strip():
+                message = text
+            if event == "context.compacted" or (
+                event == "system" and record.get("subtype") == "compact_boundary"
+            ) or (event == "item.completed" and isinstance(record.get("item"), dict)
+                  and record["item"].get("type") == "context_compaction"):
+                compactions += 1
             session_value = record.get(rules["session_key"])
             if isinstance(session_value, str) and session_value and (
                 not rules.get("session_event") or event == rules["session_event"]
@@ -299,7 +370,12 @@ class ManifestAdapter:
             if not records:
                 errors.append(completed.stdout)
             error = self._classify("\n".join(errors))
-        usage = self._per_call_usage(request, session, total)
+        cumulative = bool(rules["cumulative"])
+        usage = (
+            None if cumulative else total
+        ) if request.persistent_accounting else self._per_call_usage(request, session, total)
+        quota = rate_windows(records) or self._rollout_quota(request, session)
+        unknown = () if failure or completed.returncode or total is not None else (Capability.USAGE_PER_CALL,)
         return RunResult(
             exit_code=completed.returncode or int(failure),
             stdout=completed.stdout, stderr=completed.stderr, usage=usage, error=error,
@@ -309,7 +385,31 @@ class ManifestAdapter:
             forked=error is None and request.fork and session is not None
             and session != request.session_id,
             model=request.model, cli_version=self._cli_version,
+            usage_cumulative=total if cumulative else None,
+            compactions=compactions, quota=quota, unknown_capabilities=unknown,
+            message=message,
         )
+
+    def _rollout_quota(self, request: RunRequest, session: str | None) -> tuple[Quota, ...]:
+        spec = self._spec.get("quota_snapshot")
+        if not isinstance(spec, dict) or spec.get("source") != "rollout_token_count":
+            return ()
+        if not session or not re.fullmatch(r"[a-fA-F0-9-]{36}", session):
+            return ()
+        config = request.config_dir or Path(os.environ.get(self._spec["config_dir"]["env"], Path.home() / ".codex"))
+        for path in (config / "sessions").rglob(f"*{session}.jsonl"):
+            if path.is_symlink() or not path.resolve().is_relative_to(config.resolve()):
+                continue
+            try:
+                with path.open("rb") as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, size - 262144))
+                    raw = stream.read().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            if quota := rate_windows(_objects(raw, "jsonl")):
+                return quota
+        return ()
 
     def _classify(self, text: str) -> RunError:
         for category, patterns in self._spec["error_signatures"].items():
@@ -322,7 +422,7 @@ class ManifestAdapter:
         tools: Mapping[str, Sequence[str]] | None = None,
     ) -> RunResult:
         try:
-            argv = self._headless_command(request, instructions, tools)
+            argv = self._headless_command(request, instructions or request.instructions, tools)
             completed = _process.capture(
                 argv, request.cwd.resolve(), self._env(request.config_dir), request.timeout_seconds,
             )

@@ -7,7 +7,14 @@ from pathlib import Path
 from threading import Lock
 from typing import Self
 
-from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult, Usage
+from agent_org.adapters.base import (
+    Capability,
+    Quota,
+    RunError,
+    RunRequest,
+    RunResult,
+    Usage,
+)
 
 
 class FakeAdapter:
@@ -39,12 +46,38 @@ class FakeAdapter:
         for entry in entries:
             if not isinstance(entry, dict):
                 raise TypeError("Each recording must be a JSON object")
-            if entry.get("usage") is not None:
-                entry["usage"] = Usage(**entry["usage"])
+            for field in (
+                "usage",
+                "usage_cumulative",
+                "exploration_usage",
+                "modification_usage",
+            ):
+                if entry.get(field) is not None:
+                    entry[field] = Usage(**entry[field])
+            if "quota" in entry:
+                entry["quota"] = tuple(Quota(**value) for value in entry["quota"])
+            if "retrieval" in entry:
+                entry["retrieval"] = tuple(entry["retrieval"])
+            if "unknown_capabilities" in entry:
+                entry["unknown_capabilities"] = tuple(
+                    Capability(value) for value in entry["unknown_capabilities"]
+                )
             if entry.get("error") is not None:
                 entry["error"] = RunError(entry["error"])
             recordings.append(RunResult(**entry))
         return cls(recordings)
+
+    def version(self, *, config_dir: Path | None = None) -> str | None:
+        return "fake 1"
+
+    def auth_status(self, *, config_dir: Path | None = None) -> bool | None:
+        return True
+
+    def quota_snapshot(self, *, config_dir: Path | None = None) -> tuple[Quota, ...]:
+        return ()
+
+    def login(self, *, config_dir: Path | None = None) -> int:
+        return 0
 
     @property
     def requests(self) -> tuple[RunRequest, ...]:
@@ -61,7 +94,13 @@ class FakeAdapter:
             return self._recordings.popleft()
 
     def launch_interactive(
-        self, workdir: Path, instructions: str, mcp_cmd: tuple[str, ...]
+        self,
+        workdir: Path,
+        instructions: str,
+        mcp_cmd: tuple[str, ...],
+        *,
+        config_dir: Path | None = None,
+        tools: Mapping[str, Sequence[str]] | None = None,
     ) -> int:
         with self._lock:
             self.interactive_calls.append((workdir, instructions, mcp_cmd))
