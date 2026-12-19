@@ -1,0 +1,31 @@
+# AI 員工協作系統（Agent Org）架構與啟動規格
+
+以 **Context Engineering** 為核心的多 Agent 分工系統：由「調度 AI + 職位設計 AI」兩個種子職位啟動，以**看板狀態機**為唯一真實來源（SSOT），由 Runner 驅動無頭 CLI（`codex` / `claude` / `agy`）執行任務。
+
+## 核心原則
+
+1. **Context Engineering，不是角色扮演**：每個職位只拿到完成任務所需的最小上下文；交接一律透過結構化 Artifact + Contract，不繼承上游對話。
+2. **先複用，後新建**：派工前先查 `roles/registry.yaml`，現有職位確實無法覆蓋時才新建職位。
+3. **無狀態啟動 + 工作區隔離**：Runner 原子領單，每次執行使用獨立 worktree；產出與狀態一律回寫看板與檔案。**Session 是快取，不是狀態**：任務必須能只靠「卡片 + artifact」重建。
+4. **Hard Gate 驗收**：執行者不得自行標記 `done`；必須通過自動化檢查或獨立審查，超限打回轉 `blocked` 交人類處理。
+
+## 組成與細節文件
+
+| 組成 | 一句話 | 細節 |
+|---|---|---|
+| 目錄結構 | `org-skills/`、`roles/`、`board/`、`runner/` 四大塊 | [repo-structure.md](repo-structure.md) |
+| 職位 | 種子職位 orchestrator（唯一對人窗口）與 role-architect（產生職位包）；`role.yaml` 規格 | [roles.md](roles.md) |
+| 看板 | `queued → claimed → in_review → done`，打回超限轉 `blocked`；每次執行留下追溯紀錄 | [board.md](board.md) |
+| Runner | 無頭、非互動、併發守門、憑證與工作區隔離 | [runner.md](runner.md) |
+| Session | task 級重用、session lease、自動壓縮與輪替、fork | [session.md](session.md) |
+
+## Phase 1（MVP）
+
+只建立骨架與契約，不做 UI、不自動上線新職位：
+
+1. 建立目錄結構與 Git 版控規範。
+2. 建立 `org-skills/` 的 `git-workflow`、`verification-gate`。
+3. 建立 `roles/registry.yaml` 與兩個種子職位的 `role.yaml`、`soul.md`、symlinks。
+4. 建立 `role.schema.json`、`task.schema.json` 與一支離線校驗腳本。
+5. 產出 `runner/config.yaml` 範本與 `README.md`。
+6. 建立 Runner 的 session 表，實作 task 級重用、session lease、codex 自動壓縮參數與 token 計量；lane 級重用與 fork 依量測再開啟。
