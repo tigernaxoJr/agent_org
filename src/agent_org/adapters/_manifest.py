@@ -5,12 +5,12 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from time import time
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from agent_org.adapters import _process
 from agent_org.adapters._phases import claude_meter, codex_meter, with_phase_usage
@@ -31,6 +31,27 @@ _CAPABILITY_ALIASES = {
     "write_scope": Capability.WORKSPACE_WRITE_SANDBOX,
     "mcp_inline": Capability.MCP_STDIO,
 }
+
+
+class _CaptureOptions(TypedDict, total=False):
+    cancelled: Callable[[], bool]
+    on_stdout: Callable[[str], None]
+
+
+def _assistant_text(record: dict[str, Any], kind: str) -> str | None:
+    if kind == "agent_message" and record.get("type") == "item.completed":
+        item = record.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            text = item.get("text")
+            return text if isinstance(text, str) else None
+    if kind == "text_delta" and record.get("type") == "stream_event":
+        event = record.get("event")
+        if isinstance(event, dict) and event.get("type") == "content_block_delta":
+            delta = event.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                text = delta.get("text")
+                return text if isinstance(text, str) else None
+    return None
 
 
 def _objects(text: str, output_format: str) -> list[dict[str, Any]]:
@@ -490,9 +511,24 @@ class ManifestAdapter:
         try:
             argv = self._headless_command(request, instructions or request.instructions, tools)
             started_at = time()
+            options: _CaptureOptions = {}
+            if request.cancelled:
+                options["cancelled"] = request.cancelled
+            stream = self._spec.get("headless_text_stream")
+            if stream and (emit := request.on_text):
+                position = len(self._spec["run_headless"]["cmd"])
+                argv[position:position] = stream.get("args", [])
+
+                def on_line(line: str) -> None:
+                    for record in _objects(line, "jsonl"):
+                        if text := _assistant_text(record, stream["event"]):
+                            emit(text)
+
+                options["on_stdout"] = on_line
             completed = _process.capture(
                 argv, request.cwd.resolve(), self._headless_env(request),
                 request.timeout_seconds,
+                **options,
             )
         except (OSError, ValueError) as error:
             return RunResult(

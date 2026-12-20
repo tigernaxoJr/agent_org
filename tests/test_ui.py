@@ -59,6 +59,7 @@ def test_ui_serves_static_files_and_api(org, card):
         assert "default-src 'none'" in headers["Content-Security-Policy"]
         assert headers["X-Content-Type-Options"] == "nosniff"
         page = body.decode()
+        assert 'class="brand" href="#/chat"' in page
         for asset in re.findall(r'(?:src|href)="([^"#]+)"', page):
             status, headers, _ = fetch(conn, f"/{asset}")
             assert status == 200, asset
@@ -100,6 +101,8 @@ def test_ui_serves_static_files_and_api(org, card):
 def test_static_file_mapping_stays_inside_static_dir():
     assert static_file(STATIC, "/") == (STATIC / "index.html").resolve()
     assert static_file(STATIC, "/pages/board.js") is not None
+    assert static_file(STATIC, "/pages/chat.js") is not None
+    assert static_file(STATIC, "/pages/projects.js") is not None
     for path in ("/../__init__.py", "/pages/../../__init__.py", "/a\\b.js", "//x.js"):
         assert static_file(STATIC, path) is None
 

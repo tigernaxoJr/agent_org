@@ -5,6 +5,7 @@ contract_model: haiku
 capabilities:
   version: {cmd: [claude, --version]}
   run_headless: {cmd: [claude, -p, --output-format, stream-json, --verbose], test: tests/test_live.py}
+  headless_text_stream: {event: text_delta, args: [--include-partial-messages]}
   interactive: {cmd: [claude]}
   prompt: {args: ['--', '{prompt}']}
   set_cwd: true

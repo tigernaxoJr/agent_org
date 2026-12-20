@@ -40,6 +40,11 @@ export function cls(...names) {
 }
 
 const ICONS = {
+  chat: "M4 5h16v11H9l-5 4zM8 9h8M8 12h5",
+  projects: "M3 6h7l2 2h9v11H3z",
+  plus: "M12 5v14M5 12h14",
+  send: "M12 19V5m-6 6 6-6 6 6",
+  stop: "M6 6h12v12H6z",
   board: "M3 4h4v16H3zM10 4h4v10h-4zM17 4h4v6h-4z",
   history: "M12 7v5l3 2M3.5 12a8.5 8.5 0 1 0 2.5-6M3 4v4h4",
   accounts: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5",

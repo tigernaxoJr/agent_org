@@ -5,16 +5,20 @@ import { empty, h, icon, installTooltip } from "./lib/dom.js";
 import { relative, shortDuration, timeOfDay } from "./lib/format.js";
 import accounts from "./pages/accounts.js";
 import board from "./pages/board.js";
+import chat from "./pages/chat.js";
 import history from "./pages/history.js";
+import projects from "./pages/projects.js";
 import roles from "./pages/roles.js";
 import settings from "./pages/settings.js";
 import usage from "./pages/usage.js";
 
 const POLL_MS = 5000;
-const PAGES = { board, history, accounts, roles, usage, settings };
+const PAGES = { chat, projects, board, history, accounts, roles, usage, settings };
 const NAV = [
+  ["chat", "對話", "chat"],
   ["board", "看板", "board"],
   ["history", "任務歷史", "history"],
+  ["projects", "專案", "projects"],
   ["accounts", "帳號與額度", "accounts"],
   ["roles", "職位", "roles"],
   ["usage", "用量", "usage"],
@@ -37,7 +41,7 @@ export function parseRoute(hash = location.hash) {
   const [path, query = ""] = raw.split("?");
   const [name, ...rest] = path.split("/").map(decodeURIComponent);
   return {
-    name: PAGES[name] ? name : "board",
+    name: Object.hasOwn(PAGES, name) ? name : "chat",
     param: rest.join("/") || null,
     query: new URLSearchParams(query),
   };
@@ -75,6 +79,7 @@ async function refresh({ remount = false } = {}) {
     const sameView = current && current.route.name === route.name && current.route.param === route.param;
     const page = PAGES[route.name];
     if (!sameView || !current.update) {
+      current?.update.dispose?.();
       renderNav(route);
       document.title = `${page.title(route)} · Agent Org`;
       view.replaceChildren();
@@ -92,7 +97,7 @@ async function refresh({ remount = false } = {}) {
     const data = await target.page.load(target.route);
     if (mine !== sequence || target !== current) return;
     const json = JSON.stringify(data);
-    if (json !== target.lastJson) {
+    if (json !== target.lastJson || target.page.updateOnPoll) {
       target.lastJson = json;
       target.update(data);
     }
@@ -109,7 +114,7 @@ async function refresh({ remount = false } = {}) {
       offline.hidden = false;
       offline.replaceChildren(
         icon("alert", 16),
-        h("span", null, error instanceof ApiError && error.status === 0 ? "無法連線到 Runner 的讀取 API，畫面停在最後一次成功的資料。" : `讀取失敗：${error.message}`),
+        h("span", null, error instanceof ApiError && error.status === 0 ? "無法連線到 Runner 的讀取 API，畫面停在最後一次成功的資料。" : "讀取失敗，稍後會自動重試。"),
       );
       if (target.lastJson == null && !view.querySelector(".page-body > *")) {
         view.replaceChildren(empty("alert", "目前讀不到資料", "確認 `org ui` 仍在執行，稍後會自動重試。"));

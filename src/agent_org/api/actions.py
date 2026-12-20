@@ -19,17 +19,22 @@ from typing import Any, cast
 
 import yaml
 
+from agent_org import api
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
+from agent_org.api.projects import add_project, public_project
 from agent_org.board import Board, InvalidTransition
-from agent_org.config import load_config, read_yaml
+from agent_org.config import load_config, load_projects, projects_file, read_yaml
 from agent_org.roles_admin import (
     ROLE_ID,
     append_audit,
     atomic_write,
     role_registry_lock,
 )
+from agent_org.runner.chat import Chat, ChatBusy
 from agent_org.runner.providers import profile_directory
+from agent_org.runner.worktree import card_lock
+from agent_org.state import provider_records
 from agent_org.validation import validate_files
 
 WHO = "human-ui"
@@ -44,6 +49,10 @@ _ACTIONS = {
     "set_max_concurrency",
     "set_review",
     "login",
+    "add_project",
+    "chat_send",
+    "chat_stop",
+    "chat_new",
 }
 _ABSOLUTE = re.compile(r"(?:\b[A-Z]:[/\\]|(?<![\w/])/)[^\s\"'<>]*", re.IGNORECASE)
 
@@ -130,6 +139,7 @@ class Actions:
         root: Path,
         config_path: Path | None = None,
         launcher: Launcher | None = None,
+        chat: Chat | None = None,
     ) -> None:
         self.store = store
         self.root = root.resolve()
@@ -137,6 +147,7 @@ class Actions:
             config_path or self.root / "runner" / "config.yaml"
         ).resolve()
         self.launcher = launcher or _console_launcher
+        self.chat = chat
         self.lock = threading.Lock()
 
     @property
@@ -154,6 +165,26 @@ class Actions:
         return config.board_path.resolve() == self.store.path
 
     # ---------- reads ----------
+
+    def projects(self) -> list[dict[str, Any]]:
+        path = projects_file(self.root, self.config_path)
+        return [public_project(project) for project in load_projects(path).values()] if path.is_file() else []
+
+    def onboarding(self) -> dict[str, Any]:
+        _, role = api.role_package(self.root, "orchestrator")
+        allowed = role["routing"]["allowed_cli"]
+        profiles = provider_records(self.store.path.parent)["profiles"]
+        completed = (
+            any(item["provider"] in allowed and item["auth_status"] == "ok" for item in profiles),
+            bool(self.projects()),
+            bool(self.chat and any(
+                row["status"] == "ok" for row in self.store.chat_rows(self.chat.lane)
+            )),
+        )
+        return {"steps": [
+            {"id": step, "done": done}
+            for step, done in zip(("login", "project", "chat"), completed, strict=True)
+        ]}
 
     def settings(self) -> dict[str, Any]:
         concurrency = None
@@ -228,7 +259,51 @@ class Actions:
                 return self.set_review(body.get("enabled"))
             if parts == ["login"]:
                 return self.login(body.get("provider"), body.get("profile", "default"))
+            if parts == ["projects"]:
+                return self._add_project(body)
+            if parts[0] == "chat" and self.chat is not None:
+                return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")
+
+    def _add_project(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._config_matches():
+            raise ActionError(409, "Project configuration is unavailable.")
+        runtime = self.store.path.parent
+        path = projects_file(self.root, self.config_path)
+        with card_lock(runtime / "projects", "configuration") as locked:
+            if not locked:
+                raise ActionError(409, "Project configuration is being updated.")
+            try:
+                project = add_project(path, self.root, runtime, body)
+            except FileExistsError as error:
+                raise ActionError(409, "This project id already exists.") from error
+            except ValueError as error:
+                raise ActionError(400, str(error)) from error
+            except (TypeError, yaml.YAMLError) as error:
+                raise ActionError(400, "Project configuration did not pass validation.") from error
+        self._audit("add_project", f"project:{project.id}")
+        return public_project(project)
+
+    def _chat_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
+        assert self.chat is not None
+        try:
+            if parts == ["chat"]:
+                turn = self.chat.submit(body.get("text"), body.get("provider"))
+                self._audit("chat_send", f"chat:{turn}")
+                return {"turn": turn}
+            if parts == ["chat", "stop"]:
+                stopped = self.store.stop_chat(self.chat.lane)
+                self._audit("chat_stop", "chat:stop")
+                return {"stopping": stopped}
+            if parts == ["chat", "new"]:
+                self.chat.new()
+                self._audit("chat_new", "chat:new")
+                return {"new": True}
+        except ChatBusy as error:
+            raise ActionError(409, str(error)) from error
+        except ValueError as error:
+            raise ActionError(400, "Invalid conversation request.") from error
+        raise ActionError(404, "Unknown conversation action.")
 
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):

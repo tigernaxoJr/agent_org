@@ -5,8 +5,11 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryFile
+from threading import Thread
+from time import monotonic
 from typing import Any
 
 # Windows needs a suspended launch so descendants cannot escape before assignment.
@@ -56,21 +59,50 @@ class _WindowsJob:
 
 def capture(
     argv: list[str], cwd: Path, env: dict[str, str], timeout: float,
+    *,
+    on_stdout: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     job = _WindowsJob() if os.name == "nt" else None
     try:
         with TemporaryFile() as stdout, TemporaryFile() as stderr:
             process = subprocess.Popen(
                 argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr, shell=False,
+                stdout=subprocess.PIPE if on_stdout else stdout, stderr=stderr, shell=False,
                 creationflags=_CREATE_SUSPENDED if job else 0,
                 start_new_session=job is None,
             )
-            timed_out = False
+            lines: list[bytes] = []
+            reader = None
+            if on_stdout and process.stdout:
+                def read_lines() -> None:
+                    assert process.stdout is not None
+                    with process.stdout as pipe:
+                        for line in pipe:
+                            lines.append(line)
+                            on_stdout(line.decode("utf-8", errors="replace"))
+
+                reader = Thread(target=read_lines)
+                reader.start()
+            timed_out = stopped = False
             try:
                 if job:
                     job.start(process.pid)
-                process.wait(timeout=timeout)
+                if cancelled is None:
+                    process.wait(timeout=timeout)
+                else:
+                    deadline = monotonic() + timeout
+                    while process.poll() is None:
+                        if cancelled():
+                            stopped = True
+                            break
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        try:
+                            process.wait(timeout=min(remaining, 0.2))
+                        except subprocess.TimeoutExpired:
+                            pass
             except subprocess.TimeoutExpired:
                 timed_out = True
             finally:
@@ -86,14 +118,17 @@ def capture(
                     if process.poll() is None:
                         process.kill()
                     process.wait()
+                    if reader:
+                        reader.join()
             stdout.seek(0)
             stderr.seek(0)
             error = stderr.read().decode("utf-8", errors="replace")
             if timed_out:
                 error += f"\nCLI timed out after {timeout:g} seconds.\n"
             return subprocess.CompletedProcess(
-                argv, 124 if timed_out else process.returncode,
-                stdout.read().decode("utf-8", errors="replace"), error,
+                argv, 130 if stopped else 124 if timed_out else process.returncode,
+                (b"".join(lines) if reader else stdout.read()).decode("utf-8", errors="replace"),
+                error,
             )
     finally:
         if job:

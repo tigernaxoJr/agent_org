@@ -28,7 +28,7 @@ AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真�
 
 ## Git
 
-- 不直接 commit 到 `master`，在分支上工作。
+- 不直接 commit 到 `main`，在分支上工作。
 - 委派給其他 agent 執行的工作不由執行者 commit，由驗收者檢查後 commit。
 - 不 commit 憑證、session 資料或 runtime 目錄的任何內容。
 

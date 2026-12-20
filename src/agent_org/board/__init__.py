@@ -127,6 +127,13 @@ class Board:
                 """CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor
                    ON runs (review_of) WHERE review_of IS NOT NULL AND recorded_at IS NULL"""
             )
+            self._ensure_columns(db, "interactive_runs", {
+                field: "TEXT NOT NULL DEFAULT '[]'" if field == "retrieval" else "INTEGER" if field in {
+                    "exit_code", "resumed", "forked", "read_only",
+                    "cached_input_tokens", "uncached_input_tokens", "output_tokens",
+                } else "REAL" if field == "first_edit_at" else "TEXT"
+                for field in RunLog.__dataclass_fields__
+            })
 
     @staticmethod
     def _ensure_columns(
@@ -215,9 +222,21 @@ class Board:
             (card_id, run_id, before, after, now, reason, lesson),
         )
 
-    def create_card(self, card: Card) -> Card:
+    def create_card(self, card: Card, *, interactive_run: str | None = None) -> Card:
         with self._write() as db:
-            return self._create_card(db, card)
+            created = self._create_card(db, card)
+            if interactive_run:
+                self._link_chat_card(db, interactive_run, created["id"])
+            return created
+
+    @staticmethod
+    def _link_chat_card(db: sqlite3.Connection, run_id: str, card_id: str) -> None:
+        db.execute(
+            """INSERT OR IGNORE INTO chat_cards SELECT ?, ?
+               WHERE EXISTS (SELECT 1 FROM chat_messages
+                             WHERE run_id = ? AND status = 'running')""",
+            (run_id, card_id, run_id),
+        )
 
     def _create_card(self, db: sqlite3.Connection, card: Card) -> Card:
         validate_card(card)
@@ -270,6 +289,8 @@ class Board:
                 ).fetchone():
                     raise ValueError(f"Duplicate outbox card: {card['id']}")
                 self._create_card(db, card)
+                if card_id is None:
+                    self._link_chat_card(db, run_id, card["id"])
 
     def get(self, card_id: str) -> Card | None:
         with self._connect() as db:
@@ -382,8 +403,11 @@ class Board:
             f"SELECT COALESCE(SUM({tokens}), 0) FROM runs WHERE card_id = ?", (card_id,)
         ).fetchone()[0]
         day_spent = db.execute(
-            f"SELECT COALESCE(SUM({tokens}), 0) FROM runs WHERE recorded_at >= ?",
-            (now // 86400 * 86400,),
+            f"""SELECT COALESCE(SUM(spent), 0) FROM (
+                SELECT {tokens} AS spent FROM runs WHERE recorded_at >= ?
+                UNION ALL SELECT {tokens} FROM interactive_runs WHERE finished_at >= ?
+            )""",
+            (now // 86400 * 86400,) * 2,
         ).fetchone()[0]
         card_left = limits.tokens_per_card - card_spent
         day_left = limits.tokens_per_day - day_spent
@@ -730,6 +754,13 @@ class Board:
         self, run_id: str, log: RunLog, *, review_result: dict[str, Any] | None = None
     ) -> None:
         """Save observed results of a claimed run, independently of its card's current state."""
+        with self._write() as db:
+            self._record_log(db, "runs", "recorded_at", run_id, log, review_result)
+
+    def _record_log(
+        self, db: sqlite3.Connection, table: str, end: str, run_id: str, log: RunLog,
+        review_result: dict[str, Any] | None = None,
+    ) -> None:
         fields = asdict(log)
         del fields["skills"]
         fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
@@ -738,16 +769,15 @@ class Board:
         for field in _USAGE_JSON_COLUMNS:
             if fields[field] is not None:
                 fields[field] = json.dumps(fields[field])
-        with self._write() as db:
-            assignments = ", ".join(f"{name} = :{name}" for name in fields)
-            result = db.execute(
-                f"UPDATE runs SET {assignments}, recorded_at = :now WHERE run_id = :run_id",
-                {**fields, "run_id": run_id, "now": time()},
-            )
-            if not result.rowcount:
-                raise KeyError(run_id)
-            for skill in log.skills:
-                self._append_skill(db, "runs", run_id, skill)
+        assignments = ", ".join(f"{name} = :{name}" for name in fields)
+        result = db.execute(
+            f"UPDATE {table} SET {assignments}, {end} = :now WHERE run_id = :run_id",
+            {**fields, "run_id": run_id, "now": time()},
+        )
+        if not result.rowcount:
+            raise KeyError(run_id)
+        for skill in log.skills:
+            self._append_skill(db, table, run_id, skill)
 
     def prepare_run(self, card_id: str, run_id: str, base_head: str) -> None:
         with self._write() as db:
@@ -782,6 +812,130 @@ class Board:
                 "UPDATE interactive_runs SET finished_at = ?, exit_code = ? WHERE run_id = ?",
                 (time(), exit_code, run_id),
             )
+
+    def begin_chat(self, lane: str, text: str) -> tuple[int, str]:
+        """Start a turn while holding the OS lock for this lane."""
+        with self._write() as db:
+            self._recover_chat(db, lane)
+            run_id = uuid4().hex
+            now = time()
+            db.execute(
+                """INSERT INTO interactive_runs (run_id, role_id, provider, started_at)
+                   VALUES (?, 'orchestrator', 'unknown', ?)""",
+                (run_id, now),
+            )
+            turn = db.execute(
+                """INSERT INTO chat_messages (lane, role, text, at, run_id, status)
+                   VALUES (?, 'user', ?, ?, ?, 'running') RETURNING turn""",
+                (lane, text, now, run_id),
+            ).fetchone()[0]
+            return turn, run_id
+
+    @staticmethod
+    def _recover_chat(db: sqlite3.Connection, lane: str) -> None:
+        db.execute(
+            """UPDATE interactive_runs SET finished_at = ?, exit_code = 1
+               WHERE run_id IN (SELECT run_id FROM chat_messages
+                                WHERE lane = ? AND status = 'running')""",
+            (time(), lane),
+        )
+        db.execute(
+            "UPDATE chat_messages SET status = 'error' WHERE lane = ? AND status = 'running'",
+            (lane,),
+        )
+
+    def recover_chat(self, lane: str) -> None:
+        with self._write() as db:
+            self._recover_chat(db, lane)
+
+    def chat_provider(self, run_id: str, provider: str) -> None:
+        with self._write() as db:
+            db.execute(
+                "UPDATE interactive_runs SET provider = ? WHERE run_id = ?",
+                (provider, run_id),
+            )
+
+    def finish_chat(
+        self, lane: str, turn: int, run_id: str, status: str, text: str,
+        log: RunLog, session_key: tuple[str, ...] | None,
+    ) -> None:
+        with self._write() as db:
+            run = db.execute(
+                "SELECT provider, retrieval FROM interactive_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if db.execute(
+                "SELECT stop_requested FROM chat_messages WHERE turn = ?", (turn,)
+            ).fetchone()[0]:
+                status, session_key = "stopped", None
+            fields = asdict(log)
+            fields["provider"] = log.provider or run["provider"]
+            fields["retrieval"] = (*json.loads(run["retrieval"] or "[]"), *log.retrieval)
+            self._record_log(db, "interactive_runs", "finished_at", run_id, RunLog(**fields))
+            db.execute(
+                "UPDATE chat_messages SET status = ?, session_key = ? WHERE turn = ?",
+                (status, json.dumps(session_key) if session_key else None, turn),
+            )
+            if status == "ok":
+                db.execute(
+                    """INSERT INTO chat_messages (lane, role, text, at, run_id, reply_to)
+                       VALUES (?, 'orchestrator', ?, ?, ?, ?)""",
+                    (lane, text, time(), run_id, turn),
+                )
+                db.execute("DELETE FROM chat_handoffs WHERE lane = ?", (lane,))
+
+    def chat_rows(self, lane: str, after: int = 0) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT m.*, r.provider FROM chat_messages AS m JOIN interactive_runs AS r
+                   ON m.run_id = r.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
+                (lane, after),
+            )]
+
+    def chat_turn(self, lane: str, turn: int) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT m.*, reply.text AS reply FROM chat_messages AS m
+                   LEFT JOIN chat_messages AS reply ON reply.reply_to = m.turn
+                   WHERE m.lane = ? AND m.turn = ? AND m.role = 'user'""",
+                (lane, turn),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def chat_cards(self, run_id: str) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT c.id, substr(c.title, 1, 120) AS title, c.state
+                   FROM chat_cards AS l JOIN cards AS c ON c.id = l.card_id
+                   WHERE l.run_id = ? ORDER BY l.rowid""",
+                (run_id,),
+            )]
+
+    def stop_chat(self, lane: str) -> bool:
+        with self._write() as db:
+            return bool(db.execute(
+                "UPDATE chat_messages SET stop_requested = 1 WHERE lane = ? AND status = 'running'",
+                (lane,),
+            ).rowcount)
+
+    def chat_cancelled(self, lane: str, turn: int) -> bool:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT stop_requested FROM chat_messages WHERE lane = ? AND turn = ?",
+                (lane, turn),
+            ).fetchone()
+            return row is None or bool(row[0])
+
+    def chat_handoff(self, lane: str, summary: str | None = None) -> str | None:
+        with self._write() as db:
+            if summary is not None:
+                db.execute(
+                    """INSERT INTO chat_handoffs VALUES (?, ?)
+                       ON CONFLICT (lane) DO UPDATE SET summary = excluded.summary""",
+                    (lane, summary),
+                )
+                return summary
+            row = db.execute("SELECT summary FROM chat_handoffs WHERE lane = ?", (lane,)).fetchone()
+            return row[0] if row else None
 
     def record_skill(
         self, role_id: str, run_id: str, skill: dict[str, Any], *, card_id: str | None
@@ -895,8 +1049,13 @@ class Board:
                     """SELECT role_id, provider, claimed_at, cached_input_tokens,
                           uncached_input_tokens, output_tokens, explore_tokens,
                           modify_tokens, first_edit_at FROM runs
-                   WHERE claimed_at >= ? AND recorded_at IS NOT NULL""",
-                    (since,),
+                   WHERE claimed_at >= ? AND recorded_at IS NOT NULL
+                   UNION ALL SELECT role_id, provider, started_at, cached_input_tokens,
+                          uncached_input_tokens, output_tokens, explore_tokens,
+                          modify_tokens, first_edit_at FROM interactive_runs
+                   WHERE started_at >= ? AND finished_at IS NOT NULL
+                     AND role_version IS NOT NULL""",
+                    (since, since),
                 )
             ]
 
@@ -1003,7 +1162,7 @@ class Board:
             ).fetchone()
             if row is None:
                 raise PermissionError("Run is inactive or belongs to another role")
-            entries = json.loads(row["retrieval"])
+            entries = json.loads(row["retrieval"] or "[]")
             entries.append(entry)
             db.execute(
                 f"UPDATE {table} SET retrieval = ? WHERE run_id = ?",

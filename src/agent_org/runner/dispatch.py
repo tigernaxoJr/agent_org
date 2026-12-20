@@ -9,6 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep, time
 from typing import Any, TypedDict, cast
 
@@ -26,7 +27,13 @@ from agent_org.adapters.base import (
 )
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
-from agent_org.config import RunnerConfig, load_max_concurrency, load_projects
+from agent_org.config import (
+    Project,
+    RunnerConfig,
+    load_max_concurrency,
+    load_projects,
+    projects_file,
+)
 from agent_org.index import KnowledgeIndex
 from agent_org.mcp_server import mcp_command
 from agent_org.runner.merge import (
@@ -84,6 +91,35 @@ def _phase_log(result: RunResult) -> _PhaseLog:
     }
 
 
+def headless_log(
+    route: Route, role: dict[str, Any], result: RunResult, *,
+    model_tier: Any = None, revision: str | None = None, directory: Path | None = None,
+    retrieval: Iterable[dict[str, Any]] = (),
+) -> RunLog:
+    usage = result.usage or Usage()
+    return RunLog(
+        role_version=role["version"],
+        skill_commit_sha=revision,
+        exit_code=result.exit_code,
+        artifact_path=str(directory) if directory else None,
+        provider=route.adapter.provider,
+        profile=route.profile,
+        model=result.model or (route.model.name if route.model else None),
+        model_tier=model_tier or role["routing"]["model_tier"],
+        cli_version=route.cli_version,
+        session_id=result.session_id,
+        resumed=result.resumed,
+        forked=result.forked,
+        cached_input_tokens=usage.cached_input_tokens,
+        uncached_input_tokens=usage.uncached_input_tokens,
+        output_tokens=usage.output_tokens,
+        **_phase_log(result),
+        retrieval=(*retrieval, *result.retrieval),
+        read_only=route.read_only,
+        error_kind=result.error,
+    )
+
+
 def _summary(text: str) -> str:
     return " ".join(text[-4000:].split())[-1000:]
 
@@ -119,15 +155,13 @@ class Runner:
         self.router = ProviderRouter(self.root, config, registry, store=self.store)
         # A projects.yaml beside an alternate --config lets deployments keep
         # their own (private) project paths outside the org repo.
-        beside_config = self.config_path.parent / "projects.yaml"
-        self.projects = load_projects(
-            projects_path
-            or (
-                beside_config
-                if beside_config.is_file()
-                else self.root / "runner" / "projects.yaml"
-            )
-        )
+        self.projects_path = projects_path or projects_file(self.root, self.config_path)
+        self.projects: dict[str, Project] = {}
+        self._projects_stamp: int | None = None
+        self._projects_error: str | None = None
+        if self.projects_path.is_file():
+            self.projects = load_projects(self.projects_path)
+            self._projects_stamp = self.projects_path.stat().st_mtime_ns
         revision = git(
             self.root,
             "-c",
@@ -159,7 +193,7 @@ class Runner:
                     yield card
 
     def _sandbox_cleanup(self, parent: Path, card_id: str) -> bool:
-        latest = next(
+        latest: dict[str, Any] = next(
             (
                 row for row in reversed(self.store.runs_for_card(card_id))
                 if row.get("provider")
@@ -270,6 +304,7 @@ class Runner:
 
     def run_once(self) -> None:
         self._reload_concurrency()
+        self._reload_projects()
         self._maintenance()
         with ThreadPoolExecutor(max_workers=self.limits.max_concurrency) as pool:
             for _ in pool.map(
@@ -278,7 +313,26 @@ class Runner:
             ):
                 pass
 
-    def run(self) -> None:
+    def _reload_projects(self) -> bool:
+        try:
+            if self._projects_stamp is None and not self.projects_path.is_file():
+                return False
+            stamp = self.projects_path.stat().st_mtime_ns
+            if stamp == self._projects_stamp:
+                return False
+            projects = load_projects(self.projects_path)
+        except (OSError, ValueError, TypeError, YAMLError) as error:
+            detail = _run_error(error)
+            if detail != self._projects_error:
+                LOG.warning("Could not reload projects: %s", detail)
+            self._projects_error = detail
+            return False
+        self.projects = projects
+        self._projects_stamp = stamp
+        self._projects_error = None
+        return True
+
+    def run(self, shutdown: Event | None = None) -> None:
         """Observe commits with data_version, with a periodic lease/retry sweep."""
         active: dict[str, Future[None]] = {}
         pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)
@@ -286,8 +340,9 @@ class Runner:
             with self.store.watch() as watch:
                 version = -1
                 sweep_at = 0.0
-                while True:
+                while shutdown is None or not shutdown.is_set():
                     reloaded = self._reload_concurrency()
+                    projects_changed = self._reload_projects()
                     if reloaded:
                         pool.shutdown(wait=False)
                         pool = ThreadPoolExecutor(
@@ -304,17 +359,22 @@ class Runner:
                     if sweep_due:
                         self._maintenance()
                         sweep_at = now + SWEEP_SECONDS
-                    if revision != version or finished or sweep_due or reloaded:
+                    if revision != version or finished or sweep_due or reloaded or projects_changed:
                         version = revision
                         for card in self._cards(reconsider_capacity=sweep_due):
-                            if len(active) >= self.limits.max_concurrency:
+                            if len(active) >= self.limits.max_concurrency or (
+                                shutdown is not None and shutdown.is_set()
+                            ):
                                 break
                             card_id = card["id"]
                             if card_id not in active:
                                 active[card_id] = pool.submit(
                                     self._process_safely, card_id
                                 )
-                    sleep(POLL_SECONDS)
+                    if shutdown is not None:
+                        shutdown.wait(POLL_SECONDS)
+                    else:
+                        sleep(POLL_SECONDS)
         finally:
             pool.shutdown()
             wait(active.values())
@@ -630,30 +690,12 @@ class Runner:
         self.router.observe(route, run_id, result, retry_at=retry_at)
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
-        usage = result.usage or Usage()
         retrieval = (self.store.get_run(run_id) or {}).get("retrieval", [])
         self.store.record_run(
             run_id,
-            RunLog(
-                role_version=role["version"],
-                skill_commit_sha=self.revision,
-                exit_code=result.exit_code,
-                artifact_path=str(directory),
-                provider=route.adapter.provider,
-                profile=route.profile,
-                model=result.model or (route.model.name if route.model else None),
-                model_tier=card.get("model_tier", role["routing"]["model_tier"]),
-                cli_version=route.cli_version,
-                session_id=result.session_id,
-                resumed=result.resumed,
-                forked=result.forked,
-                cached_input_tokens=usage.cached_input_tokens,
-                uncached_input_tokens=usage.uncached_input_tokens,
-                output_tokens=usage.output_tokens,
-                **_phase_log(result),
-                retrieval=(*retrieval, *result.retrieval),
-                read_only=route.read_only,
-                error_kind=result.error,
+            headless_log(
+                route, role, result, model_tier=card.get("model_tier"),
+                revision=self.revision, directory=directory, retrieval=retrieval,
             ),
         )
         if (directory / "handoff.txt").is_file():
@@ -737,6 +779,8 @@ class Runner:
                 if "project" in check:
                     for name in check["project"]:
                         command = getattr(worktree.project, name)
+                        if not command:
+                            continue
                         if failure := self._check(worktree, directory, name, command):
                             failures.append(failure)
                         else:

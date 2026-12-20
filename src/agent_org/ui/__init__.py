@@ -6,11 +6,13 @@ import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.api.actions import ActionError, Actions, Launcher
 from agent_org.api.http import _response
 from agent_org.board import Board
+from agent_org.runner.chat import Chat
 
 STATIC = Path(__file__).with_name("static")
 _TYPES = {
@@ -48,10 +50,13 @@ def server(
     static: Path = STATIC,
     config_path: Path | None = None,
     launcher: Launcher | None = None,
+    registry: AdapterRegistry | None = None,
 ) -> ThreadingHTTPServer:
     """Serve the UI. POST /api/... writes need the per-process token from index.html."""
     token = secrets.token_urlsafe(32)
-    actions = Actions(store, root, config_path, launcher)
+    config_path = config_path or root / "runner" / "config.yaml"
+    chat = Chat(store, root, config_path, registry or default_registry())
+    actions = Actions(store, root, config_path, launcher, chat)
 
     class Handler(BaseHTTPRequestHandler):
         def _origins(self) -> set[str]:
@@ -72,9 +77,24 @@ def server(
             return False
 
         def do_POST(self) -> None:
+            url = urlsplit(self.path)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            maximum = 150_000 if url.path.rstrip("/") == "/api/chat" else _MAX_BODY
+            payload = b""
+            if 0 < length <= maximum:
+                # Closing a Windows socket with unread bytes can discard a rejection response.
+                self.connection.settimeout(5)
+                try:
+                    payload = self.rfile.read(length)
+                except OSError:
+                    return
+                finally:
+                    self.connection.settimeout(None)
             if not self._host_ok():
                 return
-            url = urlsplit(self.path)
             origin = self.headers.get("Origin")
             site = self.headers.get("Sec-Fetch-Site")
             if origin not in self._origins() or site not in (None, "same-origin"):
@@ -88,19 +108,16 @@ def server(
             if content_type != "application/json":
                 self._json(415, {"error": "需要 JSON 請求。"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                length = -1
-            if not 0 <= length <= _MAX_BODY or not url.path.startswith("/api/"):
+            if length != len(payload) or not url.path.startswith("/api/"):
                 self._json(400, {"error": "請求格式不正確。"})
                 return
             try:
-                body: Any = json.loads(self.rfile.read(length) or b"{}")
+                body: Any = json.loads(payload or b"{}")
                 if not isinstance(body, dict):
                     raise ActionError(400, "請求格式不正確。")
                 path = unquote(url.path.removeprefix("/api"))
-                status, value = 200, actions.handle(path, body)
+                value = actions.handle(path, body)
+                status = {"/chat": 202, "/projects": 201}.get(path.rstrip("/"), 200)
             except ActionError as error:
                 status, value = error.status, {"error": str(error)}
                 if error.details:
@@ -115,6 +132,22 @@ def server(
             if not self._host_ok():
                 return
             url = urlsplit(self.path)
+            value: object
+            if url.path in ("/api/onboarding", "/api/projects", "/api/chat", "/api/chat/stream"):
+                if url.path == "/api/chat/stream":
+                    self._chat_stream(url.query)
+                    return
+                try:
+                    if url.path == "/api/chat":
+                        value = chat.history(self._turn_param(url.query, "after", "0"))
+                    else:
+                        value = actions.projects() if url.path == "/api/projects" else actions.onboarding()
+                    self._json(200, value)
+                except ValueError:
+                    self._json(400, {"error": "invalid request"})
+                except Exception:  # noqa: BLE001 - do not expose configuration details
+                    self._json(500, {"error": "internal error"})
+                return
             if url.path in ("/api/settings", "/api/audit"):
                 try:
                     self._json(
@@ -153,6 +186,39 @@ def server(
         def _json(self, status: int, value: object) -> None:
             data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
             self._send(status, data, "application/json; charset=utf-8")
+
+        @staticmethod
+        def _turn_param(query: str, name: str, default: str) -> int:
+            values = parse_qs(query, keep_blank_values=True).get(name, [default])
+            if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
+                raise ValueError("invalid turn")
+            value = int(values[0])
+            if not 0 <= value < 2**63:
+                raise ValueError("invalid turn")
+            return value
+
+        def _chat_stream(self, query: str) -> None:
+            try:
+                turn = self._turn_param(query, "turn", "")
+            except ValueError:
+                self._json(400, {"error": "invalid turn"})
+                return
+            if chat.turn(turn) is None:
+                self._json(404, {"error": "unknown turn"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for event, value in chat.events(turn):
+                    data = json.dumps(value, ensure_ascii=False)
+                    self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
+            except OSError:
+                return
 
         def _send(self, status: int, data: bytes, content_type: str) -> None:
             self.send_response(status)

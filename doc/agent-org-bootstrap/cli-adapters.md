@@ -31,6 +31,7 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 | `system_instructions` | 互動模式下交付指示 | 改用「第一則訊息」交付 |
 | `write_scope` | 把檔案寫入限制在工作目錄（或唯讀） | 該 provider 不可用於需要寫入隔離的職位；改靠 Runner 的 OS 層級限制 |
 | `sandbox_cleanup` | 由沙盒身分清除 Runner 指定的卡片工作目錄 | 一般清除失敗時記警告並重試 |
+| `headless_text_stream` | 無頭執行期間輸出助手正文增量 | 執行完成後一次交付助手正文 |
 | `tool_allowlist` | 限制可用工具／指令（唯讀、禁止 shell） | 該 provider 不可用於需要工具限制的職位 |
 | `mcp_inline` | 無頭模式掛載本次專用的 stdio MCP server，且不載入全域 MCP | 該 provider 不可用於需要 MCP 的職位 |
 | `isolate_user_config` | 無頭執行時不載入使用者的 hooks、設定、全域 MCP | 只能接受使用者設定的影響，並在契約測試標警告 |
@@ -99,6 +100,7 @@ capabilities:
 | `mcp_inline` | `-c mcp_servers.<名>.command=… -c mcp_servers.<名>.args=[…]`；無頭需加 `default_tools_approval_mode="approve"`，否則 `approval_policy=never` 拒絕呼叫（實測）。`--ignore-user-config` 後使用者的 MCP 不載入（實測） | `--mcp-config <json>` ＋ `--strict-mcp-config` 只用本次設定，init 事件的 `mcp_servers` 只剩本次（實測）；放行用 `--allowedTools`（實測） | 無單次旗標：`agy mcp add [旗標] <名> <command> [args…]` 寫進設定目錄，要搭配 `USERPROFILE` 隔離；stdio server 會連線但工具呼叫被拒，`denied_actions: [{action: mcp}]`，預設與 `--mode auto` 都是（實測） |
 | `isolate_user_config` | `--ignore-user-config`（實測有效，`--ignore-rules`、`--ephemeral` 見 help）；**Windows 副作用**：連使用者的 `windows.sandbox` 一併忽略，workspace-write 下 shell 寫入全回 `command rejected by policy`（實測）；`CODEX_HOME` 放暫存目錄下會警告（實測） | `--setting-sources ""`：hook 事件 4 → 0、使用者 MCP 不載入（實測）；`--restricted` 也忽略 user/project/local 設定（help+實測）；`--bare` 需 API key（help） | 改 `USERPROFILE`（實測）；`--settings <json\|file>` 為單次設定（help） |
 | `usage_format`（無頭 json） | `turn.completed` 的 usage 為 thread 累計值（見 `usage_per_call`） | `result.usage`：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 等（實測） | `usage.{input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens}`；頂層另有 `conversation_id`、`status`、`response`、`num_turns`、`duration_seconds`、`denied_actions`（實測） |
+| `headless_text_stream` | 每個 `item.completed` 的 `agent_message.text` 交付一段完整助手訊息（0.179.0，既有錄製事件 fixture 驗證，無字元級增量） | `--include-partial-messages` 適用於 `stream-json`（2.1.353，本機 help，2026-12-20）。`stream_event` 內的 `text_delta` 解析以合成 fixture 驗證，尚無本次真實對話記錄。 | 現用 JSON 模式在結束時由 `response` 一次交付（1.6.1，既有錄製 fixture）。 |
 | `error_signatures`：未登入 | stderr `Error: Not logged in...`，exit 1（實測） | `is_error: true`、`terminal_reason: api_error`、`result: "Not logged in..."`，exit 1（實測） | ? |
 | `error_signatures`：額度用完 | ? | ? | ? |
 

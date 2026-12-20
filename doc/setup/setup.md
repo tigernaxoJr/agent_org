@@ -1,0 +1,23 @@
+# Agent Org 搭建指南
+
+本指南供 coding agent 協助使用者搭建。Windows 已實測；其他作業系統是否能完整運作待確認。不得讀取或回報憑證，也不得貼出 CLI 設定目錄內容；登入與密碼輸入一律由使用者自行操作。
+
+1. **確認工具**：檢查 `uv --version` 與 `git --version`。缺少時依各工具的官方安裝方式安裝，並重新開啟或更新終端機環境。
+   **確認成功**：兩個指令都能顯示版本。
+2. **取得專案**：clone 使用者指定的 repo，或確認既有目錄是正確的 Agent Org repo，進入該目錄。
+   **確認成功**：可看到 `pyproject.toml`、`runner/config.yaml` 與本指南。
+3. **安裝依賴**：執行 `uv sync`。
+   **確認成功**：指令成功結束，且 `uv run org --help` 顯示指令說明。
+4. **設定 runtime**：預設值 `../../agent_org-runtime`（repo 旁的 `agent_org-runtime` 目錄）通常可直接使用；要改時，選擇 repo 外、系統暫存目錄外的持久目錄，設定 `runner/config.yaml` 的 `runtime_root`。相對路徑以設定檔所在目錄為準。程式會檢查系統暫存目錄、`TMPDIR`、`TEMP`、`TMP`，以及平台對應的暫存路徑，並拒絕其中的目錄。
+   **確認成功**：執行 `uv run python -c "from agent_org.config import load_config; load_config()"`，沒有路徑錯誤。
+5. **確認 CLI**：確認 codex、claude、agy 至少一家已安裝且可執行，並請使用者確認有對應帳號。若需安裝，依該供應商官方說明辦理。
+   **確認成功**：所選 CLI 的版本指令可執行；不讀取登入資料。
+6. **校驗設定**：執行 `uv run org validate`。
+   **確認成功**：指令成功結束；若有錯誤，依訊息修正並重試。
+7. **啟動**：執行 `uv run org start`，保持程序運行。
+   **確認成功**：本機網頁開啟；若瀏覽器未自動開啟，檢查終端機顯示的網址。接著交給使用者在 UI 引導中自行登入 CLI 並登記專案；也可由使用者自行執行 `org login`。
+
+## 常見問題
+
+- `uv run org` 顯示 program not found：執行 `uv sync --reinstall-package agent-org`，再以 `uv run org --help` 確認。
+- Windows 上 codex 沙盒留下無法刪除的快取目錄：參考 [CLI adapter 的實測與清理說明](../agent-org-bootstrap/cli-adapters.md)。

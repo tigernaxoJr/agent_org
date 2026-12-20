@@ -58,7 +58,7 @@ function bucketRow(bucket, now) {
 }
 
 // 登入一律交給 CLI 的官方流程：UI 只請 Runner 開新的終端機視窗，或給出要執行的指令。
-function loginControl(provider, profile, authStatus) {
+export function loginControl(provider, profile, authStatus, providerLabel = "") {
   const root = h("div", { class: "login" });
   let busy = false;
   let result = null;
@@ -78,12 +78,12 @@ function loginControl(provider, profile, authStatus) {
     }
   };
   function draw() {
-    const text = busy ? "開啟中…" : authStatus === "ok" ? "重新登入" : "登入";
+    const text = busy ? "開啟中…" : providerLabel ? `登入 ${providerLabel}` : authStatus === "ok" ? "重新登入" : "登入";
     const children = [
       h(
         "div",
         { class: "login-row" },
-        h("span", { class: "login-hint" }, "登入交給 CLI 的官方流程，系統不經手憑證。"),
+        providerLabel ? null : h("span", { class: "login-hint" }, "登入交給 CLI 的官方流程，系統不經手憑證。"),
         button(text, { tone: authStatus === "ok" ? "ghost" : "quiet", iconName: "login", disabled: busy, onclick: start }),
       ),
     ];

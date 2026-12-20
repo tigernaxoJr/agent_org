@@ -276,6 +276,9 @@ class ProviderRouter:
         *,
         first_lane_run: bool = False,
         review_avoid: tuple[set[str], set[str]] | None = None,
+        human_lane: str | None = None,
+        human_profile: str | None = None,
+        human_session: tuple[str, ...] | None = None,
     ) -> tuple[Route | None, float | None]:
         routing, settings = role["routing"], role["session"]
         tier = card.get("model_tier", routing["model_tier"])
@@ -299,7 +302,9 @@ class ProviderRouter:
         blocked_until = []
         now = time()
         for provider in (*PROVIDERS, "fake"):
-            if provider != "fake" and provider not in allowed:
+            if provider not in allowed and (
+                provider != "fake" or (human_lane is not None and card.get("provider_pref"))
+            ):
                 continue
             if provider != "fake" and provider not in self.enabled:
                 continue
@@ -331,6 +336,11 @@ class ProviderRouter:
                 accounts = [{"profile": "default", "auth_status": "ok"}]
             for account in accounts:
                 profile = account["profile"]
+                if human_lane is not None and (
+                    account["auth_status"] != "ok"
+                    or (human_profile is not None and profile != human_profile)
+                ):
+                    continue
                 if account["auth_status"] == "expired":
                     continue
                 if profile != "default" and Capability.CONFIG_DIR not in caps:
@@ -361,11 +371,12 @@ class ProviderRouter:
                         provider,
                         profile,
                         model.name if model else "",
-                        lane_session_id(lane) if lane else f"task:{card['id']}",
+                        human_lane or (lane_session_id(lane) if lane else f"task:{card['id']}"),
                     )
                     if not reviewing
                     and (
-                        reuse == "task" or (self.config.lane_reuse and reuse == "lane")
+                        human_lane is not None or reuse == "task"
+                        or (self.config.lane_reuse and reuse == "lane")
                     )
                     else None
                 )
@@ -376,6 +387,7 @@ class ProviderRouter:
                 )
                 resume = bool(
                     saved
+                    and (human_lane is None or (key is not None and key.values() == human_session))
                     and Capability.RESUME in caps
                     and saved.fresh(
                         settings["max_idle_seconds"], None if lane else cwd, now=now
@@ -423,7 +435,7 @@ class ProviderRouter:
                             (unscoped or reviewing)
                             and not write
                             and Capability.READ_ONLY in caps,
-                            bool(lane),
+                            bool(lane or human_lane),
                             fork_parent,
                         ),
                     )

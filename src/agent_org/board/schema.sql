@@ -76,3 +76,31 @@ CREATE TABLE IF NOT EXISTS interactive_runs (
     exit_code INTEGER,
     skills TEXT NOT NULL DEFAULT '[]'
 );
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    turn INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'orchestrator')),
+    text TEXT NOT NULL,
+    at REAL NOT NULL,
+    run_id TEXT REFERENCES interactive_runs(run_id),
+    reply_to INTEGER UNIQUE REFERENCES chat_messages(turn),
+    status TEXT CHECK (status IN ('running', 'ok', 'stopped', 'error')),
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    session_key TEXT
+);
+
+CREATE INDEX IF NOT EXISTS chat_by_lane ON chat_messages (lane, turn);
+CREATE UNIQUE INDEX IF NOT EXISTS active_chat_by_lane ON chat_messages (lane)
+    WHERE status = 'running';
+
+CREATE TABLE IF NOT EXISTS chat_handoffs (
+    lane TEXT PRIMARY KEY,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_cards (
+    run_id TEXT NOT NULL REFERENCES interactive_runs(run_id),
+    card_id TEXT NOT NULL REFERENCES cards(id),
+    PRIMARY KEY (run_id, card_id)
+);

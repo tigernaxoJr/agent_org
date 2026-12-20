@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import shlex
@@ -1603,12 +1604,15 @@ def test_stop_status_resume_and_chat(org_repo, card, monkeypatch, capsys):
     assert runner.store.get(card["id"])["state"] == "done"
 
     registry = AdapterRegistry()
-    registry.register("codex", lambda: adapter)
+    conversational = FakeAdapter([RunResult(0, message="Reply.", session_id="fixture-chat")])
+    registry.register("fake", lambda: conversational)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Hello\n"))
     monkeypatch.setattr("agent_org.cli.default_registry", lambda: registry)
-    assert main(["chat", "--provider", "codex", "--root", str(root)]) == 0
-    workdir, instructions, mcp = adapter.interactive_calls[0]
-    assert workdir.is_dir() and workdir.name.startswith("human-")
-    assert "Role soul" in instructions and "--card" not in mcp
+    assert main(["chat", "--root", str(root)]) == 0
+    request = conversational.requests[0]
+    assert request.cwd.is_dir() and request.cwd.name.startswith("human-")
+    assert "Role soul" in request.instructions + request.prompt and "--card" not in request.mcp_cmd
+    assert "Reply." in capsys.readouterr().out
 
 
 def test_role_version_prefix_stable_across_cards(org_repo, card):

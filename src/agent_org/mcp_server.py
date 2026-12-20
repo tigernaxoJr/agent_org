@@ -70,7 +70,7 @@ def create_server(
 
     def write_task_card(card: Card) -> Card:
         """Create a queued task or role request from structured card content."""
-        return store.create_card(card)
+        return store.create_card(card, interactive_run=run_id if card_id is None else None)
 
     def propose_role(spec: dict[str, Any]) -> dict[str, Any]:
         """Submit a draft for human approval. Pass role.yaml fields in spec.role and Markdown in

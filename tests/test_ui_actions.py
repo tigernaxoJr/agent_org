@@ -5,13 +5,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
+from time import sleep
 
 import pytest
 import yaml
 
+from agent_org.adapters.base import Capability, RunResult, Usage
+from agent_org.adapters.fake import FakeAdapter
+from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.board import Board
+from agent_org.cli import main
 from agent_org.config import load_config
+from agent_org.runner.worktree import git
+from agent_org.state import RuntimeState
 from agent_org.ui import server
 from agent_org.validation import validate_files
 
@@ -108,12 +115,12 @@ def org(tmp_path, card, monkeypatch) -> Org:
 
 
 @contextmanager
-def running(org: Org) -> Iterator["Client"]:
+def running(org: Org, registry: AdapterRegistry | None = None) -> Iterator["Client"]:
     def launcher(argv: list[str], cwd: Path) -> bool:
         org.launches.append(argv)
         return org.launched
 
-    with server(org.store, org.root, 0, launcher=launcher) as http:
+    with server(org.store, org.root, 0, launcher=launcher, registry=registry) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         client = Client(HTTPConnection("127.0.0.1", http.server_port, timeout=10))
@@ -166,6 +173,169 @@ class Client:
         response = self.conn.getresponse()
         raw = response.read()
         return response.status, json.loads(raw), raw
+
+    def events(self, turn: int, *, release: Event | None = None) -> list[tuple[str, object]]:
+        self.conn.request("GET", f"/api/chat/stream?turn={turn}")
+        response = self.conn.getresponse()
+        assert response.status == 200
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        if release is not None:
+            release.set()
+        return [
+            (lines[0].removeprefix("event: "), json.loads(lines[1].removeprefix("data: ")))
+            for block in response.read().decode().strip().split("\n\n")
+            if (lines := block.splitlines())
+        ]
+
+
+def test_onboarding_and_project_registration(org, tmp_path):
+    path = org.root / "runner" / "projects.yaml"
+    original = "# Keep this comment\nprojects: [] # and this one\n"
+    path.write_text(original, encoding="utf-8")
+    target = tmp_path / "product"
+    target.mkdir()
+    git(target, "init", "-b", "trunk")
+    git(target, "-c", "user.name=Tests", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "initial")
+    with running(org) as client:
+        assert client.get("/onboarding") == (200, {"steps": [
+            {"id": "login", "done": False}, {"id": "project", "done": False},
+            {"id": "chat", "done": False},
+        ]})
+        state = RuntimeState(org.store.path.parent)
+        state.auth("agy", "default", None, True)
+        assert not client.get("/onboarding")[1]["steps"][0]["done"]
+        state.auth("codex", "default", None, True)
+        assert client.get("/onboarding")[1]["steps"][0]["done"]
+        body = {"id": "product", "repo": str(target), "test": "pytest"}
+        assert client.post("/projects", {**body, "auto_merge": "yes"})[0] == 400
+        assert path.read_text(encoding="utf-8") == original
+        assert client.post("/projects", body, Origin="https://outside.example")[0] == 403
+        assert client.post("/projects", {**body, "repo": "relative"})[0] == 400
+        status, created, raw = client.post("/projects", body)
+        assert (status, created) == (201, {
+            "id": "product", "default_branch": "trunk", "test": "pytest", "lint": None,
+            "auto_merge": True, "repo_exists": True, "repo_display": "product",
+        })
+        assert str(target).encode() not in raw and "repo" not in created
+        assert client.get("/projects") == (200, [created])
+        assert client.get("/onboarding")[1]["steps"][1]["done"]
+        before = path.read_bytes()
+        assert b"# Keep this comment" in before and b"# and this one" in before
+        assert client.post("/projects", body)[0] == 409
+        assert path.read_bytes() == before
+
+
+def test_chat_busy_resume_new_stop_and_sse(org, card):
+    root = org.root
+    (root / "runner" / "projects.yaml").write_text(
+        "projects: [{id: example, repo: ../target, default_branch: main}]\n", encoding="utf-8",
+    )
+    (root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
+    entered, release = Event(), Event()
+    requests = []
+
+    class Agent(FakeAdapter):
+        capabilities = FakeAdapter.capabilities | {
+            Capability.HEADLESS_TEXT_STREAM, Capability.RESUME,
+        }
+
+        def run_headless(self, request, *, tools=None):
+            requests.append(request)
+            position = len(requests)
+            if position == 1:
+                context = request.prompt.split("## Current org context\n\n", 1)[1]
+                context = json.loads(context.split("\n\n## User message", 1)[0])
+                assert context["registered_project_ids"] == ["example"]
+                assert "orchestrator" in context["active_role_ids"]
+                entered.set()
+                assert release.wait(8)
+                request.on_text("First ")
+                request.on_text("reply")
+                run_id = request.mcp_cmd[request.mcp_cmd.index("--run-id") + 1]
+                org.store.create_card({**card, "id": "T-9876"}, interactive_run=run_id)
+            elif position == 4:
+                entered.set()
+                for _ in range(100):
+                    if request.cancelled():
+                        break
+                    sleep(0.02)
+                assert request.cancelled()
+                return RunResult(130, stderr="C:\\private\\path session123")
+            elif position == 5:
+                return RunResult(1, stdout="C:\\private\\path session123")
+            return RunResult(0, message="reply", session_id=f"session-{position}",
+                             usage=Usage(1, 2, 3), resumed=bool(request.session_id))
+
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register("fake", lambda: Agent([]))
+    with running(org, registry) as client:
+        assert client.post("/chat", {"text": "private prompt"}, token="bad")[0] == 403
+        assert client.post("/chat", {"text": "private prompt"}, Origin="http://elsewhere")[0] == 403
+        status, body, _ = client.post("/chat", {"text": "private prompt"})
+        assert status == 202 and entered.wait(5)
+        turn = body["turn"]
+        assert client.get("/chat")[1]["busy"]
+        assert client.post("/chat", {"text": "overlap"})[0] == 409
+        assert client.post("/chat/new")[0] == 409
+        events = client.events(turn, release=release)
+        assert [event for event, _ in events][-2:] == ["card", "done"]
+        assert "".join(data["text"] for event, data in events if event == "delta") == "First reply"
+        assert events[-2][1]["id"] == "T-9876"
+        assert client.get(f"/chat?after={turn}")[1]["messages"][0]["text"] == "First reply"
+        assert client.get("/onboarding")[1]["steps"][2]["done"]
+        assert org.store.measured_runs(0)[0]["uncached_input_tokens"] == 2
+
+        second = client.post("/chat", {"text": "next"})[1]["turn"]
+        assert client.events(second)[-1] == ("done", {"status": "ok"})
+        assert requests[1].session_id == "session-1"
+        assert client.post("/chat/new")[0] == 200
+        fresh = client.post("/chat", {"text": "fresh"})[1]["turn"]
+        assert client.events(fresh)[-1] == ("done", {"status": "ok"})
+        assert requests[2].session_id is None and "Previous session handoff" in requests[2].prompt
+
+        entered.clear()
+        stopping = client.post("/chat", {"text": "stop me"})[1]["turn"]
+        assert entered.wait(5)
+        assert client.post("/chat/stop")[1] == {"stopping": True}
+        assert client.events(stopping) == [("done", {"status": "stopped"})]
+        failed = client.post("/chat", {"text": "fail safely"})[1]["turn"]
+        events = client.events(failed)
+        assert [event for event, _ in events] == ["error", "done"]
+        assert "private" not in str(events) and "session123" not in str(events)
+    audit_text = (org.store.path.parent / "audit.jsonl").read_text(encoding="utf-8")
+    assert "chat_send" in audit_text and "private prompt" not in audit_text
+
+
+def test_org_start_stops_dispatch_before_closing_ui(org, monkeypatch):
+    dispatched = Event()
+    addresses = []
+
+    class Runner:
+        def __init__(self, *args):
+            pass
+
+        def run(self, shutdown):
+            dispatched.set()
+            assert shutdown.wait(5)
+
+    def open_browser(address):
+        assert dispatched.wait(5)
+        connection = HTTPConnection("127.0.0.1", int(address.rsplit(":", 1)[1]), timeout=5)
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        assert response.status == 200
+        response.read()
+        connection.close()
+        addresses.append(address)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("agent_org.cli.Runner", Runner)
+    monkeypatch.setattr("agent_org.cli.webbrowser.open", open_browser)
+    assert main(["start", "--root", str(org.root), "--port", "0"]) == 130
+    assert org.store.is_stopped() and len(addresses) == 1
 
 
 def audit(org: Org) -> list[dict[str, object]]:

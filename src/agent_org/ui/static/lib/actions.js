@@ -46,8 +46,8 @@ export function errorBlock(error) {
 
 // 一個需要確認的操作。confirm 為 null 時按下就直接執行。
 // run(values) 送出請求；success(result) 回傳提示文字。
-export function action({ text, iconName, tone = "quiet", confirm = null, fields = null, run, success }) {
-  const root = h("div", { class: "act" });
+export function action({ text, iconName, tone = "quiet", confirm = null, floating = false, fields = null, run, success }) {
+  const root = h("div", { class: cls("act", floating && "act-floating") });
   let state = "idle";
   let error = null;
   let inputs = null;
@@ -80,22 +80,32 @@ export function action({ text, iconName, tone = "quiet", confirm = null, fields 
     root.querySelector("button")?.focus();
   };
 
+  const trigger = button(text, {
+    tone,
+    iconName,
+    onclick: () => {
+      if (!confirm) return execute();
+      if (state === "confirm") return cancel();
+      state = "confirm";
+      error = null;
+      draw();
+      root.querySelector(".act-confirm .btn-primary, .act-confirm .btn-danger")?.focus();
+    },
+  });
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state === "confirm") {
+      event.stopPropagation();
+      cancel();
+    }
+  });
+
   function draw() {
+    if (floating && confirm) {
+      trigger.setAttribute("aria-expanded", String(state !== "idle"));
+      trigger.disabled = state === "busy";
+    }
     if (state === "idle") {
-      root.replaceChildren(
-        button(text, {
-          tone,
-          iconName,
-          onclick: () => {
-            if (!confirm) return execute();
-            state = "confirm";
-            error = null;
-            draw();
-            root.querySelector(".act-confirm .btn-primary, .act-confirm .btn-danger")?.focus();
-          },
-        }),
-        error ? errorBlock(error) : "",
-      );
+      root.replaceChildren(trigger, error ? errorBlock(error) : "");
       return;
     }
     const busy = state === "busy";
@@ -110,9 +120,6 @@ export function action({ text, iconName, tone = "quiet", confirm = null, fields 
         class: cls("act-confirm", `tone-${confirm.tone ?? "info"}`),
         role: "group",
         "aria-label": confirm.title,
-        onkeydown: (event) => {
-          if (event.key === "Escape" && !busy) cancel();
-        },
       },
       h("div", { class: "act-title" }, confirm.title),
       confirm.body ? h("div", { class: "act-body" }, confirm.body) : null,
@@ -125,7 +132,11 @@ export function action({ text, iconName, tone = "quiet", confirm = null, fields 
         button("取消", { tone: "ghost", onclick: cancel, disabled: busy }),
       ),
     );
-    root.replaceChildren(panel);
+    if (floating) {
+      root.replaceChildren(trigger, panel);
+    } else {
+      root.replaceChildren(panel);
+    }
   }
 
   draw();

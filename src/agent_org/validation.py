@@ -8,7 +8,7 @@ from typing import Any, cast
 from jsonschema import Draft202012Validator, ValidationError
 from yaml import YAMLError
 
-from agent_org.config import read_yaml
+from agent_org.config import load_projects, read_yaml
 
 
 @cache
@@ -102,7 +102,9 @@ def _error(path: Path, error: Exception) -> str:
     return f"{path}: {error.strerror if isinstance(error, OSError) else error}"
 
 
-def validate_files(root: Path, cards: list[Path]) -> list[str]:
+def validate_files(
+    root: Path, cards: list[Path], *, projects_path: Path | None = None
+) -> list[str]:
     errors = []
     roles: dict[str, tuple[dict[str, Any], str]] = {}
     roles_dir = root / "roles"
@@ -126,5 +128,11 @@ def validate_files(root: Path, cards: list[Path]) -> list[str]:
         try:
             validate_card(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, ValidationError) as error:
+            errors.append(_error(path, error))
+    path = projects_path or root / "runner" / "projects.yaml"
+    if projects_path is not None or path.exists():
+        try:
+            load_projects(path)
+        except (OSError, TypeError, ValueError, YAMLError) as error:
             errors.append(_error(path, error))
     return errors

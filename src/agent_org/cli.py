@@ -1,31 +1,29 @@
 """The org command line entry point."""
 
 import argparse
-import getpass
 import json
 import logging
-import re
 import sqlite3
 import sys
+import webbrowser
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Event, Thread
 
 from jsonschema import ValidationError
 from yaml import YAMLError
 
 from agent_org import api
-from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
 from agent_org.api.http import server
 from agent_org.board import Board
-from agent_org.config import load_config
+from agent_org.config import RunnerConfig, load_config
 from agent_org.index import Filters, KnowledgeIndex
-from agent_org.mcp_server import create_server, mcp_command
+from agent_org.mcp_server import create_server
+from agent_org.runner.chat import Chat
 from agent_org.runner.dispatch import Runner
-from agent_org.runner.outbox import archive, ingest
-from agent_org.runner.prompt import fixed_prefix, load_skills
-from agent_org.runner.providers import ProviderRouter, login, profile_directory
+from agent_org.runner.providers import login
 from agent_org.ui import server as ui_server
 from agent_org.validation import validate_files
 
@@ -51,6 +49,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("login", "authenticate a provider profile using its CLI"),
         ("api", "serve read-only JSON on localhost"),
         ("ui", "serve the web status UI on localhost"),
+        ("start", "start the Runner and open the local web UI"),
         ("index", "rebuild or search the knowledge index"),
     ):
         sub = commands.add_parser(command, help=help_text)
@@ -67,15 +66,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif command == "review":
             sub.add_argument("setting", choices=("on", "off"))
         elif command == "chat":
-            sub.add_argument("--provider", required=True, choices=PROVIDERS)
-            sub.add_argument("--profile", default="default")
+            sub.add_argument("--provider", choices=PROVIDERS)
+            sub.add_argument("--profile")
         elif command == "login":
             sub.add_argument("provider", choices=PROVIDERS)
             sub.add_argument("--profile", default="default")
         elif command == "api":
             sub.add_argument("--port", type=int, default=8765)
-        elif command == "ui":
+        elif command in ("ui", "start"):
             sub.add_argument("--port", type=int, default=8766)
+            if command == "start":
+                sub.add_argument("--no-browser", action="store_true")
         elif command == "index":
             index_commands = sub.add_subparsers(dest="index_command", required=True)
             rebuild = index_commands.add_parser(
@@ -147,6 +148,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Dispatch stopped." if stopped else "Dispatch resumed.")
         elif args.command == "chat":
             return _chat(store, root, config_path, args.provider, args.profile)
+        elif args.command == "start":
+            if not 0 <= args.port <= 65535:
+                raise ValueError("port must be between 0 and 65535")
+            _start(root, config_path, config, store, args.port, args.no_browser)
         elif args.command in ("api", "ui"):
             if not 0 <= args.port <= 65535:
                 raise ValueError("port must be between 0 and 65535")
@@ -232,61 +237,64 @@ def _status(store: Board, root: Path) -> None:
             )
 
 
-def _chat(
-    store: Board, root: Path, config_path: Path, provider: str, profile: str
-) -> int:
+def _start(
+    root: Path, config_path: Path, config: RunnerConfig, store: Board,
+    port: int, no_browser: bool,
+) -> None:
+    logging.basicConfig(level=logging.INFO)
     registry = default_registry()
-    adapter = registry.get(provider)
-    if adapter is None:
-        raise ValueError(f"Adapter unavailable for interactive use: {provider}")
-    caps = adapter.capabilities
-    if adapter.provider == provider:
-        router = ProviderRouter(root, load_config(config_path), registry, store=store)
-        router.refresh()
-        version, caps = router.enabled.get(provider, (None, frozenset()))
-        if version is None or (
-            Capability.MCP_STDIO in adapter.capabilities
-            and Capability.MCP_STDIO not in caps
-        ):
-            raise ValueError(f"Adapter version or MCP unavailable: {provider}")
-    directory = profile_directory(store.path.parent, provider, profile)
-    if directory is not None and (
-        Capability.CONFIG_DIR not in caps or not directory.is_dir()
-    ):
-        raise ValueError(f"Run org login for {provider}/{profile} first")
-    role_id = "orchestrator"
-    role_dir, role = api.role_package(root, role_id)
-    if provider not in role["routing"]["allowed_cli"]:
-        raise ValueError(f"Provider is not allowed for {role_id}: {provider}")
-    skills = load_skills(root, role)
-    instructions = fixed_prefix(root, role_dir, skills)
-    username = re.sub(r"[^a-zA-Z0-9_-]", "_", getpass.getuser())
-    runs = store.path.parent / "runs"
-    workdir = runs / f"human-{username}"
-    if (
-        runs.is_symlink()
-        or workdir.is_symlink()
-        or not workdir.resolve().is_relative_to(runs)
-    ):
-        raise ValueError("Interactive workdir is outside the runtime runs directory")
-    workdir.mkdir(parents=True, exist_ok=True)
-    run_id = store.start_interactive(role_id, provider)
-    exit_code = 1
-    try:
-        for skill in skills.values():
-            if skill.preload:
-                store.record_skill(role_id, run_id, skill.log_entry(), card_id=None)
-        use_mcp = Capability.MCP_STDIO in caps
-        command = mcp_command(root, config_path, role_id, run_id) if use_mcp else ()
-        run_directory = runs / run_id
-        if not use_mcp:
-            archive(workdir, run_directory / "previous-outbox")
-        result = adapter.launch_interactive(
-            workdir, instructions, command, config_dir=directory, tools=role["tools"]
-        )
-        if not use_mcp and result == 0:
-            ingest(store, workdir, run_directory, role, run_id)
-        exit_code = result
-        return exit_code
-    finally:
-        store.finish_interactive(run_id, exit_code)
+    runner = Runner(root, config_path, config, registry)
+    shutdown = Event()
+    errors: list[Exception] = []
+
+    def dispatch() -> None:
+        try:
+            runner.run(shutdown)
+        except Exception as error:  # noqa: BLE001 - re-raise in the main thread
+            errors.append(error)
+
+    with ui_server(store, root, port, config_path=config_path, registry=registry) as http:
+        dispatch_thread = Thread(target=dispatch, name="org-runner")
+        ui_thread = Thread(target=http.serve_forever, name="org-ui")
+        ui_thread.start()
+        dispatch_thread.start()
+        try:
+            address = f"http://127.0.0.1:{http.server_port}"
+            print(address, flush=True)
+            if not no_browser:
+                webbrowser.open(address)
+            while dispatch_thread.is_alive() and ui_thread.is_alive():
+                dispatch_thread.join(0.25)
+        except KeyboardInterrupt:
+            shutdown.set()
+            store.set_stopped()
+            raise
+        finally:
+            shutdown.set()
+            dispatch_thread.join()
+            http.shutdown()
+            ui_thread.join()
+    if errors:
+        raise errors[0]
+
+
+def _chat(
+    store: Board, root: Path, config_path: Path, provider: str | None, profile: str | None,
+) -> int:
+    chat = Chat(store, root, config_path, default_registry())
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        turn = chat.submit(line.rstrip("\r\n"), provider, profile=profile)
+        try:
+            for event, data in chat.events(turn):
+                if event == "delta":
+                    print(data["text"], end="", flush=True)
+                elif event == "error":
+                    print(data["message"], file=sys.stderr)
+                    return 1
+            print()
+        except KeyboardInterrupt:
+            store.stop_chat(chat.lane)
+            raise
+    return 0

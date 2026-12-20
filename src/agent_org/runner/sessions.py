@@ -55,6 +55,7 @@ def execute_session(
     tools: Mapping[str, Sequence[str]],
     directory: Path,
     parent: Session | None = None,
+    private_handoff: bool = False,
 ) -> tuple[RunResult, Session | None]:
     previous = (
         saved
@@ -71,6 +72,8 @@ def execute_session(
             request,
             session_id=previous.session_id,
             mcp_cmd=(),
+            on_text=None,
+            allow_outbox=False,
             prompt="Write a concise handoff for a new session. Include progress, TODOs, decisions and artifact paths. Do not modify files or use tools.",
         )
         summary = route.adapter.run_headless(
@@ -80,13 +83,14 @@ def execute_session(
         handoff_usage = _delta(summary, followup, previous.usage_cumulative)
         if summary.error in {RunError.AUTH, RunError.QUOTA, RunError.SESSION_BUSY}:
             return with_phase_usage(summary, handoff_usage), None
-        content = summary.message or summary.stdout
+        content = summary.message or ("" if private_handoff else summary.stdout)
         if summary.exit_code == 0 and content.strip():
             handoff = content.strip()[-12000:]
-            directory.mkdir(parents=True, exist_ok=True)
-            (directory / "handoff.txt").write_text(
-                handoff, encoding="utf-8", errors="replace"
-            )
+            if not private_handoff:
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "handoff.txt").write_text(
+                    handoff, encoding="utf-8", errors="replace"
+                )
         if request.token_budget is not None and handoff_usage:
             budget = request.token_budget - sum(
                 getattr(handoff_usage, field.name) or 0 for field in fields(Usage)
@@ -142,7 +146,7 @@ def execute_session(
             time(),
             result.usage_cumulative,
             (previous.compactions if same and previous else 0) + result.compactions,
-            handoff if not result.session_id else None,
+            handoff if not result.session_id and not private_handoff else None,
         )
     elif previous and result.error != RunError.SESSION_BUSY:
         # A failed call can omit tokens. Its successor cannot measure a valid difference.

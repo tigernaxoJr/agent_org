@@ -16,6 +16,7 @@ capabilities:
     extra: [--skip-git-repo-check] # recorded exec help
     test: tests/test_live.py
   interactive: {cmd: [codex]}
+  headless_text_stream: {event: agent_message}
   prompt: {args: ['--', '{prompt}']}
   set_cwd: {args: [-C, '{cwd}']}
   model: {args: [--model, '{model}']}

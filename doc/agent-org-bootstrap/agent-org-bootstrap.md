@@ -20,7 +20,7 @@
 | Session | task 級重用、session lease、自動壓縮與輪替、fork | [session.md](session.md) |
 | CLI adapter | 規格只寫能力，具體指令只在 adapter；版本變更時跑契約測試，失效就降級 | [cli-adapters.md](cli-adapters.md) |
 | Provider | 登入交給 CLI、系統只記 profile；額度是觀察值；orchestrator 選等級，Runner 選實際模型 | [providers.md](providers.md) |
-| 狀態與 UI | 一組讀取 API 供 UI、`org status`、orchestrator 共用；UI 不存狀態 | [status-ui.md](status-ui.md) |
+| 狀態與 UI | 本機網頁提供首次使用引導、專案設定與 orchestrator 對話，並與其他入口共用看板資料 | [status-ui.md](status-ui.md) |
 | 知識檢索 | 任務歷史與教訓的檢索；開卡時查一次並寫進卡片；先全文、後向量 | [retrieval.md](retrieval.md) |
 
 ## Phase 1（MVP）

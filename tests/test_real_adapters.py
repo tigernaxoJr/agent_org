@@ -5,6 +5,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -23,14 +24,33 @@ def recorded(provider, name):
     return (FIXTURES / provider / name).read_text(encoding="utf-8")
 
 
+def test_capture_streams_before_the_process_exits_and_can_cancel(tmp_path):
+    received = Event()
+    lines = []
+
+    def on_stdout(line):
+        lines.append(line.strip())
+        received.set()
+
+    result = _process.capture(
+        [sys.executable, "-u", "-c", "import time; print('ready'); time.sleep(30)"],
+        tmp_path, dict(os.environ), 8, on_stdout=on_stdout, cancelled=received.is_set,
+    )
+    assert result.returncode == 130
+    assert lines == ["ready"] and result.stdout.strip() == "ready"
+
+
 @pytest.fixture
 def process(monkeypatch):
     calls = []
     outputs = []
 
-    def capture(argv, cwd, env, timeout):
+    def capture(argv, cwd, env, timeout, *, on_stdout=None, cancelled=None):
         calls.append((argv, cwd, env, timeout))
         code, stdout, stderr = outputs.pop(0) if outputs else (0, "", "")
+        if on_stdout:
+            for line in stdout.splitlines():
+                on_stdout(line)
         return subprocess.CompletedProcess(argv, code, stdout, stderr)
 
     monkeypatch.setattr(_process, "capture", capture)
@@ -90,6 +110,29 @@ def test_codex_command(process, tmp_path):
     )
     assert "--ignore-user-config" not in argv
     assert not any("dangerously" in part for part in argv)
+
+
+def test_headless_assistant_stream_contracts(process, tmp_path):
+    calls, outputs = process
+    updates = []
+    request = RunRequest("task", tmp_path, 5, on_text=updates.append)
+    outputs.append((0, recorded("codex", "edit.jsonl"), ""))
+    assert codex().run_headless(request).message == "Done"
+    assert updates == ["Done"]
+    updates.clear()
+    outputs.append((0, "\n".join(map(json.dumps, [
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {
+            "type": "input_json_delta", "partial_json": "private tool data",
+        }}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {
+            "type": "text_delta", "text": "Hello",
+        }}},
+        {"type": "result", "result": "Hello"},
+    ])), ""))
+    assert claude().run_headless(request).message == "Hello"
+    assert updates == ["Hello"]
+    assert "--include-partial-messages" in calls[-1][0]
+    assert Capability.HEADLESS_TEXT_STREAM not in agy().capabilities
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox workaround")

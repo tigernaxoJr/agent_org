@@ -1,12 +1,15 @@
 """Load Runner and target-project definitions."""
 
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 import yaml
+
+PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
 def read_yaml(path: Path) -> object:
@@ -55,6 +58,18 @@ class Project:
     keep_merged_worktree: bool = False
 
 
+def projects_file(root: Path, config_path: Path) -> Path:
+    beside_config = config_path.resolve().with_name("projects.yaml")
+    return beside_config if beside_config.is_file() else root / "runner" / "projects.yaml"
+
+
+def _project_command(values: dict[str, object], key: str) -> str:
+    value = values.get(key, "")
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError(f"{key} must be a command string")
+    return value.strip()
+
+
 def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Project]:
     data = _mapping(read_yaml(path), str(path))
     entries = data.get("projects")
@@ -76,12 +91,14 @@ def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Projec
             id=_text(fields, "id"),
             repo=_resolve(path, _text(fields, "repo")),
             default_branch=_text(fields, "default_branch"),
-            test=_text(fields, "test"),
-            lint=_text(fields, "lint"),
+            test=_project_command(fields, "test"),
+            lint=_project_command(fields, "lint"),
             auto_merge=auto_merge,
             keep_merged_branch=keep_branch,
             keep_merged_worktree=keep_worktree,
         )
+        if not PROJECT_ID.fullmatch(project.id):
+            raise ValueError("Invalid project id")
         if project.id in projects:
             raise ValueError(f"Duplicate project id: {project.id}")
         projects[project.id] = project

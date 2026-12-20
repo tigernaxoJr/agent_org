@@ -1,6 +1,6 @@
 """Provider-neutral Headless Runner interface and capability names."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -25,6 +25,7 @@ class Capability(StrEnum):
     MCP_STDIO = "mcp_stdio"
     WORKSPACE_WRITE_SANDBOX = "workspace_write_sandbox"
     SANDBOX_CLEANUP = "sandbox_cleanup"
+    HEADLESS_TEXT_STREAM = "headless_text_stream"
     READ_ONLY = "read_only"
 
 
@@ -54,6 +55,8 @@ class RunRequest:
     read_only: bool = False
     git_safe_dirs: tuple[Path, ...] = ()
     allow_outbox: bool = True
+    on_text: Callable[[str], None] | None = None
+    cancelled: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
