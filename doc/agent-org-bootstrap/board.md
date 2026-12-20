@@ -62,6 +62,8 @@ lesson:
 - 實際選到的 `provider`、`profile`、`model`、`model_tier`，以及當時的 CLI 版本（見 [providers.md](providers.md)）。
 - `session_id`、是否為 resume / fork。
 - 本次呼叫的 input tokens（拆成 cached / uncached）與 output tokens。CLI 只回報累計值時須記錄差值（見 [session.md](session.md#計量與工作目錄)）。
+- `explore_tokens`、`modify_tokens` 以第一次修改檔案為界，各含快取輸入、未快取輸入及輸出 token。可確認沒有修改的執行全計入探索。`first_edit_at` 是 UTC Unix 秒數，優先採用事件時間，事件沒附時間則用 adapter 觀察時間。`phase_split_method` 為 `exact`、`estimated` 或 `unavailable`，舊資料欄位留空。能力與估算方法見 [cli-adapters.md](cli-adapters.md#實測對照表)。
+- `/usage?group_by=phase` 回傳 `explore`、`modify` 與 `unavailable` 的用量群組。同一筆執行可同時納入探索與修改。用量頁的比例以可區分階段的 token 為分母。
 - 執行者自己做的檢索：`retrieval`（工具、查詢、回傳的 id、`index_version`，見 [retrieval.md](retrieval.md)）。
 - 獨立審查另記一筆 `phase: review`，執行者的紀錄是 `phase: execute`。審查 token 計入原卡及每日預算。審查使用全新 session，不讀取或寫入 session 重用表。
 - 自動合併的 `merged_sha` 記入執行 run 與完成轉換，卡片歷史 API 可讀取。合併失敗時，執行 run 和轉換會記錄失敗原因。

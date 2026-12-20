@@ -158,8 +158,8 @@ function runBlock(run, index, live) {
   if (run.submitted) flags.push(tag("已提交結果", "ok"));
   if (run.resumed) flags.push(tag("續接 session", "muted"));
   if (run.forked) flags.push(tag("分岔 session", "muted"));
-  const exploration = usageBreakdown(run.exploration_usage);
-  const modification = usageBreakdown(run.modification_usage);
+  const exploration = usageBreakdown(run.explore_tokens ?? run.exploration_usage);
+  const modification = usageBreakdown(run.modify_tokens ?? run.modification_usage);
   return h(
     "div",
     { class: "run" },

@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 class Capability(StrEnum):
@@ -62,6 +62,19 @@ class Usage:
     output_tokens: int | None = None
 
 
+type PhaseSplitMethod = Literal["exact", "estimated", "unavailable"]
+
+
+@dataclass(frozen=True)
+class PhaseSplit:
+    """Edit boundary and evidence available before session accounting."""
+
+    method: PhaseSplitMethod = "unavailable"
+    first_edit_at: float | None = None
+    before: Usage | None = None
+    fraction_before: float = 1.0
+
+
 @dataclass(frozen=True)
 class Quota:
     bucket: str
@@ -91,6 +104,7 @@ class RunResult:
     unknown_capabilities: tuple[Capability, ...] = ()
     retrieval: tuple[dict[str, Any], ...] = ()
     message: str | None = None
+    phase_split: PhaseSplit = PhaseSplit()
 
 
 class Adapter(Protocol):

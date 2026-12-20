@@ -8,11 +8,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
+from time import time
 from typing import Any, cast
 
 from agent_org.adapters import _process
+from agent_org.adapters._phases import claude_meter, codex_meter, with_phase_usage
 from agent_org.adapters.base import (
     Capability,
+    PhaseSplit,
     Quota,
     RunError,
     RunRequest,
@@ -341,7 +344,7 @@ class ManifestAdapter:
         return delta if delta != Usage() else None
 
     def _result(
-        self, request: RunRequest, completed: subprocess.CompletedProcess[str],
+        self, request: RunRequest, completed: subprocess.CompletedProcess[str], started_at: float,
     ) -> RunResult:
         rules = self._spec["usage_per_call"]
         records = _objects(completed.stdout, rules["format"])
@@ -395,9 +398,24 @@ class ManifestAdapter:
         usage = (
             None if cumulative else total
         ) if request.persistent_accounting else self._per_call_usage(request, session, total)
-        quota = rate_windows(records) or self._rollout_quota(request, session)
+        rollout = self._rollout_records(request, session)
+        quota = rate_windows(records) or rate_windows(rollout)
         unknown = () if failure or completed.returncode or total is not None else (Capability.USAGE_PER_CALL,)
-        return RunResult(
+        observed_at = time()
+
+        def parse_usage(raw: dict[str, Any]) -> Usage | None:
+            return _usage(raw, rules)
+
+        split = PhaseSplit()
+        if request.read_only:
+            split = PhaseSplit("exact")
+        elif self.provider == "codex" and total is not None:
+            split = codex_meter(records, rollout, parse_usage, started_at, observed_at)
+        elif self.provider == "claude":
+            split = claude_meter(records, parse_usage, observed_at)
+        if error is not None and split.first_edit_at is None and not request.read_only:
+            split = PhaseSplit()
+        result = RunResult(
             exit_code=completed.returncode or int(failure),
             stdout=completed.stdout, stderr=completed.stderr, usage=usage, error=error,
             session_id=session,
@@ -409,14 +427,17 @@ class ManifestAdapter:
             usage_cumulative=total if cumulative else None,
             compactions=compactions, quota=quota, unknown_capabilities=unknown,
             message=message,
+            phase_split=split,
         )
+        measured = total if cumulative and request.session_id is None else usage
+        return with_phase_usage(result, measured) if measured is not None else result
 
-    def _rollout_quota(self, request: RunRequest, session: str | None) -> tuple[Quota, ...]:
+    def _rollout_records(self, request: RunRequest, session: str | None) -> list[dict[str, Any]]:
         spec = self._spec.get("quota_snapshot")
         if not isinstance(spec, dict) or spec.get("source") != "rollout_token_count":
-            return ()
+            return []
         if not session or not re.fullmatch(r"[a-fA-F0-9-]{36}", session):
-            return ()
+            return []
         config = request.config_dir or Path(os.environ.get(self._spec["config_dir"]["env"], Path.home() / ".codex"))
         for path in (config / "sessions").rglob(f"*{session}.jsonl"):
             if path.is_symlink() or not path.resolve().is_relative_to(config.resolve()):
@@ -428,9 +449,8 @@ class ManifestAdapter:
                     raw = stream.read().decode("utf-8", errors="replace")
             except OSError:
                 continue
-            if quota := rate_windows(_objects(raw, "jsonl")):
-                return quota
-        return ()
+            return _objects(raw, "jsonl")
+        return []
 
     def _classify(self, text: str) -> RunError:
         for category, patterns in self._spec["error_signatures"].items():
@@ -444,6 +464,7 @@ class ManifestAdapter:
     ) -> RunResult:
         try:
             argv = self._headless_command(request, instructions or request.instructions, tools)
+            started_at = time()
             completed = _process.capture(
                 argv, request.cwd.resolve(), self._env(request.config_dir, request.git_safe_dirs),
                 request.timeout_seconds,
@@ -453,7 +474,7 @@ class ManifestAdapter:
                 exit_code=1, stderr=str(error), error=RunError.OTHER, model=request.model,
                 cli_version=self._cli_version,
             )
-        return self._result(request, completed)
+        return self._result(request, completed, started_at)
 
     def resume(
         self, request: RunRequest, session_id: str, *, instructions: str = "",

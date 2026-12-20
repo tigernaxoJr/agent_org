@@ -61,7 +61,7 @@
 ## M4：資料與量測
 
 - [x] 卡片與審查結果的結構化欄位（`project`、`labels`、`outcome`、`rejections`、`lesson`）
-- [ ] run log 完整欄位（cached / uncached tokens、探索階段與修改階段）（cached/uncached 已記錄；探索與修改階段尚未區分）
+- [x] run log 完整欄位（cached / uncached tokens、探索階段與修改階段）
 - [x] 讀取 API 補齊（`card_history`、`usage`）
 
 ## 留到 Phase 2

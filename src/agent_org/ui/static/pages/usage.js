@@ -1,4 +1,4 @@
-// 用量：依職位、provider、日期統計 token 與快取命中率。
+// 用量：依日期、職位、provider、階段統計 token 與快取命中率。
 
 import { get } from "../lib/api.js";
 import { cls, empty, h } from "../lib/dom.js";
@@ -9,7 +9,9 @@ const GROUPS = [
   ["date", "日期"],
   ["role", "職位"],
   ["provider", "Provider"],
+  ["phase", "階段"],
 ];
+const PHASE_NAMES = { explore: "探索", modify: "修改", unavailable: "無法區分" };
 const RANGES = [
   ["7", "7 天"],
   ["30", "30 天"],
@@ -174,7 +176,7 @@ export default {
     const since = sinceDay(range);
     const params = new URLSearchParams({ group_by: group });
     if (since) params.set("since", since);
-    if (group === "date" && TIME_ZONE) params.set("tz", TIME_ZONE);
+    if (["date", "phase"].includes(group) && TIME_ZONE) params.set("tz", TIME_ZONE);
     let data;
     try {
       data = await get(`/usage?${params}`);
@@ -199,7 +201,9 @@ export default {
     drawControls();
     root.append(pageHead("用量", "token 用量與快取命中率。快取命中率 = 快取輸入 ÷（快取輸入 + 未快取輸入）。"), controls, body);
     const update = (data) => {
-      const rows = data.rows ?? [];
+      const byPhase = data.group_by === "phase";
+      const raw = data.rows ?? [];
+      const rows = byPhase ? raw.map((row) => ({ ...row, group: PHASE_NAMES[row.group] ?? row.group })) : raw;
       const rangeText = RANGES.find(([k]) => k === data.range)?.[1];
       if (!rows.length) {
         body.replaceChildren(h("div", { class: "panel" }, empty("usage", data.range === "all" ? "還沒有已記錄用量的執行" : `最近 ${rangeText}沒有已記錄用量的執行`, "Runner 記錄每次執行的 token 用量後，這裡會出現統計。")));
@@ -212,6 +216,17 @@ export default {
       }
       const input = (totals.cached_input_tokens ?? 0) + (totals.uncached_input_tokens ?? 0);
       const groupName = GROUPS.find(([k]) => k === data.group_by)?.[1] ?? "";
+      const chartRows = ["explore", "modify"].map((phase) => ({
+        ...(raw.find((row) => row.group === phase) ?? {
+          runs: 0, cached_input_tokens: 0, uncached_input_tokens: 0, output_tokens: 0,
+        }),
+        group: PHASE_NAMES[phase],
+      }));
+      const classified = chartRows.reduce((sum, row) => sum + (totalTokens(row) ?? 0), 0);
+      const phaseRows = chartRows.map((row) => ({
+        ...row,
+        group: classified ? `${row.group} ${pct((totalTokens(row) ?? 0) / classified, 1)}` : row.group,
+      }));
       body.replaceChildren(
         h(
           "div",
@@ -220,9 +235,12 @@ export default {
           stat("輸入", compact(input), `其中快取 ${compact(totals.cached_input_tokens)}`),
           stat("輸出", compact(totals.output_tokens)),
           stat("快取命中率", pct(cacheRate(totals), 1), "全部輸入加權"),
-          stat("執行次數", num(totals.runs)),
+          byPhase ? null : stat("執行次數", num(totals.runs)),
         ),
-        section(`依${groupName}`, legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
+        byPhase
+          ? section("探索／修改比例", "依可區分的 token 計算，含估算值。", legend(),
+              h("div", { class: "panel pad chart-panel" }, classified ? barList(phaseRows) : h("p", { class: "muted" }, "這段期間沒有可區分階段的用量。")))
+          : section(`依${groupName}`, legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
         section("明細", rangeText === "全部" ? "全部期間" : `最近 ${rangeText}`, table(rows, data.group_by)),
       );
     };

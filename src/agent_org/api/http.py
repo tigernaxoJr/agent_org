@@ -87,7 +87,8 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
             row,
             "run_id card_id role_id role_version claimed_at recorded_at profile provider model model_tier "
             "cli_version exit_code resumed forked cached_input_tokens uncached_input_tokens output_tokens "
-            "error_kind exploration_usage modification_usage phase merged_sha",
+            "error_kind exploration_usage modification_usage phase merged_sha "
+            "explore_tokens modify_tokens first_edit_at phase_split_method",
         ),
         "submitted": row["submission"] is not None,
         "retrieval_count": len(row["retrieval"]),
@@ -228,12 +229,12 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
         group = args.get("group_by", ["date"])[0]
-        zone = args.get("tz", [None])[0] if group == "date" else None
+        zone = args.get("tz", [None])[0] if group in ("date", "phase") else None
         try:
             tz = ZoneInfo(zone) if zone is not None else None
         except ZoneInfoNotFoundError as error:
             raise ValueError("Unknown IANA time zone") from error
-        since = _since(args.get("since", ["0"])[0], tz if group == "date" else UTC)
+        since = _since(args.get("since", ["0"])[0], tz if group in ("date", "phase") else UTC)
         rows = api.usage(store, cast(api.UsageGroup, group), since, tz=tz)
         return 200, {
             "group_by": group,

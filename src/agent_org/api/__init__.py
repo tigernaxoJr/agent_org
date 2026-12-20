@@ -177,8 +177,8 @@ def capacity_summary(runtime_root: Path, *, root: Path | None = None) -> str:
     return " | ".join(parts) or "unknown"
 
 
-type UsageGroup = Literal["role", "provider", "date"]
-USAGE_GROUPS = ("role", "provider", "date")
+type UsageGroup = Literal["role", "provider", "date", "phase"]
+USAGE_GROUPS = ("role", "provider", "date", "phase")
 TOKEN_FIELDS = ("cached_input_tokens", "uncached_input_tokens", "output_tokens")
 
 
@@ -190,9 +190,17 @@ def usage(
     tz: tzinfo | None = None,
 ) -> list[dict[str, Any]]:
     if group_by not in USAGE_GROUPS:
-        raise ValueError("group_by must be role, provider or date")
+        raise ValueError("group_by must be role, provider, date or phase")
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for run in store.measured_runs(since):
+        if group_by == "phase":
+            if run["explore_tokens"] is None and run["modify_tokens"] is None:
+                grouped["unavailable"].append(run)
+            if run["explore_tokens"] is not None:
+                grouped["explore"].append(run["explore_tokens"])
+            if run["modify_tokens"] is not None and run["first_edit_at"] is not None:
+                grouped["modify"].append(run["modify_tokens"])
+            continue
         if group_by == "date":
             key = datetime.fromtimestamp(run["claimed_at"], tz).date().isoformat()
         else:

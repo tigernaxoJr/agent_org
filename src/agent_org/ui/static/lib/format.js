@@ -109,8 +109,9 @@ export function relative(ts, now = Date.now() / 1000) {
   if (abs < 45) return delta < 0 ? "剛剛" : "即將";
   if (abs < 3600) text = `${Math.round(abs / 60)} 分鐘`;
   else if (abs < 86400) {
-    const hr = Math.floor(abs / 3600);
-    const m = Math.round((abs % 3600) / 60);
+    const totalMinutes = Math.round(abs / 60);
+    const hr = Math.floor(totalMinutes / 60);
+    const m = totalMinutes % 60;
     text = m && hr < 10 ? `${hr} 小時 ${m} 分` : `${hr} 小時`;
   } else text = `${Math.round(abs / 86400)} 天`;
   return delta < 0 ? `${text}前` : `${text}後`;

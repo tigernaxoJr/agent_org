@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,54 @@ def test_codex_command(process, tmp_path):
     )
     assert "--ignore-user-config" not in argv
     assert not any("dangerously" in part for part in argv)
+
+
+@pytest.mark.parametrize("use_rollout", [False, True])
+def test_codex_first_edit_and_phase_usage(process, tmp_path, monkeypatch, use_rollout):
+    _, outputs = process
+    outputs.append((0, recorded("codex", "edit.jsonl"), ""))
+    start = datetime(2026, 12, 20, 10, tzinfo=UTC).timestamp()
+    monkeypatch.setattr("agent_org.adapters._manifest.time", lambda: start)
+    if use_rollout:
+        sessions = tmp_path / "sessions"
+        sessions.mkdir()
+        (sessions / "rollout-00000000-0000-4000-8000-000000000001.jsonl").write_text(
+            recorded("codex", "edit-rollout.jsonl"), encoding="utf-8"
+        )
+    result = codex().run_headless(RunRequest("task", tmp_path, 5, config_dir=tmp_path))
+    assert result.phase_split.method == "estimated"
+    assert result.phase_split.first_edit_at == start + 2
+    assert result.exploration_usage == (Usage(9, 21, 5) if use_rollout else Usage(10, 30, 8))
+    assert result.modification_usage == (Usage(21, 69, 19) if use_rollout else Usage(20, 60, 16))
+
+
+def test_claude_first_edit_uses_unique_assistant_messages(process, tmp_path):
+    _, outputs = process
+    outputs.append((0, recorded("claude", "edit.jsonl"), ""))
+    result = claude().run_headless(RunRequest("task", tmp_path, 5))
+    assert result.phase_split.method == "estimated"
+    assert result.phase_split.first_edit_at == datetime(2026, 12, 20, 10, 0, 2, tzinfo=UTC).timestamp()
+    assert result.exploration_usage == Usage(14, 20, 12)
+    assert result.modification_usage == Usage(6, 3, 5)
+
+
+@pytest.mark.parametrize(
+    ("factory", "provider", "fixture", "read_only", "method"),
+    [
+        (codex, "codex", "seed.jsonl", False, "exact"),
+        (claude, "claude", "seed.jsonl", False, "exact"),
+        (agy, "agy", "seed.json", True, "exact"),
+        (agy, "agy", "seed.json", False, "unavailable"),
+    ],
+)
+def test_no_edit_or_unobservable_edits(process, tmp_path, factory, provider, fixture, read_only, method):
+    _, outputs = process
+    outputs.append((0, recorded(provider, fixture), ""))
+    result = factory().run_headless(RunRequest("task", tmp_path, 5, read_only=read_only))
+    assert result.phase_split.method == method
+    assert result.phase_split.first_edit_at is None
+    assert result.exploration_usage == (result.usage if method == "exact" else None)
+    assert result.modification_usage == (Usage(0, 0, 0) if method == "exact" else None)
 
 
 def test_codex_keeps_shell_under_scope_with_destructive_deny(process, tmp_path):

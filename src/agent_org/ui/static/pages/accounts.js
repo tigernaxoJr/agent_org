@@ -109,7 +109,7 @@ function loginControl(provider, profile, authStatus) {
   return root;
 }
 
-function profileCard(provider, profile, buckets, now, keep) {
+function profileCard(provider, profile, buckets, active, now, keep) {
   const tiers = profile.tiers && typeof profile.tiers === "object" ? Object.entries(profile.tiers) : [];
   return h(
     "div",
@@ -118,7 +118,10 @@ function profileCard(provider, profile, buckets, now, keep) {
       "div",
       { class: "profile-head" },
       h("div", { class: "profile-name" }, icon("key", 15), h("span", null, profile.profile ?? "—")),
-      tag(label(AUTH_LABEL, profile.auth_status), AUTH_TONE[profile.auth_status] ?? "muted"),
+      h("div", { class: "profile-badges" },
+        active ? tag(active === 1 ? "使用中" : `使用中 · ${active} 個 run`, "info") : null,
+        tag(label(AUTH_LABEL, profile.auth_status), AUTH_TONE[profile.auth_status] ?? "muted"),
+      ),
     ),
     h(
       "div",
@@ -198,7 +201,10 @@ function capabilityList(adapters, provider, openSet) {
 
 export default {
   title: () => "帳號與額度",
-  load: () => get("/providers"),
+  async load() {
+    const [data, board] = await Promise.all([get("/providers"), get("/board")]);
+    return { ...data, activeRuns: board.active_runs ?? [] };
+  },
   mount(root) {
     const body = h("div", { class: "page-body" });
     const openSet = new Set();
@@ -209,7 +215,8 @@ export default {
       const profiles = data.profiles ?? [];
       const buckets = data.buckets ?? [];
       const adapters = data.adapters ?? [];
-      const providers = [...new Set([...profiles, ...buckets, ...adapters].map((row) => row.provider).filter(Boolean))].sort();
+      const activeRuns = (data.activeRuns ?? []).filter((run) => run.state === "claimed" || (run.state === "in_review" && run.phase === "review"));
+      const providers = [...new Set([...profiles, ...buckets, ...adapters, ...activeRuns].map((row) => row.provider).filter(Boolean))].sort();
       if (!providers.length) {
         body.replaceChildren(h("div", { class: "panel" }, empty("key", "還沒有任何帳號資料", "用 org login <provider> 登入；Runner 啟動後會探測 CLI 版本與額度。")));
         return;
@@ -231,12 +238,18 @@ export default {
           { class: "providers" },
           ...providers.map((provider) => {
             const mine = adapters.filter((a) => a.provider === provider);
-            const accounts = profiles.filter((p) => p.provider === provider);
-            const orphan = buckets.filter((b) => b.provider === provider && !accounts.some((p) => p.profile === b.profile));
-            const cards = [
-              ...accounts.map((p) => profileCard(provider, p, buckets.filter((b) => b.provider === provider && b.profile === p.profile), now, keep)),
-              ...[...new Set(orphan.map((b) => b.profile))].map((name) => profileCard(provider, { profile: name, auth_status: "unknown" }, orphan.filter((b) => b.profile === name), now, keep)),
-            ];
+            const accounts = new Map(profiles.filter((p) => p.provider === provider).map((p) => [p.profile, p]));
+            const quota = buckets.filter((b) => b.provider === provider);
+            const runs = activeRuns.filter((run) => run.provider === provider).map((run) => run.profile ?? "default");
+            const names = [...new Set([...accounts.keys(), ...quota.map((b) => b.profile), ...runs])].sort();
+            const cards = names.map((name) => profileCard(
+              provider,
+              accounts.get(name) ?? { profile: name, auth_status: "unknown" },
+              quota.filter((b) => b.profile === name),
+              runs.filter((profile) => profile === name).length,
+              now,
+              keep,
+            ));
             return h(
               "section",
               { class: "panel provider" },

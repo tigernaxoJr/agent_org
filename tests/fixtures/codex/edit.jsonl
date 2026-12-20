@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"reason","type":"reasoning","text":"Locate relevant code"}}
+{"type":"item.started","timestamp":"2026-12-20T10:00:02Z","item":{"id":"patch","type":"file_change","changes":[{"path":"example.py","kind":"update"}]}}
+{"type":"item.completed","item":{"id":"patch","type":"file_change","changes":[{"path":"example.py","kind":"update"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"Done"}}
+{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":30,"output_tokens":24}}

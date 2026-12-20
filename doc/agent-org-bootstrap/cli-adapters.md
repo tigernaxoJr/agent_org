@@ -84,6 +84,7 @@ capabilities:
 | `concurrent_writer_guard` | 拒絕第二個寫入者：`already has an active writer`，exit 1（實測） | **沒有保護**：兩個都成功，歷史分岔、一支靜默遺失（實測） | ? |
 | `auto_compact_threshold` | `-c model_auto_compact_token_limit=<N>`；`codex exec` 中 `/compact` 無效（既有使用經驗，本專案未實測） | `--autocompact <tokens>`，至少 100k（help） | 執行檔內有 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（?） |
 | `usage_per_call` | `turn.completed` 的 usage 是 thread 累計值，要取差值；fork 的子 thread 從母 thread 當下的累計值起算（實測）。rollout 的 `last_token_usage` 是單次值（實測，resume 情境 ?） | `result.usage`（實測） | `-p --output-format json` 的 `usage`（實測） |
+| 探索／修改階段 | `file_change` 辨識修改；有本輪 rollout 與 `apply_patch` 時優先使用界線前的 `last_token_usage`，其餘以已完成項目的序位分攤。累計總量與 rollout 單次值來源為實測，階段分攤為推論及 fixture 驗證（`estimated`） | 以 `stream-json` 的 `Write`／`Edit` 等工具呼叫定位，優先採用界線前去重後的 assistant 訊息用量，其餘以訊息序位分攤。最終 `result.usage` 來源為實測，階段分攤為推論及 fixture 驗證（`estimated`） | 實測的 JSON 僅提供總用量，沒有可定位修改的工具事件，寫入模式為 `unavailable`。明確唯讀的執行可把已知用量全計入探索（`exact`，依實測的 plan 模式推論） |
 | `quota_snapshot` | 標準輸出沒有；讀 `<CODEX_HOME>/sessions/**/*<thread_id>.jsonl` 最後一個 `token_count` 的 `rate_limits`（實測） | 只有 `stream-json` 的 `rate_limit_event`；`json` 輸出沒有（實測） | `agy usage --json`，不呼叫模型（實測） |
 | `auth_status` | `codex login status`：已登入 exit 0，未登入 exit 1（實測） | `claude auth status --json`：未登入 exit 1；輸出含 email，只取必要欄位（實測） | `agy login --status`：已登入 exit 0（實測），未登入 exit 1（help） |
 | `login` | `codex login`（`--device-auth`）（help） | `claude auth login`（help） | `agy login`（`--no-browser`）（help） |
@@ -100,6 +101,7 @@ capabilities:
 
 其他已知陷阱：
 
+- 階段量測以可辨識的檔案修改事件為界。若只有可能寫檔的 shell 或外部工具事件，且輸出無法確認是否有修改，階段標為 `unavailable`。
 - claude `--allowedTools` 會把後面的位置參數當成工具清單，prompt 要放在 `--` 之後（實測）。
 - claude 無頭執行會跑使用者層級的 hooks（實測）；`--setting-sources ""` 可排除，hook 事件 4 → 0（實測，2.1.353，2026-12-20）。
 - codex 會讀 cwd 的 `AGENTS.md`（非 git 目錄也會，`codex debug prompt-input` 實測，0.179.0，2026-12-20）；從 git 根目錄往下的行為 ?。

@@ -51,6 +51,14 @@ class RunLog:
     exploration_usage: dict[str, int | None] | None = None
     modification_usage: dict[str, int | None] | None = None
     read_only: bool = False
+    explore_tokens: dict[str, int | None] | None = None
+    modify_tokens: dict[str, int | None] | None = None
+    first_edit_at: float | None = None
+    phase_split_method: Literal["exact", "estimated", "unavailable"] | None = None
+
+
+_PHASE_TOKEN_COLUMNS = ("explore_tokens", "modify_tokens")
+_USAGE_JSON_COLUMNS = ("exploration_usage", "modification_usage", *_PHASE_TOKEN_COLUMNS)
 
 
 class Board:
@@ -99,6 +107,10 @@ class Board:
                     "error_kind": "TEXT",
                     "exploration_usage": "TEXT",
                     "modification_usage": "TEXT",
+                    "explore_tokens": "TEXT",
+                    "modify_tokens": "TEXT",
+                    "first_edit_at": "REAL",
+                    "phase_split_method": "TEXT CHECK (phase_split_method IN ('exact', 'estimated', 'unavailable'))",
                     "read_only": "INTEGER NOT NULL DEFAULT 0",
                     "phase": "TEXT NOT NULL DEFAULT 'execute' CHECK (phase IN ('execute', 'review'))",
                     "review_of": "TEXT REFERENCES runs(run_id)",
@@ -723,7 +735,7 @@ class Board:
         fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
         if review_result is not None:
             fields["review_result"] = json.dumps(review_result, ensure_ascii=False)
-        for field in ("exploration_usage", "modification_usage"):
+        for field in _USAGE_JSON_COLUMNS:
             if fields[field] is not None:
                 fields[field] = json.dumps(fields[field])
         with self._write() as db:
@@ -824,7 +836,7 @@ class Board:
             else None,
             **{
                 field: json.loads(row[field]) if row[field] else None
-                for field in ("exploration_usage", "modification_usage")
+                for field in _USAGE_JSON_COLUMNS
             },
         }
 
@@ -872,10 +884,17 @@ class Board:
     def measured_runs(self, since: float) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
             return [
-                dict(row)
+                {
+                    **dict(row),
+                    **{
+                        field: json.loads(row[field]) if row[field] else None
+                        for field in _PHASE_TOKEN_COLUMNS
+                    },
+                }
                 for row in db.execute(
                     """SELECT role_id, provider, claimed_at, cached_input_tokens,
-                          uncached_input_tokens, output_tokens FROM runs
+                          uncached_input_tokens, output_tokens, explore_tokens,
+                          modify_tokens, first_edit_at FROM runs
                    WHERE claimed_at >= ? AND recorded_at IS NOT NULL""",
                     (since,),
                 )

@@ -241,7 +241,7 @@ def _chat(
         raise ValueError(f"Adapter unavailable for interactive use: {provider}")
     caps = adapter.capabilities
     if adapter.provider == provider:
-        router = ProviderRouter(root, load_config(config_path), registry)
+        router = ProviderRouter(root, load_config(config_path), registry, store=store)
         router.refresh()
         version, caps = router.enabled.get(provider, (None, frozenset()))
         if version is None or (

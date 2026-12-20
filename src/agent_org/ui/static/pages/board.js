@@ -103,6 +103,7 @@ function cardItem(card, run) {
   const badges = [];
   if (card.review_skipped) badges.push(tag("未審查", "muted"));
   if (card.kind === "role_request") badges.push(tag("職位申請", "info"));
+  if (card.kind === "human_action") badges.push(tag("需要人類", "warn"));
   if (card.rejection_count) badges.push(tag(`打回 ${card.rejection_count}`, "warn", `已被驗收打回 ${card.rejection_count} 次`));
   else if (card.retry_count) badges.push(tag(`重試 ${card.retry_count}`, "warn"));
   if (card.dispatch_hold) badges.push(tag(label(HOLD_LABEL, card.dispatch_hold), "warn", "token 預算不足，暫不派工"));

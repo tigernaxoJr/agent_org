@@ -10,15 +10,15 @@ import pytest
 import yaml
 
 from agent_org import api
-from agent_org.adapters.base import Capability, Quota, Usage
+from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.observations import grouped_windows, rate_windows
 from agent_org.adapters.registry import AdapterRegistry
-from agent_org.api.http import server
+from agent_org.api.http import _response, server
 from agent_org.board import Board, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
-from agent_org.runner.providers import ProviderRouter
+from agent_org.runner.providers import ProviderRouter, login
 from agent_org.state import RuntimeState, Session, SessionKey
 
 
@@ -92,6 +92,7 @@ class ProfileAdapter(FakeAdapter):
     def __init__(self):
         super().__init__([])
         self.login_dir = None
+        self.expired_dir = None
         self.manifest = {"verified_with": "codex-cli 1.2.3"}
         self.installed = "codex-cli 1.2.3"
 
@@ -103,7 +104,7 @@ class ProfileAdapter(FakeAdapter):
         return 0
 
     def auth_status(self, *, config_dir=None):
-        return True
+        return self.expired_dir is None or config_dir != self.expired_dir
 
     def offline_contract(self):
         return {Capability.RUN_HEADLESS, Capability.SET_CWD}
@@ -147,7 +148,8 @@ def test_profile_login_version_downgrade_and_capacity_routing(
         "tiers: [high, medium, low]\nproviders: {codex: {tiers: {medium: {model: fixed}}}}\n",
         encoding="utf-8",
     )
-    router = ProviderRouter(root, RunnerConfig(runtime, limits), registry)
+    store = Board(runtime / "board.db")
+    router = ProviderRouter(root, RunnerConfig(runtime, limits), registry, store=store)
     router.refresh()
     role = {
         "id": card["role_id"],
@@ -176,14 +178,34 @@ def test_profile_login_version_downgrade_and_capacity_routing(
     state.finish(
         key, "owner", update=Session("history", str(tmp_path), time(), None, 0, None)
     )
-    assert router.select(role, card, tmp_path)[0].profile == "backup"
+    backup, _ = router.select(role, card, tmp_path)
+    assert backup.profile == "backup"
+    assert backup.session_key == key
+    assert backup.config_dir == adapter.login_dir
     reset = time() + 3600
-    state.quota("codex", "backup", (Quota("7d", 0, reset),), source="probe", low_at=0.2)
+    router.observe(
+        backup,
+        "quota-run",
+        RunResult(1, error=RunError.QUOTA, quota=(Quota("5h", 0, reset),)),
+        retry_at=reset,
+    )
     assert router.select(role, card, tmp_path)[0].profile == "default"
+    assert {
+        row["profile"]: row["remaining"] for row in api.providers(runtime)["buckets"]
+    } == {"backup": 0, "default": 0.7}
     state.quota(
         "codex", "default", (Quota("5h", 0, reset + 20),), source="probe", low_at=0.2
     )
     assert router.select(role, card, tmp_path) == (None, reset)
+    router.observe(backup, "auth-run", RunResult(1, error=RunError.AUTH), retry_at=reset)
+    adapter.expired_dir = backup.config_dir
+    router.refresh()
+    assert {
+        row["profile"]: row["auth_status"] for row in state.accounts("codex")
+    } == {"backup": "expired", "default": "ok"}
+    [request] = store.list(state="queued")
+    assert request["kind"] == "human_action"
+    assert request["title"] == "需要人類：重新登入 codex/backup"
     adapter.installed = "codex-cli 2.0.0"
     router.refresh()
     assert Capability.RUN_HEADLESS in router.enabled["codex"][1]
@@ -193,6 +215,38 @@ def test_profile_login_version_downgrade_and_capacity_routing(
     }
     assert report["version"] == "changed"
     assert report["resume"] == "unknown"
+
+
+def test_expired_profile_from_probe_creates_one_login_card(tmp_path):
+    runtime = tmp_path / "runtime"
+    adapter = ProfileAdapter()
+    adapter.expired_dir = runtime / "profiles" / "codex" / "backup"
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: adapter)
+    store = Board(runtime / "board.db")
+    router = ProviderRouter(
+        tmp_path, RunnerConfig(runtime, Limits(1000, 1000, 1)), registry, store=store
+    )
+    router.state.auth("codex", "backup", adapter.expired_dir, True)
+    router.refresh()
+    router.refresh()
+    [request] = store.list(state="queued")
+    assert request["title"] == "需要人類：重新登入 codex/backup"
+
+
+def test_login_rejects_named_profile_without_config_dir(tmp_path):
+    adapter = ProfileAdapter()
+    adapter.capabilities = adapter.capabilities - {Capability.CONFIG_DIR}
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: adapter)
+    with pytest.raises(ValueError, match="only the default profile"):
+        login(tmp_path, registry, "codex", "backup")
+    assert not (tmp_path / "profiles").exists()
+    assert login(tmp_path, registry, "codex", "default")
+    assert adapter.login_dir is None
+    assert [row["profile"] for row in RuntimeState(tmp_path).accounts("codex")] == [
+        "default"
+    ]
 
 
 def test_observed_quota_formats():
@@ -237,6 +291,41 @@ def test_observed_quota_formats():
             }
         ]
     ) == (Quota("gemini-weekly", 0, cutoff),)
+
+
+def test_usage_groups_measured_phases_and_keeps_legacy_usage(tmp_path, card):
+    board = Board(tmp_path / "board.db")
+    explore = {"cached_input_tokens": 5, "uncached_input_tokens": 7, "output_tokens": 1}
+    modify = {"cached_input_tokens": 10, "uncached_input_tokens": 13, "output_tokens": 2}
+    zero = dict.fromkeys(explore, 0)
+    cases = [
+        ("A", RunLog(
+            cached_input_tokens=15, uncached_input_tokens=20, output_tokens=3,
+            explore_tokens=explore, modify_tokens=modify,
+            first_edit_at=time(), phase_split_method="estimated",
+        )),
+        ("B", RunLog(
+            **explore, explore_tokens=explore, modify_tokens=zero, phase_split_method="exact",
+        )),
+        ("C", RunLog(**explore)),
+    ]
+    for suffix, log in cases:
+        card_id = f"{card['id']}{suffix}"
+        board.create_card({**card, "id": card_id})
+        claimed = board.claim(card_id, lease_seconds=60)
+        board.record_run(claimed["run_id"], log)
+    status, payload = _response(board, tmp_path, "/usage?group_by=phase&tz=Asia%2FTaipei")
+    assert status == 200 and payload["group_by"] == "phase"
+    rows = {row["group"]: row for row in payload["rows"]}
+    assert {name: (row["runs"], row["output_tokens"]) for name, row in rows.items()} == {
+        "explore": (2, 2), "modify": (1, 2), "unavailable": (1, 1),
+    }
+    assert rows["explore"]["cache_hit_rate"] == 10 / 24
+    assert api.usage(board, "provider")[0]["uncached_input_tokens"] == 34
+    status, history = _response(board, tmp_path, f"/card_history/{card['id']}A")
+    assert status == 200 and history["runs"][0]["modify_tokens"] == modify
+    assert history["runs"][0]["phase_split_method"] == "estimated"
+    assert board.runs_for_card(f"{card['id']}C")[0]["phase_split_method"] is None
 
 
 def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):

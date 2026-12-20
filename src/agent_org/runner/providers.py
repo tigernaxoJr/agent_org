@@ -1,6 +1,7 @@
 """Provider profile controls, version checks and capacity-aware task routing."""
 
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -10,7 +11,7 @@ from typing import Any
 
 from agent_org.adapters.base import Adapter, Capability, Quota, RunError, RunResult
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
-from agent_org.board import Card
+from agent_org.board import Board, Card
 from agent_org.config import RunnerConfig, read_yaml
 from agent_org.runner.worktree import safe_component
 from agent_org.state import (
@@ -165,10 +166,16 @@ def capacity_windows(
 
 class ProviderRouter:
     def __init__(
-        self, root: Path, config: RunnerConfig, registry: AdapterRegistry
+        self,
+        root: Path,
+        config: RunnerConfig,
+        registry: AdapterRegistry,
+        *,
+        store: Board | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
+        self.store = store
         self.state = RuntimeState(config.runtime_root)
         self.models = load_models(root / "runner" / "providers.yaml")
         self.enabled: dict[str, tuple[str | None, frozenset[Capability]]] = {}
@@ -235,8 +242,12 @@ class ProviderRouter:
                     self.state.adapter_report(
                         provider, version, verified, {"auth_status": "unknown"}
                     )
-                if status is not None or account.get("auth_status") != "expired":
+                if status is None and account.get("auth_status") == "expired":
+                    self._request_login(provider, profile)
+                else:
                     self.state.auth(provider, profile, directory, status)
+                    if status is False:
+                        self._request_login(provider, profile)
             elif profile == "default" and "auth_status" not in account:
                 self.state.auth(provider, profile, directory, None)
             if Capability.QUOTA_SNAPSHOT in capabilities:
@@ -421,12 +432,36 @@ class ProviderRouter:
             return min(available, key=lambda pair: pair[0])[1], None
         return None, min(blocked_until, default=None)
 
+    def _request_login(self, provider: str, profile: str) -> None:
+        if self.store is None:
+            return
+        card_id = f"provider-login-{provider}-{profile}"
+        card: Card = {
+            "id": card_id,
+            "title": f"需要人類：重新登入 {provider}/{profile}",
+            "description": f"請從帳號頁重新登入，或執行 `org login {provider} --profile {profile}`。",
+            "acceptance": [f"{provider}/{profile} 的登入狀態恢復為 ok。"],
+            "kind": "human_action",
+            "project": "agent-org",
+            "role_id": "orchestrator",
+            "scope": {"paths": []},
+            "labels": ["needs-human", "provider-auth"],
+            "context": {"related_cards": [], "lessons": []},
+        }
+        try:
+            if self.store.get(card_id) is None:
+                self.store.create_card(card)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise
+
     def observe(
         self, route: Route, run_id: str, result: RunResult, *, retry_at: float
     ) -> None:
         provider = route.adapter.provider
         if result.error == RunError.AUTH:
             self.state.auth(provider, route.profile, route.config_dir, False)
+            self._request_login(provider, route.profile)
         observations = result.quota
         if result.error == RunError.QUOTA and not any(
             value.exhausted or value.remaining == 0 for value in observations

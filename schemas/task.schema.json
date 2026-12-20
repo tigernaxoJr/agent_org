@@ -12,7 +12,7 @@
     "title": {"$ref": "#/$defs/text"},
     "description": {"$ref": "#/$defs/text"},
     "acceptance": {"$ref": "#/$defs/textList"},
-    "kind": {"enum": ["task", "role_request"]},
+    "kind": {"enum": ["task", "role_request", "human_action"]},
     "project": {"$ref": "#/$defs/text"},
     "role_id": {"$ref": "#/$defs/text"},
     "lane_id": {"$ref": "#/$defs/text"},

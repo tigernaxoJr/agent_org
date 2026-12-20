@@ -38,11 +38,11 @@
 
 ## P5：多 profile
 
-- [ ] 同一 provider 多個 profile 的路由與 UI 顯示（確認 Phase 1 實作缺口後補齊）
+- [x] 同一 provider 多個 profile 的路由與 UI 顯示（確認 Phase 1 實作缺口後補齊）
 
 ## P6：探索／修改階段量測
 
-- [ ] run log 依「第一次修改之前／之後」分開記錄 token（探索階段、修改階段），讀取 API 與用量頁可依階段統計
+- [x] run log 依「第一次修改之前／之後」分開記錄 token（探索階段、修改階段），讀取 API 與用量頁可依階段統計
 
 ## 執行方式
 

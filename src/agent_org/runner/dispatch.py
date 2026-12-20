@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep, time
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from jsonschema import ValidationError
 from yaml import YAMLError
@@ -18,6 +18,7 @@ from yaml import YAMLError
 from agent_org import api
 from agent_org.adapters.base import (
     Capability,
+    PhaseSplitMethod,
     RunError,
     RunRequest,
     RunResult,
@@ -59,6 +60,30 @@ CHECK_TIMEOUT = 600
 ISOLATION = frozenset({Capability.WORKSPACE_WRITE_SANDBOX, Capability.MCP_STDIO})
 
 
+class _PhaseLog(TypedDict):
+    explore_tokens: dict[str, int | None] | None
+    modify_tokens: dict[str, int | None] | None
+    first_edit_at: float | None
+    phase_split_method: PhaseSplitMethod
+    exploration_usage: dict[str, int | None] | None
+    modification_usage: dict[str, int | None] | None
+
+
+def _phase_log(result: RunResult) -> _PhaseLog:
+    split = result.phase_split
+    measured = split.method != "unavailable" and result.exploration_usage is not None
+    explore = asdict(result.exploration_usage) if result.exploration_usage else None
+    modify = asdict(result.modification_usage) if result.modification_usage else None
+    return {
+        "explore_tokens": explore if measured else None,
+        "modify_tokens": modify if measured else None,
+        "first_edit_at": split.first_edit_at,
+        "phase_split_method": split.method if measured else "unavailable",
+        "exploration_usage": None if measured else explore,
+        "modification_usage": None if measured else modify,
+    }
+
+
 def _summary(text: str) -> str:
     return " ".join(text[-4000:].split())[-1000:]
 
@@ -91,7 +116,7 @@ class Runner:
         self._concurrency_error: str | None = None
         self.store = Board.from_config(config)
         self.index = KnowledgeIndex(config.runtime_root)
-        self.router = ProviderRouter(self.root, config, registry)
+        self.router = ProviderRouter(self.root, config, registry, store=self.store)
         # A projects.yaml beside an alternate --config lets deployments keep
         # their own (private) project paths outside the org repo.
         beside_config = self.config_path.parent / "projects.yaml"
@@ -594,12 +619,7 @@ class Runner:
                 cached_input_tokens=usage.cached_input_tokens,
                 uncached_input_tokens=usage.uncached_input_tokens,
                 output_tokens=usage.output_tokens,
-                exploration_usage=asdict(result.exploration_usage)
-                if result.exploration_usage
-                else None,
-                modification_usage=asdict(result.modification_usage)
-                if result.modification_usage
-                else None,
+                **_phase_log(result),
                 retrieval=(*retrieval, *result.retrieval),
                 read_only=route.read_only,
                 error_kind=result.error,
@@ -835,6 +855,7 @@ class Runner:
                 cached_input_tokens=usage.cached_input_tokens,
                 uncached_input_tokens=usage.uncached_input_tokens,
                 output_tokens=usage.output_tokens,
+                **_phase_log(result),
             ),
             review_result=verdict,
         )

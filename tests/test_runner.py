@@ -18,7 +18,14 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from agent_org import api
-from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
+from agent_org.adapters.base import (
+    Capability,
+    PhaseSplit,
+    Quota,
+    RunError,
+    RunResult,
+    Usage,
+)
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.api.http import _response
@@ -727,7 +734,10 @@ def test_resume_and_cumulative_usage_survive_runner_restart(org_repo, card):
     assert runner.store.get(card["id"])["retry_count"] == 1
     assert initial.requests[0].session_id is None
     retry = SessionProvider(
-        RunResult(0, session_id="old", resumed=True, usage_cumulative=Usage(20, 48, 7)),
+        RunResult(
+            0, session_id="old", resumed=True, usage_cumulative=Usage(20, 48, 7),
+            phase_split=PhaseSplit("estimated", time(), fraction_before=0.5),
+        ),
         passing=True,
     )
     runner = _provider_runner(org_repo, retry)
@@ -739,6 +749,10 @@ def test_resume_and_cumulative_usage_survive_runner_restart(org_repo, card):
         (row["cached_input_tokens"], row["uncached_input_tokens"], row["output_tokens"])
         for row in history["runs"]
     ] == [(10, 40, 5), (10, 8, 2)]
+    half = {"cached_input_tokens": 5, "uncached_input_tokens": 4, "output_tokens": 1}
+    assert history["runs"][-1]["explore_tokens"] == half
+    assert history["runs"][-1]["modify_tokens"] == half
+    assert history["runs"][-1]["phase_split_method"] == "estimated"
     grouped = api.usage(runner.store, "provider")
     assert grouped[0]["cache_hit_rate"] == pytest.approx(20 / 68)
 

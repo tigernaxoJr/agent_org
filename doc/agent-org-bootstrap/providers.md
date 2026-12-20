@@ -42,6 +42,8 @@
 2. 卡片放回 `queued`，**不算打回**。
 3. 開一張「需要人類：重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
 
+主動探測確認登入失效時也會開卡。同一 provider/profile 共用一張 `human_action` 卡，供人處理；最新登入狀態以帳號頁或 `org status` 為準。
+
 ## 模型目錄：`runner/providers.yaml`
 
 org repo 內、人工維護的**政策**：哪些模型允許使用、各等級對應哪個模型。CLI 的呼叫方式不寫在這裡（在 adapter manifest）。
@@ -99,16 +101,16 @@ providers:
 1. **候選**：`allowed_cli` ∩ `provider_pref`（有填才取交集）∩ 目錄裡有該等級、且 `run_headless` 能力可用的 provider。
 2. **過濾**：profile 已登入、相關額度桶都不是 `exhausted`、並發未滿。
 3. **排序**：
-   1. 能 resume 既有 session 的優先（session 不能跨 provider 搬移）。
+   1. 能 resume 既有 session 的優先（session 隸屬於原 provider/profile）。
    2. `preferred_cli`，再來 `fallback_cli`。
    3. 額度餘裕較多者；`unknown` 排在有數據的之後。
 4. **沒有可用候選**：
    - 額度問題：卡片留在 `queued`，標上 `waiting_capacity` 與最早的重置時間。
    - 登入問題：照上方「登入」開卡請人處理。
 
-實際選到的 provider、profile、模型、等級寫進 run log。
+同一 provider 下，若原 profile 的相關額度桶用盡，Runner 可改用其他仍有額度的 profile，並啟用該 profile 自己的 session。實際選到的 provider、profile、模型與等級會寫進 run log。帳號頁每個 profile 一列，個別顯示登入狀態及額度，並標示目前有 Runner 執行的 profile。
 
-**orchestrator 看到什麼**：透過工具 `get_capacity()` 取得精簡摘要，每個 provider 一行（狀態、可用等級、各桶剩餘與重置時間、觀察時間）。用途是規劃與回答使用者，不是指定模型；看不到原始數據與帳號資訊。
+**orchestrator 看到什麼**：透過工具 `get_capacity()` 取得每個 provider/profile 的精簡摘要（狀態、可用等級、各桶剩餘與重置時間、觀察時間）。用途是規劃與回答使用者，不是指定模型；看不到原始數據與帳號資訊。
 
 ## 錯誤處理
 

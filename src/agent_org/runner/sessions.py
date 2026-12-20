@@ -5,6 +5,7 @@ from dataclasses import fields, replace
 from pathlib import Path
 from time import time
 
+from agent_org.adapters._phases import with_phase_usage
 from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult, Usage
 from agent_org.runner.providers import Route
 from agent_org.state import Session
@@ -78,7 +79,7 @@ def execute_session(
         extra_call = True
         handoff_usage = _delta(summary, followup, previous.usage_cumulative)
         if summary.error in {RunError.AUTH, RunError.QUOTA, RunError.SESSION_BUSY}:
-            return replace(summary, usage=handoff_usage), None
+            return with_phase_usage(summary, handoff_usage), None
         content = summary.message or summary.stdout
         if summary.exit_code == 0 and content.strip():
             handoff = content.strip()[-12000:]
@@ -91,11 +92,15 @@ def execute_session(
                 getattr(handoff_usage, field.name) or 0 for field in fields(Usage)
             )
             if budget <= 0:
-                return RunResult(
+                result = RunResult(
                     1,
                     stderr="Token budget spent obtaining the session handoff",
                     usage=handoff_usage,
-                ), (Session(None, None, None, None, 0, handoff))
+                    phase_split=summary.phase_split,
+                )
+                return with_phase_usage(result, handoff_usage), Session(
+                    None, None, None, None, 0, handoff
+                )
             request = replace(request, token_budget=budget)
         previous = None
     if previous:
@@ -123,6 +128,9 @@ def execute_session(
         result = replace(result, forked=False, session_id=None)
     baseline = parent if request.fork else previous
     usage = _delta(result, request, baseline.usage_cumulative if baseline else None)
+    result = with_phase_usage(
+        result, usage, handoff=(handoff_usage or Usage()) if extra_call else None
+    )
     if extra_call:
         usage = _sum(handoff_usage, usage)
     update = None

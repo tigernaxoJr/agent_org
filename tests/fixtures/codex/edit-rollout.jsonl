@@ -1,0 +1,8 @@
+{"timestamp":"2026-12-19T10:00:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-19T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500},"last_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":50}}}}
+{"timestamp":"2026-12-20T10:00:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-20T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":530},"last_token_usage":{"input_tokens":30,"cached_input_tokens":9,"output_tokens":5}}}}
+{"timestamp":"2026-12-20T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":530},"last_token_usage":{"input_tokens":30,"cached_input_tokens":9,"output_tokens":5}}}}
+{"timestamp":"2026-12-20T10:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch"}}
+{"timestamp":"2026-12-20T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":620},"last_token_usage":{"input_tokens":90,"cached_input_tokens":21,"output_tokens":19}}}}
+{"timestamp":"2026-12-20T10:00:04Z","type":"event_msg","payload":{"type":"task_complete"}}
