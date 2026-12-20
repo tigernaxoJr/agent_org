@@ -1640,3 +1640,22 @@ def test_role_version_prefix_stable_across_cards(org_repo, card):
     assert (
         json.loads(other_task[len(second) :].split("\n\n", 1)[1])["context"] == context
     )
+
+
+def test_executor_handoff_when_provider_or_profile_changes():
+    from types import SimpleNamespace
+
+    from agent_org.runner.dispatch import executor_handoff
+
+    def route(provider, profile):
+        return SimpleNamespace(adapter=SimpleNamespace(provider=provider), profile=profile)
+
+    runs = [
+        {"provider": "claude", "profile": "default", "submission": {"summary": "old"}},
+        {"provider": "claude", "profile": "default", "submission": {"summary": "latest"}},
+        {"provider": "claude", "profile": "default", "submission": None},
+    ]
+    assert executor_handoff(runs, route("claude", "default")) is None
+    assert executor_handoff(runs, route("claude", "work")) == "latest"
+    assert executor_handoff(runs, route("codex", "default")) == "latest"
+    assert executor_handoff([], route("claude", "work")) is None

@@ -135,6 +135,23 @@ def _write_log(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", errors="replace")
 
 
+def executor_handoff(past_runs: list[dict[str, Any]], route: Route) -> str | None:
+    """Summary of the last submitted run if it ran under another login.
+
+    Sessions belong to one provider/profile (one subscription) and are never
+    shared; a change of provider or profile hands off through the summary.
+    """
+    previous = next((row for row in reversed(past_runs) if row["submission"]), None)
+    if previous is None:
+        return None
+    if (previous["provider"], previous["profile"]) == (
+        route.adapter.provider,
+        route.profile,
+    ):
+        return None
+    return previous["submission"]["summary"]
+
+
 class Runner:
     def __init__(
         self,
@@ -581,14 +598,9 @@ class Runner:
             settings = role["session"]
             target_context = worktree.target_instructions(baseline)
             past_runs = self.store.runs_for_card(card_id)
-            previous = next(
-                (row for row in reversed(past_runs[:-1]) if row["submission"]), None
-            )
-            if previous and previous["provider"] != route.adapter.provider:
-                target_context += (
-                    "\n\n## Previous executor handoff\n\n"
-                    + previous["submission"]["summary"]
-                )
+            handoff = executor_handoff(past_runs[:-1], route)
+            if handoff:
+                target_context += "\n\n## Previous executor handoff\n\n" + handoff
             human_note = next(
                 (
                     event["reason"]

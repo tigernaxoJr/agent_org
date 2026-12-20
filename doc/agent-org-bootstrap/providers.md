@@ -108,7 +108,7 @@ providers:
    - 額度問題：卡片留在 `queued`，標上 `waiting_capacity` 與最早的重置時間。
    - 登入問題：照上方「登入」開卡請人處理。
 
-同一 provider 下，若原 profile 的相關額度桶用盡，Runner 可改用其他仍有額度的 profile，並啟用該 profile 自己的 session。實際選到的 provider、profile、模型與等級會寫進 run log。帳號頁每個 profile 一列，個別顯示登入狀態及額度，並標示目前有 Runner 執行的 profile。
+同一 provider 下，若原 profile 的相關額度桶用盡，Runner 可改用其他仍有額度的 profile，並啟用該 profile 自己的 session。不同 profile 是不同訂閱，session 不共用：換 profile 視同換執行者，以交接摘要接手（見 [session.md](session.md#session-表)）。實際選到的 provider、profile、模型與等級會寫進 run log。帳號頁每個 profile 一列，個別顯示登入狀態及額度，並標示目前有 Runner 執行的 profile。
 
 **orchestrator 看到什麼**：透過工具 `get_capacity()` 取得每個 provider/profile 的精簡摘要（狀態、可用等級、各桶剩餘與重置時間、觀察時間）。用途是規劃與回答使用者，不是指定模型；看不到原始數據與帳號資訊。
 

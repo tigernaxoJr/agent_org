@@ -40,7 +40,7 @@
 
 - `auto_compact_tokens` 由 Runner 透過 adapter 的 `auto_compact_threshold` 能力轉成 CLI 參數。CLI 不支援（或尚未驗證）`resume` 或 `auto_compact_threshold` 時，不重用 session，一律新 session ＋ 交接摘要。
 - 壓縮次數達到 `rotate_after_compactions` 時輪替：Runner 要求當前 session 寫一份**交接摘要 artifact** 回看板（進度、決策、相關檔案與符號），之後的工作從摘要開新 session。
-- provider fallback 時同樣以「交接摘要 ＋ 新 session」接手；session 無法跨 provider 搬移。
+- 換 provider 或換 profile 時同樣以「交接摘要 ＋ 新 session」接手。session 屬於某個 provider/profile（一組登入、一個訂閱），不跨 provider、也不跨同一 provider 的不同訂閱共用或搬移。因額度用盡而換 profile 時，原 session 已無法再寫摘要，改用看板上最近一次的提交摘要（見 [providers.md](providers.md#路由等級到實際模型)）。
 
 ## Fork（拆 lane 時使用，依量測開啟）
 
