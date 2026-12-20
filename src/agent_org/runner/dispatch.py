@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import subprocess
 from collections.abc import Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -25,7 +25,7 @@ from agent_org.adapters.base import (
 )
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
-from agent_org.config import RunnerConfig, load_projects
+from agent_org.config import RunnerConfig, load_max_concurrency, load_projects
 from agent_org.index import KnowledgeIndex
 from agent_org.mcp_server import mcp_command
 from agent_org.runner.merge import (
@@ -87,6 +87,8 @@ class Runner:
         self.root = root.resolve()
         self.config_path = config_path.resolve()
         self.config = config
+        self.limits = config.limits
+        self._concurrency_error: str | None = None
         self.store = Board.from_config(config)
         self.index = KnowledgeIndex(config.runtime_root)
         self.router = ProviderRouter(self.root, config, registry)
@@ -155,7 +157,7 @@ class Runner:
         self.router.refresh()
         self.store.reclaim_expired_leases()
         self.router.state.reclaim_expired_paths()
-        self.store.refresh_budget_holds(self.config.limits)
+        self.store.refresh_budget_holds(self.limits)
         for state in ("done", "blocked"):
             for card in self.store.list(state=state):
                 project = self.projects.get(card["project"])
@@ -191,9 +193,29 @@ class Runner:
                 except ValueError as error:
                     LOG.warning("Cannot locate worktree for %s: %s", card["id"], error)
 
+    def _reload_concurrency(self) -> bool:
+        try:
+            maximum = load_max_concurrency(self.config_path)
+        except (OSError, ValueError, TypeError, YAMLError) as error:
+            detail = _run_error(error)
+            if detail != self._concurrency_error:
+                LOG.warning(
+                    "Could not reload max_concurrency; keeping %s: %s",
+                    self.limits.max_concurrency,
+                    detail,
+                )
+                self._concurrency_error = detail
+            return False
+        self._concurrency_error = None
+        if maximum == self.limits.max_concurrency:
+            return False
+        self.limits = replace(self.limits, max_concurrency=maximum)
+        return True
+
     def run_once(self) -> None:
+        self._reload_concurrency()
         self._maintenance()
-        with ThreadPoolExecutor(max_workers=self.config.limits.max_concurrency) as pool:
+        with ThreadPoolExecutor(max_workers=self.limits.max_concurrency) as pool:
             for _ in pool.map(
                 self._process_safely,
                 [card["id"] for card in self._cards(reconsider_capacity=True)],
@@ -203,33 +225,43 @@ class Runner:
     def run(self) -> None:
         """Observe commits with data_version, with a periodic lease/retry sweep."""
         active: dict[str, Future[None]] = {}
-        with (
-            self.store.watch() as watch,
-            ThreadPoolExecutor(max_workers=self.config.limits.max_concurrency) as pool,
-        ):
-            version = -1
-            sweep_at = 0.0
-            while True:
-                finished = [
-                    card_id for card_id, future in active.items() if future.done()
-                ]
-                for card_id in finished:
-                    active.pop(card_id).result()
-                revision = watch.execute("PRAGMA data_version").fetchone()[0]
-                now = monotonic()
-                sweep_due = now >= sweep_at
-                if sweep_due:
-                    self._maintenance()
-                    sweep_at = now + SWEEP_SECONDS
-                if revision != version or finished or sweep_due:
-                    version = revision
-                    for card in self._cards(reconsider_capacity=sweep_due):
-                        if len(active) >= self.config.limits.max_concurrency:
-                            break
-                        card_id = card["id"]
-                        if card_id not in active:
-                            active[card_id] = pool.submit(self._process_safely, card_id)
-                sleep(POLL_SECONDS)
+        pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)
+        try:
+            with self.store.watch() as watch:
+                version = -1
+                sweep_at = 0.0
+                while True:
+                    reloaded = self._reload_concurrency()
+                    if reloaded:
+                        pool.shutdown(wait=False)
+                        pool = ThreadPoolExecutor(
+                            max_workers=self.limits.max_concurrency
+                        )
+                    finished = [
+                        card_id for card_id, future in active.items() if future.done()
+                    ]
+                    for card_id in finished:
+                        active.pop(card_id).result()
+                    revision = watch.execute("PRAGMA data_version").fetchone()[0]
+                    now = monotonic()
+                    sweep_due = now >= sweep_at
+                    if sweep_due:
+                        self._maintenance()
+                        sweep_at = now + SWEEP_SECONDS
+                    if revision != version or finished or sweep_due or reloaded:
+                        version = revision
+                        for card in self._cards(reconsider_capacity=sweep_due):
+                            if len(active) >= self.limits.max_concurrency:
+                                break
+                            card_id = card["id"]
+                            if card_id not in active:
+                                active[card_id] = pool.submit(
+                                    self._process_safely, card_id
+                                )
+                    sleep(POLL_SECONDS)
+        finally:
+            pool.shutdown()
+            wait(active.values())
 
     def _process_safely(self, card_id: str) -> None:
         try:
@@ -287,7 +319,16 @@ class Runner:
                 history = self.store.history(card_id)
                 if history and history[-1]["reason"] == "session_busy":
                     return
-            route, reset_at = self.router.select(role, card, worktree.path)
+            lane = card.get("lane_id", "")
+            first_lane_run = bool(
+                self.config.lane_reuse
+                and self.config.fork_on_split
+                and lane.rpartition("/")[0]
+                and not self.store.lane_has_run(lane)
+            )
+            route, reset_at = self.router.select(
+                role, card, worktree.path, first_lane_run=first_lane_run
+            )
             if route is None:
                 if not card["waiting_capacity"] or retry_at != reset_at:
                     self.store.waiting_capacity(card_id, reset_at=reset_at)
@@ -302,7 +343,8 @@ class Runner:
             claimed = self.store.claim(
                 card_id,
                 lease_seconds=timeout * 2 + 120,
-                limits=self.config.limits,
+                limits=self.limits,
+                serialize_lane=self.config.lane_reuse,
                 provider=route.adapter.provider,
                 profile=route.profile,
                 model=route.model.name if route.model else None,
@@ -431,9 +473,21 @@ class Runner:
                     "\n\n## Previous executor handoff\n\n"
                     + previous["submission"]["summary"]
                 )
+            human_note = next(
+                (
+                    event["reason"]
+                    for event in reversed(self.store.history(card_id))
+                    if event["from_state"] == "blocked"
+                    and event["to_state"] == "queued"
+                ),
+                None,
+            )
             request = RunRequest(
                 prompt=task_prompt(
-                    "" if system_prefix else prefix, card, target_context
+                    "" if system_prefix else prefix,
+                    card,
+                    target_context,
+                    human_note=human_note,
                 ),
                 cwd=worktree.path,
                 timeout_seconds=role["routing"]["timeout_seconds"],
@@ -457,15 +511,35 @@ class Runner:
                 read_only=route.read_only,
                 git_safe_dirs=(worktree.path,),
             )
-            result, update = execute_session(
-                route,
-                request,
-                saved,
-                max_idle=settings["max_idle_seconds"],
-                rotate_after=settings["rotate_after_compactions"],
-                tools=role["tools"],
-                directory=directory,
+            parent_key = route.fork_parent
+            state = self.router.state
+            parent = (
+                state.acquire_fork(
+                    parent_key,
+                    run_id,
+                    card["lease_expires_at"],
+                    max_idle=settings["max_idle_seconds"],
+                )
+                if parent_key
+                and saved
+                and saved.last_used_at is None
+                and not self.store.lane_has_run(card["lane_id"])
+                else None
             )
+            try:
+                result, update = execute_session(
+                    route,
+                    request,
+                    saved,
+                    max_idle=settings["max_idle_seconds"],
+                    rotate_after=settings["rotate_after_compactions"],
+                    tools=role["tools"],
+                    directory=directory,
+                    parent=parent,
+                )
+            finally:
+                if parent_key and parent:
+                    state.finish_fork(parent_key.provider, parent.session_id, run_id)
             if not use_mcp and result.error not in {
                 RunError.AUTH,
                 RunError.QUOTA,
@@ -698,7 +772,7 @@ class Runner:
         started = self.store.start_review_run(
             card["id"],
             run["run_id"],
-            limits=self.config.limits,
+            limits=self.limits,
             review_input=input_id,
             log=log,
         )

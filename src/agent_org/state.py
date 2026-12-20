@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS path_locks (
     paths TEXT NOT NULL, lease_expires_at REAL NOT NULL,
     PRIMARY KEY (project, card_id)
 );
+CREATE TABLE IF NOT EXISTS session_forks (
+    provider TEXT NOT NULL, session_id TEXT NOT NULL, holder TEXT NOT NULL,
+    lease_expires_at REAL NOT NULL, PRIMARY KEY (provider, session_id, holder)
+);
 """
 _KEY = "(role_id, role_version, provider, profile, model, lane_id)"
 _MATCH = f"{_KEY} = (?, ?, ?, ?, ?, ?)"
@@ -93,6 +97,11 @@ class SessionKey:
         )
 
 
+def lane_session_id(lane: str) -> str:
+    # Keep user-provided lanes distinct from generated task keys and their escaping.
+    return f"lane:{lane}" if lane.startswith(("task:", "lane:")) else lane
+
+
 @dataclass(frozen=True)
 class Session:
     session_id: str | None
@@ -102,13 +111,15 @@ class Session:
     compactions: int
     handoff: str | None
 
-    def fresh(self, max_idle: float, cwd: Path, *, now: float | None = None) -> bool:
+    def fresh(
+        self, max_idle: float, cwd: Path | None, *, now: float | None = None
+    ) -> bool:
         now = time() if now is None else now
         return bool(
             self.session_id
             and self.last_used_at is not None
             and now - self.last_used_at < max_idle
-            and self.last_cwd == str(cwd)
+            and (cwd is None or self.last_cwd == str(cwd))
         )
 
 
@@ -209,8 +220,10 @@ class RuntimeState:
                 row["session_id"]
                 and db.execute(
                     """SELECT 1 FROM sessions WHERE provider = ? AND session_id = ?
-                   AND lease_expires_at > ?""",
-                    (key.provider, row["session_id"], now),
+                   AND lease_expires_at > ?
+                   UNION ALL SELECT 1 FROM session_forks
+                   WHERE provider = ? AND session_id = ? AND lease_expires_at > ?""",
+                    (key.provider, row["session_id"], now) * 2,
                 ).fetchone()
             ):
                 return None
@@ -233,6 +246,46 @@ class RuntimeState:
                 (holder, expires_at, *key.values()),
             )
             return self._session(row)
+
+    def acquire_fork(
+        self,
+        key: SessionKey,
+        holder: str,
+        expires_at: float,
+        *,
+        max_idle: int,
+    ) -> Session | None:
+        """Take a shared lease and read the parent's accounting baseline atomically."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time()
+            db.execute("DELETE FROM session_forks WHERE lease_expires_at <= ?", (now,))
+            row = db.execute(
+                f"SELECT * FROM sessions WHERE {_MATCH}", key.values()
+            ).fetchone()
+            if row is None or expires_at <= now:
+                return None
+            session = self._session(row)
+            if (
+                not session.fresh(max_idle, None, now=now)
+                or db.execute(
+                    "SELECT 1 FROM sessions WHERE provider = ? AND session_id = ? AND lease_expires_at > ?",
+                    (key.provider, session.session_id, now),
+                ).fetchone()
+            ):
+                return None
+            db.execute(
+                "INSERT INTO session_forks VALUES (?, ?, ?, ?)",
+                (key.provider, session.session_id, holder, expires_at),
+            )
+            return session
+
+    def finish_fork(self, provider: str, session_id: str | None, holder: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "DELETE FROM session_forks WHERE provider = ? AND session_id = ? AND holder = ?",
+                (provider, session_id, holder),
+            )
 
     def finish(
         self, key: SessionKey, holder: str, *, update: Session | None = None

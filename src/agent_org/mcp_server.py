@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from agent_org import api
 from agent_org.board import Board, Card, State
 from agent_org.index import Filters, Kind, KnowledgeIndex
+from agent_org.roles_admin import propose_role as save_role_proposal
 from agent_org.runner.prompt import load_skills
 from agent_org.validation import validate_lesson
 
@@ -70,6 +71,13 @@ def create_server(
     def write_task_card(card: Card) -> Card:
         """Create a queued task or role request from structured card content."""
         return store.create_card(card)
+
+    def propose_role(spec: dict[str, Any]) -> dict[str, Any]:
+        """Submit a draft for human approval. Pass role.yaml fields in spec.role and Markdown in
+        spec.soul. Include optional skill references in spec.role.skills.
+        Status and version are assigned by the server.
+        """
+        return save_role_proposal(spec, root=root, runtime_root=store.path.parent, who=role_id)
 
     def get_card(id: str | None = None, *, card_id: str | None = None) -> Card | None:
         """Get a card and its transition history within the assigned project."""
@@ -204,4 +212,6 @@ def create_server(
             tool is not submit_result or card_id is not None
         ):
             server.add_tool(tool)
+    if role_id == "orchestrator" and "propose_role" in allowed:
+        server.add_tool(propose_role)
     return server

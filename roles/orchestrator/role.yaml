@@ -1,5 +1,5 @@
 id: orchestrator
-version: "2"
+version: "3"
 status: active
 title: "Task Orchestrator"
 capabilities:
@@ -21,6 +21,7 @@ tools:
     - get_capacity
     - search_history             # 開卡前按目標專案查相似卡片
     - search_lessons             # 開卡前按目標專案查可用的教訓
+    - propose_role
   deny:
     - destructive_shell
     - write_roles               # 不得寫入 roles/**
@@ -33,4 +34,4 @@ session:
   rotate_after_compactions: 2
 skills:
   - {path: org-skills/verification-gate, preload: true}   # 每張卡都要寫可檢查的驗收標準
-  - {path: org-skills/role-design}                        # 只在需要開 role_request 卡時才 get_skill
+  - {path: org-skills/role-design}                        # 評估是否需要新職位時才 get_skill

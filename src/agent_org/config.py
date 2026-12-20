@@ -102,6 +102,8 @@ class RunnerConfig:
     limits: Limits
     quota_low_at: float = 0.2
     review_enabled: bool = False
+    lane_reuse: bool = False
+    fork_on_split: bool = False
 
     @property
     def board_path(self) -> Path:
@@ -124,6 +126,11 @@ def _temp_roots() -> set[Path]:
     return roots
 
 
+def load_max_concurrency(path: Path) -> int:
+    data = _mapping(read_yaml(path), str(path))
+    return _integer(_mapping(data.get("limits"), "limits"), "max_concurrency")
+
+
 def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
     data = _mapping(read_yaml(path), str(path))
     runtime_root = _resolve(path, _text(data, "runtime_root"))
@@ -143,6 +150,13 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
     # YAML 1.1 loaders also accept unquoted on/off as booleans.
     if review not in ("on", "off") and not isinstance(review, bool):
         raise ValueError("verification.review must be on or off")
+    sessions = _mapping(data.get("sessions", {}), "sessions")
+    lane_reuse = sessions.get("lane_reuse", False)
+    fork_on_split = sessions.get("fork_on_split", False)
+    if not isinstance(lane_reuse, bool) or not isinstance(fork_on_split, bool):
+        raise TypeError(
+            "sessions.lane_reuse and sessions.fork_on_split must be booleans"
+        )
     return RunnerConfig(
         runtime_root=runtime_root,
         limits=Limits(
@@ -153,4 +167,6 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
         ),
         quota_low_at=float(low),
         review_enabled=review is True or review == "on",
+        lane_reuse=lane_reuse,
+        fork_on_split=fork_on_split,
     )

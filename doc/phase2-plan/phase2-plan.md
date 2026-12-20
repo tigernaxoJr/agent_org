@@ -26,15 +26,15 @@
 
 ## P3：Lane 級重用與 fork
 
-- [ ] 卡片 `lane_id`；lane 內序列、lane 間平行；session key 使用 `lane_id`
-- [ ] 子 lane 從母 lane fork session；計量基準取母 session 當下累計值
-- [ ] `runner/config.yaml` 開關（預設關閉，依量測開啟）
+- [x] 卡片 `lane_id`；lane 內序列、lane 間平行；session key 使用 `lane_id`
+- [x] 子 lane 從母 lane fork session；計量基準取母 session 當下累計值
+- [x] `runner/config.yaml` 開關（預設關閉，依量測開啟）
 
 ## P4：人的寫入動作與職位提案
 
 - [x] API 寫入端點（僅本機）：核准職位 `draft → active`、解除 `blocked`、調整並發上限、觸發登入
 - [x] UI 對應操作
-- [ ] orchestrator 的 `propose_role` 工具：寫出 `draft` 職位包並通過 `org validate`
+- [x] orchestrator 的 `propose_role` 工具：寫出 `draft` 職位包並通過 `org validate`
 
 ## P5：多 profile
 

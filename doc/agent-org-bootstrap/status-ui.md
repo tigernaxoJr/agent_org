@@ -57,7 +57,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 |---|---|
 | `POST /roles/{id}/approve` | 職位 `draft → active`：同時改 `role.yaml` 與 `registry.yaml`（保留註解），寫入前在副本上跑與 `org validate` 相同的校驗，失敗就不寫入並回傳相對路徑的錯誤 |
 | `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
-| `POST /settings/concurrency` | 改 `runner/config.yaml` 的 `limits.max_concurrency`（1–32）；Runner 下次啟動時生效 |
+| `POST /settings/concurrency` | 改 `runner/config.yaml` 的 `limits.max_concurrency`（1–32）。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
 | `POST /settings/review` | 獨立審查開關，同 `org review on|off` |
 | `POST /login` | 依 profile 啟動與 `org login` 相同的流程：Windows 開新的終端機視窗；其他平台或 UI 不是用預設設定啟動時，只回傳要執行的指令。系統不經手憑證 |
 

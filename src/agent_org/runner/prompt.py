@@ -84,10 +84,14 @@ def fixed_prefix(root: Path, role_dir: Path, skills: dict[str, Skill]) -> str:
     return "\n\n".join(sections) + "\n"
 
 
-def task_prompt(prefix: str, card: Card, target_context: str = "") -> str:
+def task_prompt(
+    prefix: str, card: Card, target_context: str = "", *, human_note: str | None = None
+) -> str:
     """Keep the saved lesson summaries and related card IDs in the variable suffix."""
     body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
     suffix = f"\n## Task card (including context and rejections)\n\n{body}\n"
     if target_context:
         suffix += f"\n## Target repository instructions\n\n{target_context.rstrip()}\n"
+    if human_note:
+        suffix += f"\n## 人工指示\n\n{human_note}\n"
     return prefix + suffix

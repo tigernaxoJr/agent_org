@@ -63,6 +63,22 @@ def test_session_lease_is_atomic_across_connections_and_fences_expired_holder(tm
     assert store.acquire(key, "other", time() + 60) is None
 
 
+def test_forks_share_parent_baseline_and_exclude_parent_writers(tmp_path):
+    store = RuntimeState(tmp_path)
+    key = SessionKey("dev", "1", "codex", "default", "model", "epic")
+    expires = time() + 60
+    parent = Session("parent", str(tmp_path), time(), Usage(2, 3, 4), 0, None)
+    assert store.acquire(key, "parent-writer", expires) is not None
+    store.finish(key, "parent-writer", update=parent)
+    assert store.acquire_fork(key, "child-a", expires, max_idle=60) == parent
+    assert store.acquire_fork(key, "child-b", expires, max_idle=60) == parent
+    store.finish_fork(key.provider, parent.session_id, "child-a")
+    assert store.acquire(key, "parent-writer", expires) is None
+    store.finish_fork(key.provider, parent.session_id, "child-b")
+    assert store.acquire(key, "parent-writer", expires) == parent
+    assert store.acquire_fork(key, "child-c", expires, max_idle=60) is None
+
+
 class ProfileAdapter(FakeAdapter):
     provider = "codex"
     capabilities = FakeAdapter.capabilities | {

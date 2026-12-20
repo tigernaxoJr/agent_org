@@ -115,7 +115,7 @@ export default {
           ? h(
               "div",
               { class: "act-buttons" },
-              button(busy ? "儲存中…" : "儲存", { tone: "primary", disabled: busy, onclick: () => send("concurrency", "/settings/concurrency", { max_concurrency: draft }, `最大並發改為 ${draft}，Runner 下次啟動時生效。`) }),
+              button(busy ? "儲存中…" : "儲存", { tone: "primary", disabled: busy, onclick: () => send("concurrency", "/settings/concurrency", { max_concurrency: draft }, `最大並發改為 ${draft}，下輪派工生效。`) }),
               button("還原", { tone: "ghost", disabled: busy, onclick: () => ((draft = null), draw()) }),
             )
           : null,
@@ -215,7 +215,7 @@ export default {
             { class: "panel settings" },
             settingRow(
               "最大並發",
-              ["同時執行的卡片上限，寫入 ", h("code", null, "runner/config.yaml"), "。Runner 下次啟動時生效。"],
+              ["同時執行的卡片上限，寫入 ", h("code", null, "runner/config.yaml"), "。Runner 每輪派工重新讀取，已開始的工作會繼續執行。"],
               concurrencyControl(s),
               errors.concurrency ? errorBlock(errors.concurrency) : null,
             ),

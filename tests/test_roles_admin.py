@@ -1,0 +1,156 @@
+import json
+import shutil
+from pathlib import Path
+
+import anyio
+import pytest
+import yaml
+from mcp.server.fastmcp.exceptions import ToolError
+
+from agent_org.api.actions import ActionError, Actions
+from agent_org.board import Board
+from agent_org.config import read_yaml
+from agent_org.mcp_server import create_server
+from agent_org.roles_admin import propose_role, role_registry_lock
+from agent_org.validation import validate_files
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def org(tmp_path):
+    root = tmp_path / "org"
+    shutil.copytree(ROOT / "roles", root / "roles")
+    shutil.copytree(ROOT / "org-skills", root / "org-skills")
+    return root, Board(tmp_path / "runtime" / "board.db")
+
+
+@pytest.fixture
+def spec():
+    role = read_yaml(ROOT / "roles/orchestrator/role.yaml")
+    role.update(id="billing-review", title="帳務審查", tools={"allow": ["propose_role"], "deny": []})
+    role["skills"] = [{"path": "org-skills/verification-gate"}]
+    return {"role": role, "soul": "審查請款紀錄，回報驗收結果。\n"}
+
+
+def propose(org, spec, *, who="orchestrator"):
+    root, store = org
+    return propose_role(spec, root=root, runtime_root=store.path.parent, who=who)
+
+
+def snapshot(root):
+    return {path: path.read_bytes() for path in (root / "roles").rglob("*") if path.is_file()}
+
+
+def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
+    root, store = org
+    server = create_server(store, root, "orchestrator", "chat")
+    tools = {tool.name for tool in anyio.run(server.list_tools)}
+    assert "propose_role" in tools
+    anyio.run(server.call_tool, "propose_role", {"spec": spec})
+    directory = root / "roles" / "billing-review"
+    draft = read_yaml(directory / "role.yaml")
+    assert draft["status"] == "draft"
+    assert draft["version"] == "1"
+    assert draft["skills"] == spec["role"]["skills"]
+    assert (directory / "soul.md").read_text(encoding="utf-8") == spec["soul"]
+    assert validate_files(root, []) == []
+    audit_path = store.path.parent / "audit.jsonl"
+    row = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert {key: row[key] for key in ("who", "action", "target", "detail")} == {
+        "who": "orchestrator", "action": "propose_role",
+        "target": "role:billing-review", "detail": {"version": "1"},
+    }
+    actions = Actions(store, root)
+    assert actions.audit()[0]["who"] == "orchestrator"
+    assert actions.approve_role("billing-review")["status"] == "active"
+    assert validate_files(root, []) == []
+
+
+def test_resubmit_draft_increments_version(org, spec):
+    root, _ = org
+    assert propose(org, spec)["version"] == "1"
+    spec["role"]["version"] = "999"
+    spec["soul"] += "逐項檢查驗收。\n"
+    assert propose(org, spec)["version"] == "2"
+    path = root / "roles" / spec["role"]["id"]
+    assert (path / "soul.md").read_text(encoding="utf-8") == spec["soul"]
+    assert read_yaml(path / "role.yaml")["status"] == "draft"
+    assert validate_files(root, []) == []
+
+
+def test_failed_validation_does_not_write_any_role_files(org, spec):
+    root, store = org
+    before = snapshot(root)
+    spec["role"]["routing"]["preferred_cli"] = "invalid"
+    result = propose(org, spec)
+    assert not result["ok"]
+    assert any("preferred_cli" in error for error in result["errors"])
+    assert snapshot(root) == before
+    assert not (root / "roles" / "billing-review").exists()
+    assert not (store.path.parent / "audit.jsonl").exists()
+
+
+def test_cannot_overwrite_active_role(org, spec):
+    root, store = org
+    assert propose(org, spec)["ok"]
+    Actions(store, root).approve_role("billing-review")
+    before = snapshot(root)
+    assert not propose(org, spec)["ok"]
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("role_id", ["../other", "Uppercase", "other_role", "nul"])
+def test_rejects_unsafe_role_id(org, spec, role_id):
+    root, _ = org
+    before = snapshot(root)
+    spec["role"]["id"] = role_id
+    assert not propose(org, spec)["ok"]
+    assert snapshot(root) == before
+
+
+def test_non_orchestrator_cannot_call_propose_role_even_if_allowed(org, spec):
+    root, store = org
+    assert propose(org, spec)["ok"]
+    Actions(store, root).approve_role("billing-review")
+    server = create_server(store, root, "billing-review", "run")
+    assert "propose_role" not in {tool.name for tool in anyio.run(server.list_tools)}
+    with pytest.raises(ToolError, match="Unknown tool"):
+        anyio.run(server.call_tool, "propose_role", {"spec": spec})
+    with pytest.raises(PermissionError):
+        propose(org, spec, who="billing-review")
+
+
+def test_orchestrator_needs_allowlist_permission(org):
+    root, store = org
+    path = root / "roles/orchestrator/role.yaml"
+    role = read_yaml(path)
+    role["tools"]["deny"].append("propose_role")
+    path.write_text(yaml.safe_dump(role), encoding="utf-8")
+    server = create_server(store, root, "orchestrator", "chat")
+    assert "propose_role" not in {tool.name for tool in anyio.run(server.list_tools)}
+
+
+def test_approval_and_proposals_contend_for_same_lock(org, spec):
+    root, store = org
+    assert propose(org, spec)["ok"]
+    before = snapshot(root)
+    with role_registry_lock(store.path.parent) as acquired:
+        assert acquired
+        assert "busy" in propose(org, spec)["errors"][0]
+        with pytest.raises(ActionError, match="職位總表正在更新"):
+            Actions(store, root).approve_role("billing-review")
+    assert snapshot(root) == before
+
+
+def test_publish_rolls_back_when_audit_fails(org, spec, monkeypatch):
+    root, _ = org
+    before = snapshot(root)
+
+    def fail(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr("agent_org.roles_admin.append_audit", fail)
+    assert not propose(org, spec)["ok"]
+    assert snapshot(root) == before
+    assert not (root / "roles/billing-review").exists()

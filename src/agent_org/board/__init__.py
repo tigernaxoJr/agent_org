@@ -286,6 +286,7 @@ class Board:
         model: str | None = None,
         role_version: str | None = None,
         model_tier: str | None = None,
+        serialize_lane: bool = False,
     ) -> Card | None:
         """Atomically claim an eligible queued card or return None."""
         if not math.isfinite(lease_seconds) or lease_seconds <= 0:
@@ -295,6 +296,16 @@ class Board:
             raise ValueError("run_id must be non-empty")
         with self._write() as db:
             now = time()
+            if (
+                serialize_lane
+                and db.execute(
+                    """SELECT 1 FROM cards AS active JOIN cards AS candidate ON candidate.id = ?
+                   WHERE active.state IN ('claimed', 'in_review')
+                     AND json_extract(active.body, '$.lane_id') = json_extract(candidate.body, '$.lane_id')""",
+                    (card_id,),
+                ).fetchone()
+            ):
+                return None
             budget: int | None = None
             if limits is not None:
                 budget = self._dispatch_budget(db, card_id, limits, now)
@@ -688,6 +699,20 @@ class Board:
                 }
                 for row in rows
             ]
+
+    def lane_has_run(self, lane: str) -> bool:
+        """Whether a lane has a recorded execution beyond a temporary dispatch failure."""
+        with self._connect() as db:
+            return db.execute(
+                """SELECT 1 FROM cards JOIN runs ON runs.card_id = cards.id
+                   WHERE json_extract(cards.body, '$.lane_id') = ?
+                     AND runs.phase = 'execute' AND runs.recorded_at IS NOT NULL
+                     AND runs.base_head IS NOT NULL
+                     AND (runs.error_kind IS NULL
+                          OR runs.error_kind NOT IN ('auth', 'quota', 'session_busy'))
+                   LIMIT 1""",
+                (lane,),
+            ).fetchone() is not None
 
     def record_run(
         self, run_id: str, log: RunLog, *, review_result: dict[str, Any] | None = None

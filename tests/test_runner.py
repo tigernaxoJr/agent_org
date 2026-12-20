@@ -474,7 +474,14 @@ class SessionProvider(FakeAdapter):
 
 
 def _provider_runner(
-    org_repo, adapter, *, reuse="task", rotate=3, allow_unscoped=False
+    org_repo,
+    adapter,
+    *,
+    reuse="task",
+    rotate=3,
+    allow_unscoped=False,
+    lane_reuse=False,
+    fork_on_split=False,
 ):
     root, _ = org_repo
     role_file = root / "roles" / "backend-dev" / "role.yaml"
@@ -504,9 +511,210 @@ def _provider_runner(
         registry.register(provider, lambda: FakeAdapter([]))
     registry.register(adapter.provider, lambda: adapter)
     config = RunnerConfig(
-        root.parent / "runtime", Limits(1000, 1000, max_concurrency=1)
+        root.parent / "runtime",
+        Limits(1000, 1000, max_concurrency=1),
+        lane_reuse=lane_reuse,
+        fork_on_split=fork_on_split,
     )
     return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+def test_lane_serializes_same_lane_and_runs_other_lanes_in_parallel(org_repo, card):
+    started, other_started, release = Event(), Event(), Event()
+
+    class GatedAdapter(FakeAdapter):
+        def run_headless(self, request, *, tools=None):
+            if request.cwd.name == card["id"]:
+                started.set()
+                assert release.wait(20)
+            elif request.cwd.name == "T-0303":
+                other_started.set()
+            return RunResult(1, stderr="End fixture run")
+
+    runner = _runner(org_repo, GatedAdapter([]), max_concurrency=3)
+    runner.config = replace(runner.config, lane_reuse=True)
+    runner.store.create_card({**card, "lane_id": "epic"})
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(runner._process, card["id"])
+        try:
+            assert started.wait(15)
+            for id, lane in (("T-0302", "epic"), ("T-0303", "epic/api")):
+                runner.store.create_card(
+                    {
+                        **card,
+                        "id": id,
+                        "lane_id": lane,
+                        "scope": {"paths": [f"{id}.txt"]},
+                    }
+                )
+            runner.run_once()
+            assert other_started.is_set()
+            assert runner.store.get("T-0302")["state"] == "queued"
+            assert runner.store.runs_for_card("T-0302") == []
+        finally:
+            release.set()
+        task.result()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_lane_reuse_across_cards_only_when_enabled(org_repo, card, enabled):
+    adapter = SessionProvider(
+        RunResult(0, session_id="old", usage_cumulative=Usage(10, 20, 30)),
+        RunResult(
+            0,
+            session_id="old" if enabled else "new",
+            resumed=enabled,
+            usage_cumulative=Usage(20, 40, 60),
+        ),
+        passing=True,
+    )
+    runner = _provider_runner(org_repo, adapter, lane_reuse=enabled)
+    for id in (card["id"], "T-0400"):
+        runner.store.create_card({**card, "id": id, "lane_id": "shared"})
+        runner.run_once()
+        assert runner.store.get(id)["state"] == "done"
+    first, second = adapter.requests
+    assert first.session_id is None and first.cwd != second.cwd
+    assert second.session_id == ("old" if enabled else None)
+    assert runner.store.runs_for_card("T-0400")[0]["uncached_input_tokens"] == (
+        20 if enabled else 40
+    )
+
+
+@pytest.mark.parametrize("fork_enabled", [False, True])
+def test_child_lane_fork_uses_parent_counters_and_then_resumes_child(
+    org_repo, card, fork_enabled
+):
+    class ForkProvider(SessionProvider):
+        capabilities = SessionProvider.capabilities | {Capability.FORK}
+
+    adapter = ForkProvider(
+        RunResult(0, session_id="parent", usage_cumulative=Usage(100, 200, 50)),
+        RunResult(
+            0,
+            session_id="child",
+            forked=fork_enabled,
+            usage_cumulative=Usage(107, 213, 53),
+        ),
+        RunResult(
+            0, session_id="child", resumed=True, usage_cumulative=Usage(110, 230, 57)
+        ),
+        passing=True,
+    )
+    runner = _provider_runner(
+        org_repo, adapter, lane_reuse=True, fork_on_split=fork_enabled
+    )
+    for id, lane in (
+        (card["id"], "epic"),
+        ("T-0401", "epic/api"),
+        ("T-0402", "epic/api"),
+    ):
+        runner.store.create_card({**card, "id": id, "lane_id": lane})
+        runner.run_once()
+        assert runner.store.get(id)["state"] == "done"
+    assert [(request.session_id, request.fork) for request in adapter.requests] == [
+        (None, False),
+        ("parent" if fork_enabled else None, fork_enabled),
+        ("child", False),
+    ]
+    fork = runner.store.runs_for_card("T-0401")[0]
+    assert [
+        fork[key]
+        for key in ("cached_input_tokens", "uncached_input_tokens", "output_tokens")
+    ] == ([7, 13, 3] if fork_enabled else [107, 213, 53])
+    assert runner.store.runs_for_card("T-0402")[0]["uncached_input_tokens"] == 17
+
+
+def test_child_lane_does_not_fork_again_after_a_role_version_change(org_repo, card):
+    class ForkProvider(SessionProvider):
+        capabilities = SessionProvider.capabilities | {Capability.FORK}
+
+    adapter = ForkProvider(
+        RunResult(0, session_id="first-child", usage_cumulative=Usage(1, 2, 3)),
+        RunResult(0, session_id="parent", usage_cumulative=Usage(4, 5, 6)),
+        RunResult(0, session_id="next-child", usage_cumulative=Usage(7, 8, 9)),
+        passing=True,
+    )
+    runner = _provider_runner(org_repo, adapter, lane_reuse=True, fork_on_split=True)
+    runner.store.create_card({**card, "lane_id": "epic/api"})
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    role_file = org_repo[0] / "roles" / "backend-dev" / "role.yaml"
+    role = yaml.safe_load(role_file.read_text(encoding="utf-8"))
+    _write_yaml(role_file, {**role, "version": "2"})
+    for id, lane in (("T-0401", "epic"), ("T-0402", "epic/api")):
+        runner.store.create_card({**card, "id": id, "lane_id": lane})
+        runner.run_once()
+        assert runner.store.get(id)["state"] == "done"
+    assert [(request.session_id, request.fork) for request in adapter.requests] == [
+        (None, False),
+        (None, False),
+        (None, False),
+    ]
+
+
+def test_runner_reloads_concurrency_in_active_loop(org_repo, card, monkeypatch, caplog):
+    started, second, release = Event(), Event(), Event()
+    runner = _runner(org_repo, FakeAdapter([]))
+    _write_yaml(runner.config_path, {"limits": {"max_concurrency": 1}})
+    for id in (card["id"], "T-0500"):
+        runner.store.create_card({**card, "id": id})
+
+    def process(id):
+        (started if id == card["id"] else second).set()
+        assert release.wait(10)
+
+    rounds = iter((1, 2, 3))
+
+    def poll(_seconds):
+        match next(rounds):
+            case 1:
+                assert started.wait(5) and not second.is_set()
+                _write_yaml(runner.config_path, {"limits": {"max_concurrency": 2}})
+            case 2:
+                assert second.wait(5)
+                runner.config_path.write_text("limits: [", encoding="utf-8")
+            case 3:
+                release.set()
+                raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "_process_safely", process)
+    monkeypatch.setattr("agent_org.runner.dispatch.sleep", poll)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            runner.run()
+    finally:
+        release.set()
+    assert runner.limits.max_concurrency == 2
+    assert "Could not reload max_concurrency; keeping 2" in caplog.text
+
+
+def test_only_latest_unblock_note_goes_into_variable_prompt(org_repo, card):
+    adapter = SessionProvider(RunResult(0, session_id="new"), passing=True)
+    runner = _provider_runner(org_repo, adapter)
+    board = runner.store
+    board.create_card(card)
+    claim = board.claim(card["id"], lease_seconds=60)
+    board.complete(card["id"], claim["run_id"])
+    board.reject(
+        card["id"],
+        claim["run_id"],
+        reason="Prior rejection",
+        lesson={
+            "source_card": card["id"],
+            "summary": "Use an explicit fixture",
+            "applies_to": {"paths": [], "labels": []},
+        },
+    )
+    board.block(card["id"], reason="First block")
+    board.unblock_by_human(card["id"], note="舊備註")
+    board.block(card["id"], reason="Second block")
+    board.unblock_by_human(card["id"], note="先補付款重試測試")
+    runner.run_once()
+    request = adapter.requests[0]
+    assert "## 人工指示\n\n先補付款重試測試" in request.prompt
+    assert "舊備註" not in request.prompt and "人工指示" not in request.instructions
+    assert board.get(card["id"])["retry_count"] == 1
 
 
 def test_resume_and_cumulative_usage_survive_runner_restart(org_repo, card):

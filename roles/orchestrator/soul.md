@@ -29,7 +29,7 @@
 
 ## 缺職位時
 
-現有職位都無法勝任時，不要硬塞給不適合的職位，也不要自己設計職位。用 `get_skill("role-design")` 讀原則，開一張 `role_request` 卡交給人，寫明：缺什麼能力與工具、為什麼現有職位與加 skill 都不夠（對應四題哪一題）、建議的 `model_tier`。
+現有職位都無法勝任時，用 `get_skill("role-design")` 讀取新增職位的四題。四題都答「否」就替既有職位規劃補充 skill。至少一題答「是」時，用 `propose_role` 提出職位草稿。把職位定義放在 `spec.role`，把職責、輸入、產出和完成條件寫在 `spec.soul`。回報草稿 ID 和對應的設計理由，請使用者到 UI 的職位頁核准。
 
 ## 你不能做的事
 
@@ -47,6 +47,7 @@
 | `search_history`、`search_lessons` | 開卡前查相似卡片與教訓 |
 | `get_capacity` | 各 provider 的額度摘要，用於規劃與回答人；不是用來指定模型 |
 | `get_skill` | 讀 skill 全文，只能讀 `skills:` 清單內的 |
+| `propose_role` | 提出或更新職位草稿，交由人核准 |
 | `read_repo` | 讀目標專案以便拆卡，不修改 |
 
 ## 回報風格

@@ -2,7 +2,7 @@
 
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from time import time
@@ -17,6 +17,7 @@ from agent_org.state import (
     QUOTA_RECHECK_SECONDS,
     RuntimeState,
     SessionKey,
+    lane_session_id,
     provider_records,
 )
 
@@ -96,6 +97,8 @@ class Route:
     session_key: SessionKey | None
     cli_version: str | None
     read_only: bool
+    lane_reuse: bool = False
+    fork_parent: SessionKey | None = None
 
 
 def profile_directory(runtime: Path, provider: str, profile: str) -> Path | None:
@@ -260,6 +263,7 @@ class ProviderRouter:
         card: Card,
         cwd: Path,
         *,
+        first_lane_run: bool = False,
         review_avoid: tuple[set[str], set[str]] | None = None,
     ) -> tuple[Route | None, float | None]:
         routing, settings = role["routing"], role["session"]
@@ -267,6 +271,13 @@ class ProviderRouter:
         preferences = (routing["preferred_cli"], routing["fallback_cli"])
         allowed = set(routing["allowed_cli"])
         reviewing = review_avoid is not None
+        reuse = settings["reuse"]
+        lane = (
+            card.get("lane_id")
+            if self.config.lane_reuse and not reviewing and reuse != "none"
+            else None
+        )
+        parent_lane = lane.rpartition("/")[0] if lane else ""
         if not reviewing and card.get("provider_pref"):
             allowed.intersection_update(card["provider_pref"])
         access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
@@ -339,26 +350,46 @@ class ProviderRouter:
                         provider,
                         profile,
                         model.name if model else "",
-                        f"task:{card['id']}",
+                        lane_session_id(lane) if lane else f"task:{card['id']}",
                     )
-                    if not reviewing and settings["reuse"] == "task"
+                    if not reviewing
+                    and (
+                        reuse == "task" or (self.config.lane_reuse and reuse == "lane")
+                    )
                     else None
                 )
                 saved = (
                     self.state.session(key)
-                    if key and Capability.RESUME in caps
+                    if key and caps.intersection({Capability.RESUME, Capability.FORK})
                     else None
                 )
                 resume = bool(
                     saved
-                    and saved.fresh(settings["max_idle_seconds"], cwd, now=now)
+                    and Capability.RESUME in caps
+                    and saved.fresh(
+                        settings["max_idle_seconds"], None if lane else cwd, now=now
+                    )
                     and saved.compactions < settings["rotate_after_compactions"]
+                )
+                fork_parent = (
+                    replace(key, lane_id=lane_session_id(parent_lane))
+                    if key
+                    and parent_lane
+                    and first_lane_run
+                    and Capability.FORK in caps
+                    and (saved is None or saved.last_used_at is None)
+                    else None
+                )
+                parent = self.state.session(fork_parent) if fork_parent else None
+                fork = bool(
+                    parent and parent.fresh(settings["max_idle_seconds"], None, now=now)
                 )
                 rank = (
                     provider in used_providers,
                     not model or model.name in used_models if reviewing else False,
                     provider == "fake",
                     not resume,
+                    not fork,
                     headroom < 0 or account["auth_status"] != "ok",
                     preferences.index(provider)
                     if provider in preferences
@@ -381,6 +412,8 @@ class ProviderRouter:
                             (unscoped or reviewing)
                             and not write
                             and Capability.READ_ONLY in caps,
+                            bool(lane),
+                            fork_parent,
                         ),
                     )
                 )

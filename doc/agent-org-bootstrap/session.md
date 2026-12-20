@@ -16,6 +16,8 @@
 | `task` | 同一張卡被打回後重做：resume 該卡的 session，只補上打回摘要 | Phase 1 |
 | `lane` | 同一工作線（卡片的 `lane_id`，由 orchestrator 指定）的連續任務 | 依量測開啟 |
 
+`runner/config.yaml` 的 `sessions.lane_reuse` 和 `sessions.fork_on_split` 預設皆為 `false`。開啟 `lane_reuse` 後，允許重用 session 的職位有 `lane_id` 時按 lane 重用，未指定時按 `task:<card_id>`。職位設定為 `none` 時仍每次開新 session。
+
 - 能 resume 的條件（三者皆成立）：session 表的 key 命中、距上次使用 < `max_idle_seconds`、session lease 未被佔用。否則開新 session（有交接摘要就從摘要開始）。
 - 超過快取 TTL 的 resume 會全價重讀整段歷史，可能比新 session 更貴，所以 `max_idle_seconds` 不可省略。
 - 不論是否重用，Runner 組 prompt 時一律採「固定前綴（soul.md → skill 目錄與常駐 skill → 架構地圖，見 [roles.md](roles.md#skill-載入)）＋ 變動後綴（任務卡 → 上下文 → 打回摘要）」，讓新 session 也能命中前綴快取。
@@ -31,7 +33,7 @@
 
 ## Lease 與併發
 
-- 同一個 lane 同時只允許一個 run；同職位的多個實例平行處理不同的 lane，各自持有自己的 session。
+- 開啟 `lane_reuse` 時，同一 runtime 內的同名 lane 同時只允許一張卡執行或審查。不同 lane 可以平行，仍受路徑鎖與並發上限約束。
 - **session lease 必須由 Runner 強制執行**：有的 CLI 允許兩個 run 同時 resume 同一個 session，兩邊都回報成功，但歷史會分岔，其中一支的內容靜默遺失；有的 CLI 會拒絕第二個寫入者（各 CLI 行為見 [cli-adapters.md](cli-adapters.md) 的 `concurrent_writer_guard`）。被拒時 Runner 應視為「忙碌」，卡片回到 `queued`，不計入打回次數。
 
 ## 自動壓縮與輪替
@@ -42,7 +44,8 @@
 
 ## Fork（拆 lane 時使用，依量測開啟）
 
-- lane 拆成子 lane 時，可從母 lane 的 session fork（adapter 的 `fork` 能力），子 lane 直接繼承母 lane 對模組的理解。實測可同時 fork，彼此隔離，母 session 不受影響。
+- 兩個開關皆開啟時，子 lane 首次執行可從母 lane fork。母 lane 是最後一個 `/` 前的路徑，例如 `epic-auth/api` 的母 lane 是 `epic-auth`。母 session 須仍在快取期限內、沒有寫入者，且職位、版本、供應商、profile 與模型一致，adapter 也須支援 `fork`。條件不足時開新 session。
+- 同一母 session 可供多個子 lane 同時 fork。Runner 以共享租約保護 fork 期間的母 session，並在取得租約時讀取母 session 當下的累計用量。子 lane 後續以自己的 session 累計值計量。
 - fork 後第一次呼叫是否命中母 session 的快取，因 CLI 而異（見 [cli-adapters.md](cli-adapters.md)）。不命中的 CLI，母 session 很長時改用「交接摘要 ＋ 新 session」可能更划算。
 
 ## 計量與工作目錄

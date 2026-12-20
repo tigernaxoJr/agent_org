@@ -11,12 +11,12 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 - **定位**：人類唯一對話窗口。負責拆解目標、查 `roles/registry.yaml`、建立看板任務卡、設定驗收標準。
 - **開卡時**：檢索相關歷史與教訓寫進卡片（[retrieval.md](retrieval.md)）；只寫需要的模型等級，不指定實際模型（[providers.md](providers.md)）。
 - **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更，不得寫入 `roles/**`。
-- **缺職位處理**：產出 `role_request` 卡片，寫明缺口（需要什麼能力、什麼工具、為什麼現有職位不夠），交給人處理。
+- **缺職位處理**：用 `role-design` 的四題評估缺口，需要新職位時以 `propose_role` 提出草稿。
 
 ## 職位設計
 
 - **Phase 1 由人設計**：你搭配開發用的 agent，依 `org-skills/role-design/SKILL.md` 的原則產生職位包（`role.yaml`、`soul.md`）。
-- **之後自動化**：設立 role-architect 職位時，它載入同一份 `role-design` skill 接手，不必重寫原則。
+- **Phase 2 提案**：只有 orchestrator 可以呼叫 `propose_role`。工具在副本上執行 `org validate` 的校驗，通過後才寫入職位包與 registry。重新提出同一草稿會遞增版本。人可在 UI 的職位頁核准，核准後才可派工。
 - **規則**：
   1. 先比對 `registry.yaml`，能透過新增 skill 擴充既有職位，就不新增職位。
   2. 新職位必須通過 `schemas/role.schema.json` 驗證。

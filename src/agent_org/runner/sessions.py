@@ -1,4 +1,4 @@
-"""Execute task-scoped sessions with persistent usage accounting."""
+"""Execute sessions with persistent usage accounting."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, replace
@@ -18,7 +18,14 @@ def _delta(
         return result.usage
     if request.session_id is None:
         return total
-    if previous is None or result.session_id != request.session_id:
+    expected_session = (
+        result.forked
+        and result.session_id is not None
+        and result.session_id != request.session_id
+        if request.fork
+        else result.session_id == request.session_id
+    )
+    if previous is None or not expected_session:
         return None
     counters = {}
     for field in fields(Usage):
@@ -46,11 +53,12 @@ def execute_session(
     rotate_after: int,
     tools: Mapping[str, Sequence[str]],
     directory: Path,
+    parent: Session | None = None,
 ) -> tuple[RunResult, Session | None]:
     previous = (
         saved
         if saved
-        and saved.fresh(max_idle, request.cwd)
+        and saved.fresh(max_idle, None if route.lane_reuse else request.cwd)
         and Capability.RESUME in route.capabilities
         else None
     )
@@ -92,20 +100,36 @@ def execute_session(
         previous = None
     if previous:
         request = replace(request, session_id=previous.session_id)
+    elif parent:
+        request = replace(request, session_id=parent.session_id, fork=True)
     elif handoff:
         request = replace(
             request,
             prompt=f"{request.prompt}\n## Previous session handoff\n\n{handoff}\n",
         )
     result = route.adapter.run_headless(request, tools=tools)
-    usage = _delta(result, request, previous.usage_cumulative if previous else None)
+    if request.fork and (
+        not result.forked
+        or result.session_id is None
+        or result.session_id == request.session_id
+    ):
+        if result.exit_code == 0 and result.error is None:
+            result = replace(
+                result,
+                exit_code=1,
+                stderr="Adapter did not return a distinct forked session",
+                error=RunError.OTHER,
+            )
+        result = replace(result, forked=False, session_id=None)
+    baseline = parent if request.fork else previous
+    usage = _delta(result, request, baseline.usage_cumulative if baseline else None)
     if extra_call:
         usage = _sum(handoff_usage, usage)
     update = None
     if result.error not in {RunError.AUTH, RunError.QUOTA, RunError.SESSION_BUSY}:
         same = bool(previous and result.session_id == previous.session_id)
         update = Session(
-            result.session_id,
+            result.session_id if not request.fork or result.forked else None,
             str(request.cwd),
             time(),
             result.usage_cumulative,

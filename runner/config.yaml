@@ -3,6 +3,9 @@ runtime_root: ../../agent_org-runtime
 quota_low_at: 0.2
 verification:
   review: "off"
+sessions:
+  lane_reuse: false
+  fork_on_split: false
 limits:
   tokens_per_card: 200000
   tokens_per_day: 1000000

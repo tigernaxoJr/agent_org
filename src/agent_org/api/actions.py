@@ -15,7 +15,6 @@ import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from time import time
 from typing import Any, cast
 
 import yaml
@@ -24,17 +23,23 @@ from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, read_yaml
+from agent_org.roles_admin import (
+    ROLE_ID,
+    append_audit,
+    atomic_write,
+    role_registry_lock,
+)
 from agent_org.runner.providers import profile_directory
 from agent_org.validation import validate_files
 
 WHO = "human-ui"
 MAX_CONCURRENCY = 32
 NOTE_LIMIT = 500
-_ROLE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
 _TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _ACTIONS = {
     "approve_role",
+    "propose_role",
     "unblock_card",
     "set_max_concurrency",
     "set_review",
@@ -69,17 +74,6 @@ def _console_launcher(command: list[str], cwd: Path) -> bool:
         stderr=None,
     )
     return True
-
-
-def _atomic_write(path: Path, text: str) -> None:
-    handle, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
-            file.write(text)
-        os.replace(temp, path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
 
 
 def _replace_line(text: str, pattern: str, replacement: str) -> str:
@@ -150,11 +144,7 @@ class Actions:
         return self.store.path.parent / "audit.jsonl"
 
     def _audit(self, action: str, target: str, **detail: object) -> None:
-        entry = {"time": time(), "who": WHO, "action": action, "target": target}
-        if detail:
-            entry["detail"] = detail
-        with self.audit_path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        append_audit(self.store.path.parent, WHO, action, target, **detail)
 
     def _config_matches(self) -> bool:
         try:
@@ -200,7 +190,10 @@ class Actions:
                     "time": entry.get("time")
                     if isinstance(entry.get("time"), (int, float))
                     else None,
-                    "who": entry.get("who") if entry.get("who") == WHO else None,
+                    "who": entry.get("who")
+                    if (entry.get("who"), entry.get("action")) == ("orchestrator", "propose_role")
+                    or entry.get("who") == WHO
+                    else None,
                     "action": entry.get("action")
                     if entry.get("action") in _ACTIONS
                     else None,
@@ -238,8 +231,14 @@ class Actions:
         raise ActionError(404, "沒有這個操作。")
 
     def approve_role(self, role_id: str) -> dict[str, Any]:
-        if not _ROLE_ID.fullmatch(role_id):
+        if not ROLE_ID.fullmatch(role_id):
             raise ActionError(400, "職位 ID 格式不正確。")
+        with role_registry_lock(self.store.path.parent) as acquired:
+            if not acquired:
+                raise ActionError(409, "職位總表正在更新，請稍後重試。")
+            return self._approve_role(role_id)
+
+    def _approve_role(self, role_id: str) -> dict[str, Any]:
         registry_path = self.root / "roles" / "registry.yaml"
         registry = read_yaml(registry_path)
         entries = registry.get("roles") if isinstance(registry, dict) else None
@@ -294,11 +293,11 @@ class Actions:
             raise ActionError(
                 422, "核准後的職位定義沒有通過 org validate，未寫入。", details
             )
-        _atomic_write(role_path, new_role)
+        atomic_write(role_path, new_role)
         try:
-            _atomic_write(registry_path, new_registry)
+            atomic_write(registry_path, new_registry)
         except BaseException:
-            _atomic_write(role_path, role_text)
+            atomic_write(role_path, role_text)
             raise
         self._audit("approve_role", f"role:{role_id}", version=entry.get("version"))
         return {"ok": True, "role": role_id, "status": "active"}
@@ -360,11 +359,11 @@ class Actions:
             yaml.safe_load(updated),
             lambda data: data["limits"].update(max_concurrency=value),
         )
-        _atomic_write(path, updated)
+        atomic_write(path, updated)
         try:
             load_config(path)
         except BaseException:
-            _atomic_write(path, text)
+            atomic_write(path, text)
             raise
         self._audit("set_max_concurrency", "runner:config", before=current, after=value)
         return {"ok": True, "max_concurrency": value, "changed": True}

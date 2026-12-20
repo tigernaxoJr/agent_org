@@ -7,6 +7,7 @@
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
 - **打回機制**：自動檢查失敗、獨立審查有 `fail`、rebase 衝突或 rebase 後檢查失敗時，卡片回到 `queued`，`retry_count` 加一並附上失敗摘要（`rejections`）。超過上限（預設 3 次）時轉為 `blocked`。
 - **獨立審查不確定**：有 `unsure` 且沒有 `fail`，或無法取得可解析的審查結果時，卡片轉為 `blocked`，不打回也不增加 `retry_count`。
+- **人工解除封鎖**：保留 `retry_count`。最近一次 `blocked → queued` 若有人工備註，Runner 會以「人工指示」放入執行者 prompt 的變動部分。
 - **觸發模式**：
   - 主力：事件觸發（卡片進入 `queued` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
