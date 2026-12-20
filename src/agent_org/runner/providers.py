@@ -255,16 +255,23 @@ class ProviderRouter:
                 )
 
     def select(
-        self, role: dict[str, Any], card: Card, cwd: Path
+        self,
+        role: dict[str, Any],
+        card: Card,
+        cwd: Path,
+        *,
+        review_avoid: tuple[set[str], set[str]] | None = None,
     ) -> tuple[Route | None, float | None]:
         routing, settings = role["routing"], role["session"]
         tier = card.get("model_tier", routing["model_tier"])
         preferences = (routing["preferred_cli"], routing["fallback_cli"])
         allowed = set(routing["allowed_cli"])
-        if card.get("provider_pref"):
+        reviewing = review_avoid is not None
+        if not reviewing and card.get("provider_pref"):
             allowed.intersection_update(card["provider_pref"])
         access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
-        write = bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+        write = not reviewing and bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+        used_providers, used_models = review_avoid or (set(), set())
         records = provider_records(self.config.runtime_root)
         available = []
         blocked_until = []
@@ -290,7 +297,8 @@ class ProviderRouter:
                 continue
             # A degraded MCP contract may not be silently substituted for a normally MCP-capable CLI.
             if (
-                Capability.MCP_STDIO in adapter.capabilities
+                not reviewing
+                and Capability.MCP_STDIO in adapter.capabilities
                 and Capability.MCP_STDIO not in caps
             ):
                 continue
@@ -333,7 +341,7 @@ class ProviderRouter:
                         model.name if model else "",
                         f"task:{card['id']}",
                     )
-                    if settings["reuse"] == "task"
+                    if not reviewing and settings["reuse"] == "task"
                     else None
                 )
                 saved = (
@@ -347,6 +355,8 @@ class ProviderRouter:
                     and saved.compactions < settings["rotate_after_compactions"]
                 )
                 rank = (
+                    provider in used_providers,
+                    not model or model.name in used_models if reviewing else False,
                     provider == "fake",
                     not resume,
                     headroom < 0 or account["auth_status"] != "ok",
@@ -368,7 +378,9 @@ class ProviderRouter:
                             model,
                             key,
                             version,
-                            unscoped and not write,
+                            (unscoped or reviewing)
+                            and not write
+                            and Capability.READ_ONLY in caps,
                         ),
                     )
                 )

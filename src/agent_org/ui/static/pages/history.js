@@ -22,11 +22,12 @@ import { keyValues, mono, pageHead, section, segmented, stat, statePill, tag } f
 
 // ---------- 索引 ----------
 
-function indexRows(cards, filter, state) {
+function indexRows(cards, filter, state, unreviewedOnly) {
   const needle = filter.trim().toLowerCase();
   return cards.filter(
     (card) =>
       (state === "all" || card.state === state) &&
+      (!unreviewedOnly || card.review_skipped) &&
       (!needle || [card.id, card.title, card.project, card.role_id].some((v) => v && v.toLowerCase().includes(needle))),
   );
 }
@@ -34,6 +35,7 @@ function indexRows(cards, filter, state) {
 function mountIndex(root) {
   let cards = [];
   let state = "all";
+  let unreviewedOnly = false;
   const input = h("input", { class: "search", type: "search", placeholder: "搜尋標題、卡片 ID、專案或職位", "aria-label": "搜尋卡片" });
   const filters = h("div");
   const list = h("div", { class: "page-body" });
@@ -48,12 +50,21 @@ function mountIndex(root) {
           draw();
         },
       ),
+      segmented(
+        "依審查標記篩選",
+        [["all", "全部審查標記"], ["skipped", "未審查"]],
+        unreviewedOnly ? "skipped" : "all",
+        (value) => {
+          unreviewedOnly = value === "skipped";
+          draw();
+        },
+      ),
     );
     if (!cards.length) {
       list.replaceChildren(h("div", { class: "panel" }, empty("history", "還沒有任何卡片", "卡片建立後，每張卡的完整經過都會記錄在這裡。")));
       return;
     }
-    const rows = indexRows(cards, input.value, state);
+    const rows = indexRows(cards, input.value, state, unreviewedOnly);
     list.replaceChildren(
       rows.length
         ? h(
@@ -76,7 +87,7 @@ function mountIndex(root) {
                       { class: "card-col" },
                       h("a", { class: "card-cell", href }, h("span", { class: "card-cell-title" }, card.title ?? card.id ?? "—", card.kind === "role_request" ? [" ", tag("職位申請", "info")] : null), card.title ? h("span", { class: "mono card-cell-id" }, card.id) : null),
                     ),
-                    h("td", null, statePill(card.state)),
+                    h("td", null, statePill(card.state), card.review_skipped ? [" ", tag("未審查", "muted")] : null),
                     h("td", null, card.project ?? "—"),
                     h("td", null, card.role_id ?? "—"),
                     h("td", { class: "hide-sm" }, label(TIER_LABEL, card.model_tier)),
@@ -103,10 +114,10 @@ function mountIndex(root) {
 const TRANSITIONS = {
   "null>queued": ["開卡", "進入佇列，等待領取", "neutral"],
   "queued>claimed": ["領單", null, "info"],
-  "claimed>in_review": ["提交驗收", "執行完成，交給驗收", "review"],
-  "in_review>done": ["驗收通過", "卡片完成", "ok"],
-  "in_review>queued": ["驗收打回", "重新排隊，下次執行會帶上教訓", "warn"],
-  "in_review>blocked": ["打回並封鎖", "打回次數超過上限，需要人處理", "bad"],
+  "claimed>in_review": ["提交結果", "執行完成，交給 Runner 檢查", "review"],
+  "in_review>done": ["檢查通過", "卡片完成", "ok"],
+  "in_review>queued": ["打回", "重新排隊，下次執行會帶上教訓", "warn"],
+  "in_review>blocked": ["封鎖", "需要人處理", "bad"],
   "claimed>queued": ["退回佇列", "租約逾期或暫時性失敗，不計入打回", "neutral"],
   "claimed>blocked": ["封鎖", "需要人處理", "bad"],
   "queued>blocked": ["封鎖", "需要人處理", "bad"],
@@ -139,6 +150,7 @@ function runBlock(run, index, live) {
   const rate = cacheRate(run);
   const seconds = run.recorded_at != null && run.claimed_at != null ? run.recorded_at - run.claimed_at : null;
   const flags = [];
+  if (run.phase === "review") flags.push(tag("獨立審查", "info"));
   if (live) flags.push(tag("執行中", "info"));
   if (run.exit_code != null) flags.push(run.exit_code === 0 ? tag("結束碼 0", "ok") : tag(`結束碼 ${run.exit_code}`, "bad"));
   if (run.error_kind) flags.push(tag(label(ERROR_LABEL, run.error_kind), "bad"));
@@ -228,7 +240,7 @@ function timeline(data) {
           h("div", { class: "tl-title" }, event.title, ...event.extras.map((x) => [" ", x])),
           event.note ? h("div", { class: "tl-note" }, event.note) : null,
           event.reason ? h("blockquote", { class: "reason" }, h("div", { class: "reason-label" }, "打回原因"), h("div", { class: "reason-text" }, event.reason)) : null,
-          event.run ? runBlock(event.run, runIndex.get(event.run.run_id), data.card.run_id === event.run.run_id && event.run.recorded_at == null) : null,
+          event.run ? runBlock(event.run, runIndex.get(event.run.run_id), event.run.recorded_at == null && (data.card.run_id === event.run.run_id || (event.run.phase === "review" && data.card.state === "in_review"))) : null,
         ),
       ),
     ),
@@ -285,6 +297,7 @@ function mountCard(root, route) {
     head.replaceChildren(pageHead(card.title ?? h("span", { class: "mono" }, card.id ?? route.param), h("span", null, card.title ? [h("span", { class: "mono id-chip" }, card.id), " "] : null, meta), statePill(card.state)));
     document.title = `${card.title ?? card.id} · 任務歷史 · Agent Org`;
     const notes = [];
+    if (card.review_skipped) notes.push(tag("未審查", "muted"));
     if (card.dispatch_hold) notes.push(tag("暫停派工：token 預算不足", "warn"));
     if (card.waiting_capacity) notes.push(tag("等待 provider 額度", "warn"));
     if (card.has_lesson) notes.push(tag("附有教訓", "muted"));

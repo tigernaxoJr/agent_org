@@ -88,3 +88,23 @@ skills:
 ```
 
 `session` 區塊的語意見 [session.md](session.md)。
+
+## 職位自訂檢查
+
+在 `role.yaml` 的 `verify` 區塊定義自動檢查與獨立審查條件。
+
+```yaml
+verify:
+  checks:
+    - project: [test, lint]
+    - schema: schemas/report.schema.json
+    - run: scripts/check_links.py {artifact}
+  rubric:
+    - 每個結論都附資料來源
+  review_tier: low
+```
+
+- `project` 選用 `projects.yaml` 的 `test` 或 `lint`。`schema` 以 worktree 內的 JSON Schema 檢查每個已提交的 JSON artifact。
+- `run` 在 worktree 執行自訂指令，以退出碼判斷結果。`{artifact}` 會代入提交的 worktree 相對路徑，每個 artifact 各執行一次。
+- `rubric` 是可逐條判斷的條件。能自動檢查的條件寫在 `checks`。獨立審查合併 `rubric` 與卡片的 `acceptance`，`review_tier` 預設為 `low`。
+- 省略 `verify` 時，寫入類任務沿用專案的 `test` 與 `lint`。有 `verify` 時，Runner 只執行區塊列出的自訂檢查，並照常檢查提交及變更範圍。

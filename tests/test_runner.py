@@ -16,6 +16,8 @@ from agent_org import api
 from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
+from agent_org.api.http import _response
+from agent_org.board import Board
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
 from agent_org.runner.dispatch import Runner
@@ -565,6 +567,248 @@ def test_no_new_commit_is_rejected(org_repo, card):
     runner.store.create_card(card)
     runner.run_once()
     assert "Expected a new commit" in runner.store.get(card["id"])["rejections"][0]
+
+
+def _role_verification(root, verify):
+    role_file = root / "roles" / "backend-dev" / "role.yaml"
+    role = yaml.safe_load(role_file.read_text(encoding="utf-8"))
+    role["verify"] = verify
+    _write_yaml(role_file, role)
+
+
+def _review_output(*statuses):
+    return json.dumps(
+        {
+            "results": [
+                {
+                    "criterion": i,
+                    "status": status,
+                    "reason": f"Evidence for {i}: {status}",
+                }
+                for i, status in enumerate(statuses, start=1)
+            ]
+        }
+    )
+
+
+class ReviewAdapter(CommitAdapter):
+    def __init__(self, output):
+        FakeAdapter.__init__(
+            self,
+            [
+                RunResult(0, usage=Usage(1, 10, 5)),
+                RunResult(0, output, usage=Usage(2, 3, 4)),
+            ],
+        )
+        self.passing = True
+
+    def run_headless(self, request, *, tools=None):
+        if request.allow_outbox:
+            return super().run_headless(request, tools=tools)
+        assert tools == {"allow": [], "deny": []}
+        assert not any(request.cwd.iterdir())
+        return FakeAdapter.run_headless(self, request, tools=tools)
+
+
+@pytest.mark.parametrize(
+    ("output", "state", "retries"),
+    [
+        (_review_output("pass", "pass"), "done", 0),
+        (_review_output("fail", "unsure"), "queued", 1),
+        (_review_output("pass", "unsure"), "blocked", 0),
+        ("invalid JSON", "blocked", 0),
+        (_review_output("pass"), "blocked", 0),
+    ],
+)
+def test_independent_review_results(org_repo, card, output, state, retries):
+    root, _ = org_repo
+    _role_verification(root, {"rubric": ["Role criterion"]})
+    adapter = ReviewAdapter(output)
+    runner = _runner(org_repo, adapter)
+    runner.store.set_review_enabled(True)
+    runner.store.create_card(card)
+    runner.run_once()
+
+    request = adapter.requests[1]
+    assert request.session_id is None and not request.fork
+    assert request.mcp_cmd == () and request.token_budget == 84
+    assert request.cwd != adapter.requests[0].cwd
+    assert not request.instructions and "Role soul" not in request.prompt
+    assert card["description"] not in request.prompt
+    data = json.loads(request.prompt.split("\n\n", 1)[1])
+    assert data["criteria"] == ["Role criterion", *card["acceptance"]]
+    assert "+pass" in data["evidence"]
+    assert data["automatic_checks"] == ["New commit verified within card scope"]
+    final = runner.store.get(card["id"])
+    assert (final["state"], final["retry_count"], final["review_skipped"]) == (
+        state,
+        retries,
+        False,
+    )
+    assert final["rejections"] == (
+        ["Criterion 1: Evidence for 1: fail"] if retries else []
+    )
+    runs = runner.store.runs_for_card(card["id"])
+    assert [run["phase"] for run in runs] == ["execute", "review"]
+    assert runs[1]["model_tier"] == "low" and runs[1]["session_id"] is None
+    assert runs[1]["cached_input_tokens"] == 2 and runs[1]["uncached_input_tokens"] == 3
+    assert api.usage(runner.store, group_by="role")[0]["output_tokens"] == 9
+    if state == "blocked":
+        transition = runner.store.history(card["id"])[-1]
+        assert transition["lesson"] is None and transition["reason"]
+
+
+def test_review_cli_override_and_skip_flag_in_http(org_repo, card, monkeypatch, capsys):
+    root, _ = org_repo
+    adapter = CommitAdapter(passing=True, count=2)
+    runner = _runner(org_repo, adapter)
+    _write_yaml(
+        runner.config_path,
+        {
+            "runtime_root": str(runner.config.runtime_root),
+            "limits": {
+                "tokens_per_card": 100,
+                "tokens_per_day": 100,
+                "max_concurrency": 1,
+            },
+            "verification": {"review": "on"},
+        },
+    )
+    monkeypatch.setattr("agent_org.config._temp_roots", set)
+    from_file = Board(runner.store.path, review_default=True)
+    assert from_file.review_enabled() and not runner.store.review_enabled()
+    args = ["--root", str(root)]
+    assert main(["status", *args]) == 0
+    assert "Independent review: on" in capsys.readouterr().out
+    assert main(["review", "off", *args]) == 0
+    assert not from_file.review_enabled()
+    runner.store.create_card(card)
+    runner.run_once()
+    for endpoint in ("/board", f"/card_history/{card['id']}"):
+        status, body = _response(runner.store, root, endpoint)
+        assert status == 200
+        if endpoint == "/board":
+            assert body["review_enabled"] is False
+            assert body["cards"]["done"][0]["review_skipped"] is True
+        else:
+            assert body["card"]["review_skipped"] is True
+    assert main(["review", "on", *args]) == 0
+    empty = {**card, "id": "T-empty", "acceptance": []}
+    runner.store.create_card(empty)
+    runner.run_once()
+    assert len(adapter.requests) == 2
+    assert runner.store.get(empty["id"])["state"] == "done"
+    assert not runner.store.get(empty["id"])["review_skipped"]
+    assert runner.store.get(card["id"])["review_skipped"]
+    assert api.board(runner.store)["review_enabled"] is True
+
+
+def test_review_routes_to_other_provider_with_fresh_session(org_repo, card):
+    class Reviewer(FakeAdapter):
+        provider = "claude"
+        capabilities = FakeAdapter.capabilities | {
+            Capability.AUTH_STATUS,
+            Capability.RESUME,
+        }
+
+        def version(self, *, config_dir=None):
+            return "claude 1.2.3"
+
+    executor = SessionProvider(
+        RunResult(0, session_id="executor-session"), passing=True
+    )
+    reviewer = Reviewer(
+        [RunResult(0, message=_review_output("pass"), session_id="reviewer-session")]
+    )
+    runner = _provider_runner(org_repo, executor)
+    root, _ = org_repo
+    _role_verification(root, {"review_tier": "medium"})
+    runner.router.registry.register("claude", lambda: reviewer)
+    runner.store.set_review_enabled(True)
+    runner.store.create_card({**card, "provider_pref": ["codex"]})
+    runner.run_once()
+
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert [run["provider"] for run in runner.store.runs_for_card(card["id"])] == [
+        "codex",
+        "claude",
+    ]
+    assert len(executor.requests) == len(reviewer.requests) == 1
+    assert reviewer.requests[0].session_id is None
+    with runner.router.state._connect() as db:
+        rows = db.execute("SELECT session_id FROM sessions").fetchall()
+    assert [row[0] for row in rows] == ["executor-session"]
+
+
+def test_review_without_remaining_card_budget_blocks_without_retry(org_repo, card):
+    adapter = CommitAdapter(passing=True)
+    runner = _runner(org_repo, adapter, tokens_per_card=16)
+    runner.store.set_review_enabled(True)
+    runner.store.create_card(card)
+    runner.run_once()
+    final = runner.store.get(card["id"])
+    assert final["state"] == "blocked" and final["retry_count"] == 0
+    assert len(adapter.requests) == len(runner.store.runs_for_card(card["id"])) == 1
+    assert "token budget" in runner.store.history(card["id"])[-1]["reason"]
+
+
+@pytest.mark.parametrize("report", [{"count": 1}, {"count": 0}, {"count": "invalid"}])
+def test_custom_checks_validate_json_and_run_script(org_repo, card, report):
+    root, target = org_repo
+    schema = {"type": "object", "properties": {"count": {"type": "integer"}}}
+    (target / "report.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    (target / "check_report.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "assert json.loads(Path(sys.argv[1]).read_text())['count'] == 1, 'wrong count'\n",
+        encoding="utf-8",
+    )
+    git(target, "add", "report.schema.json", "check_report.py")
+    git(target, "commit", "-m", "Add fixture checks")
+    _role_verification(
+        root,
+        {
+            "checks": [
+                {"schema": "report.schema.json"},
+                {"run": "check_report.py {artifact}"},
+            ]
+        },
+    )
+
+    class ArtifactAdapter(CommitAdapter):
+        def run_headless(self, request, *, tools=None):
+            result = super().run_headless(request, tools=tools)
+            name = "test report.json"
+            (request.cwd / name).write_text(json.dumps(report), encoding="utf-8")
+            claimed = runner.store.get(card["id"])
+            runner.store.submit_result(
+                card["id"], claimed["run_id"], {"artifacts": [name]}
+            )
+            return result
+
+    # Project tests would fail. Only the declared checks run.
+    runner = _runner(org_repo, ArtifactAdapter(passing=False))
+    runner.store.create_card({**card, "scope": {"paths": ["source.txt", "*.json"]}})
+    runner.run_once()
+    final = runner.store.get(card["id"])
+    if report["count"] == 1:
+        assert final["state"] == "done"
+    else:
+        assert final["state"] == "queued" and final["retry_count"] == 1
+        assert (
+            "wrong count" if report["count"] == 0 else "JSON Schema rule type"
+        ) in final["rejections"][0]
+
+
+def test_change_outside_scope_fails_before_independent_review(org_repo, card):
+    adapter = CommitAdapter(passing=True)
+    runner = _runner(org_repo, adapter)
+    runner.store.set_review_enabled(True)
+    runner.store.create_card({**card, "scope": {"paths": ["src/**"]}})
+    runner.run_once()
+    final = runner.store.get(card["id"])
+    assert final["state"] == "queued"
+    assert final["rejections"] == ["Change outside card scope: source.txt"]
+    assert len(adapter.requests) == 1
 
 
 @pytest.mark.parametrize("daily", [False, True])

@@ -60,7 +60,9 @@ class Board:
     to worker/reviewer operations so an old run cannot change a reclaimed card.
     """
 
-    def __init__(self, path: Path, *, max_retries: int = 3) -> None:
+    def __init__(
+        self, path: Path, *, max_retries: int = 3, review_default: bool = False
+    ) -> None:
         if (
             isinstance(max_retries, bool)
             or not isinstance(max_retries, int)
@@ -69,6 +71,7 @@ class Board:
             raise ValueError("max_retries must be a non-negative integer")
         self.path = path.resolve()
         self.max_retries = max_retries
+        self.review_default = review_default
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             self._enable_wal(db)
@@ -82,7 +85,10 @@ class Board:
                     field: f"TEXT GENERATED ALWAYS AS (json_extract(body, '$.{field}')) VIRTUAL"
                     for field in ("title", "description", "acceptance", "kind")
                 }
-                | {"dispatch_hold": "TEXT"},
+                | {
+                    "dispatch_hold": "TEXT",
+                    "review_skipped": "INTEGER NOT NULL DEFAULT 0 CHECK (review_skipped IN (0, 1))",
+                },
             )
             self._ensure_columns(
                 db,
@@ -94,7 +100,20 @@ class Board:
                     "exploration_usage": "TEXT",
                     "modification_usage": "TEXT",
                     "read_only": "INTEGER NOT NULL DEFAULT 0",
+                    "phase": "TEXT NOT NULL DEFAULT 'execute' CHECK (phase IN ('execute', 'review'))",
+                    "review_of": "TEXT REFERENCES runs(run_id)",
+                    "review_input": "TEXT",
+                    "review_result": "TEXT",
                 },
+            )
+            self._ensure_columns(
+                db,
+                "board_settings",
+                {"review_enabled": "INTEGER CHECK (review_enabled IN (0, 1))"},
+            )
+            db.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor
+                   ON runs (review_of) WHERE review_of IS NOT NULL AND recorded_at IS NULL"""
             )
 
     @staticmethod
@@ -108,7 +127,11 @@ class Board:
 
     @classmethod
     def from_config(cls, config: RunnerConfig) -> Self:
-        return cls(config.board_path, max_retries=config.limits.max_retries)
+        return cls(
+            config.board_path,
+            max_retries=config.limits.max_retries,
+            review_default=config.review_enabled,
+        )
 
     @staticmethod
     def _enable_wal(db: sqlite3.Connection) -> None:
@@ -153,6 +176,7 @@ class Board:
             waiting_capacity=bool(row["waiting_capacity"]),
             capacity_reset_at=row["capacity_reset_at"],
             dispatch_hold=row["dispatch_hold"],
+            review_skipped=bool(row["review_skipped"]),
         )
         if row["state"] in ("done", "blocked"):
             body["outcome"] = row["state"]
@@ -188,9 +212,12 @@ class Board:
         if (
             card.get("retry_count")
             or card.get("rejections")
+            or card.get("review_skipped")
             or {"lesson", "outcome"} & card.keys()
         ):
-            raise ValueError("New cards cannot include prior outcomes or rejections")
+            raise ValueError(
+                "New cards cannot include prior outcomes, rejections or review flags"
+            )
         body = json.dumps(
             {**card, "retry_count": 0, "rejections": []}, ensure_ascii=False
         )
@@ -440,12 +467,24 @@ class Board:
             row = self._require_run(db, card_id, "claimed", run_id, now)
             return self._move(db, row, "in_review", now)
 
-    def review(self, card_id: str, run_id: str) -> Card:
+    def review(
+        self, card_id: str, run_id: str, *, review_skipped: bool = False
+    ) -> Card:
         """Accept a submitted run and mark the card done."""
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "in_review", run_id, now)
+            db.execute(
+                "UPDATE cards SET review_skipped = ? WHERE id = ?",
+                (review_skipped, card_id),
+            )
             return self._move(db, row, "done", now)
+
+    def block_review(self, card_id: str, run_id: str, *, reason: str) -> Card:
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", run_id, now)
+            return self._move(db, row, "blocked", now, reason=reason)
 
     def reject(
         self, card_id: str, run_id: str, *, reason: str, lesson: dict[str, Any]
@@ -580,6 +619,63 @@ class Board:
                 ).fetchone()[0]
             )
 
+    def set_review_enabled(self, enabled: bool) -> None:
+        with self._write() as db:
+            db.execute(
+                "UPDATE board_settings SET review_enabled = ? WHERE id = 1", (enabled,)
+            )
+
+    def review_enabled(self) -> bool:
+        with self._connect() as db:
+            enabled = db.execute(
+                "SELECT review_enabled FROM board_settings WHERE id = 1"
+            ).fetchone()[0]
+            return self.review_default if enabled is None else bool(enabled)
+
+    def start_review_run(
+        self,
+        card_id: str,
+        executor_run: str,
+        *,
+        limits: Limits,
+        review_input: str,
+        log: RunLog,
+    ) -> tuple[str, int] | None:
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", executor_run, now)
+            # The Runner holds the card lock. Any unfinished reviewer is orphaned.
+            db.execute(
+                """UPDATE runs SET recorded_at = ?, error_kind = 'other'
+                   WHERE review_of = ? AND recorded_at IS NULL""",
+                (now, executor_run),
+            )
+            budget = self._dispatch_budget(db, card_id, limits, now)
+            if budget <= 0:
+                return None
+            run_id = uuid4().hex
+            db.execute(
+                """INSERT INTO runs
+                   (run_id, card_id, role_id, claimed_at, phase, review_of, review_input,
+                    provider, profile, model, model_tier, cli_version, role_version)
+                   VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    card_id,
+                    self._card(row)["role_id"],
+                    now,
+                    executor_run,
+                    review_input,
+                    log.provider,
+                    log.profile,
+                    log.model,
+                    log.model_tier,
+                    log.cli_version,
+                    log.role_version,
+                ),
+            )
+            return run_id, budget
+
     def history(self, card_id: str) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute(
@@ -593,11 +689,15 @@ class Board:
                 for row in rows
             ]
 
-    def record_run(self, run_id: str, log: RunLog) -> None:
+    def record_run(
+        self, run_id: str, log: RunLog, *, review_result: dict[str, Any] | None = None
+    ) -> None:
         """Save observed results of a claimed run, independently of its card's current state."""
         fields = asdict(log)
         del fields["skills"]
         fields["retrieval"] = json.dumps(log.retrieval, ensure_ascii=False)
+        if review_result is not None:
+            fields["review_result"] = json.dumps(review_result, ensure_ascii=False)
         for field in ("exploration_usage", "modification_usage"):
             if fields[field] is not None:
                 fields[field] = json.dumps(fields[field])
@@ -694,6 +794,9 @@ class Board:
             "skills": json.loads(row["skills"]),
             "retrieval": json.loads(row["retrieval"]),
             "submission": json.loads(row["submission"]) if row["submission"] else None,
+            "review_result": json.loads(row["review_result"])
+            if row["review_result"]
+            else None,
             **{
                 field: json.loads(row[field]) if row[field] else None
                 for field in ("exploration_usage", "modification_usage")
@@ -718,7 +821,12 @@ class Board:
     def active_runs(self) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute(
-                """SELECT runs.*, cards.state FROM runs JOIN cards USING (run_id)
+                """SELECT runs.*, cards.state FROM cards JOIN runs
+                     ON (cards.run_id = runs.review_of AND runs.recorded_at IS NULL)
+                       OR (cards.run_id = runs.run_id AND NOT EXISTS (
+                         SELECT 1 FROM runs AS reviews
+                         WHERE reviews.review_of = cards.run_id AND reviews.recorded_at IS NULL
+                       ))
                    ORDER BY claimed_at, runs.run_id"""
             )
             return [self._run(row) for row in rows]

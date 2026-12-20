@@ -49,6 +49,7 @@
         }
       }
     },
+    "review_skipped": {"type": "boolean", "default": false},
     "retry_count": {"type": "integer", "minimum": 0, "default": 0},
     "rejections": {"$ref": "#/$defs/textList", "default": []},
     "outcome": {"enum": ["done", "blocked"]},

@@ -18,6 +18,7 @@
 - `lane_id`：同一個工作線的連續任務用同一個，否則省略。
 - `scope.paths`、`labels`：盡量具體，檢索與權限都靠它們。
 - **驗收標準**：每條都要能被指令或審查者檢查（例如「`pytest tests/billing` 通過」）；不要寫「品質良好」這類形容詞。需要時用 `get_skill` 讀 `verification-gate` 了解執行者如何被驗收。
+- 驗收標準盡量寫成可自動檢查的形式。
 - `context`：開卡前先用 `search_history`、`search_lessons` 查一次，把相關卡片 id 與教訓寫進 `context.related_cards`、`context.lessons`。查不到就留空，不要編造。
 
 一張卡只做一件事、一個職位能做完。太大就拆；有先後依賴就在卡片寫明。

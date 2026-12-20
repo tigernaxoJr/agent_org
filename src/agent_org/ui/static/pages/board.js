@@ -101,6 +101,7 @@ function activeTable(runs, titles) {
 
 function cardItem(card, run) {
   const badges = [];
+  if (card.review_skipped) badges.push(tag("未審查", "muted"));
   if (card.kind === "role_request") badges.push(tag("職位申請", "info"));
   if (card.rejection_count) badges.push(tag(`打回 ${card.rejection_count}`, "warn", `已被驗收打回 ${card.rejection_count} 次`));
   else if (card.retry_count) badges.push(tag(`重試 ${card.retry_count}`, "warn"));
@@ -161,7 +162,10 @@ export default {
     const body = h("div", { class: "page-body" });
     root.append(pageHead("看板", "看板是唯一真實來源：卡片狀態、誰在做、做了多久。", status), banner, body);
     return (data) => {
-      status.replaceChildren(data.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"));
+      status.replaceChildren(
+        data.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"),
+        data.review_enabled ? tag("獨立審查開啟", "ok") : tag("獨立審查關閉", "muted"),
+      );
       banner.replaceChildren(
         data.stopped
           ? h("div", { class: "banner tone-bad" }, icon("alert", 16), h("span", null, "派工已暫停：進行中的工作會做完，但不會再領新卡。恢復請執行 ", h("code", null, "org resume-dispatch"), "。"))

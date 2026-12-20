@@ -2,7 +2,7 @@
 
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
-設計來源：[提案 02](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)。
+設計來源：[提案 02](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)、[提案 05](../../proposal/05-role-verification/role-verification.md)。
 
 ## 原則
 
@@ -15,8 +15,8 @@
 
 | 端點 | 內容 |
 |---|---|
-| `board` | 各狀態的卡片；進行中的卡附上職位、run、provider/模型、已執行時間 |
-| `card_history(id)` | 時間軸：開卡、領單、每次執行、審查結果、打回原因、token 成本 |
+| `board` | 各狀態的卡片、`review_skipped` 與目前獨立審查開關 `review_enabled`；進行中的卡附上職位、run、provider/模型、已執行時間 |
+| `card_history(id)` | 卡片的 `review_skipped`；時間軸包含開卡、領單、執行、獨立審查、打回原因與 token 成本，run 的 `phase` 為 `execute` 或 `review` |
 | `providers` | 各 profile 的登入狀態、額度桶、可用等級；以及 adapter 狀態（CLI 版本是否已驗證、失效的能力） |
 | `roles` | registry、版本、`draft` / `active` |
 | `usage(group_by, since)` | 依職位、provider、日期統計 token 與快取命中率 |
@@ -27,8 +27,8 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 
 | 頁面 | 內容 |
 |---|---|
-| 看板 | 各狀態的卡片；**誰正在做**：職位、provider/模型、已執行多久 |
-| 任務歷史 | 每張卡的時間軸 |
+| 看板 | 各狀態的卡片、職位、provider/模型、已執行時間與「未審查」標籤；頂部狀態列顯示獨立審查開關 |
+| 任務歷史 | 每張卡的時間軸與「未審查」標籤，索引可篩選未審查的卡片 |
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
 | 職位 | registry 與版本 |
 | 用量 | token 用量與快取命中率 |

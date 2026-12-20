@@ -13,7 +13,7 @@ def card():
         "kind": "task",
         "project": "billing-service",
         "role_id": "backend-dev",
-        "scope": {"paths": ["src/billing/**"]},
+        "scope": {"paths": ["source.txt"]},
         "labels": ["billing", "retry"],
         "context": {"related_cards": [], "lessons": []},
     }

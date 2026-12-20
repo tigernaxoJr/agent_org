@@ -29,7 +29,8 @@ _PRIVATE_TEXT = re.compile(
     r"|(?:\b[A-Z]:[/\\]|(?<![\w/])/(?:home|Users|var|etc|tmp|opt)/)[^\s\"'<>]+",
     re.IGNORECASE,
 )
-_CHECK_FAILURE = re.compile(r"^(test|lint) failed \(exit (-?\d+)\):.*$")
+_CHECK_FAILURE = re.compile(r"^(test|lint|check-\d+-\d+) failed \(exit (-?\d+)\):.*$")
+_CHECK_ERROR = re.compile(r"^(test|lint|check-\d+-\d+): ")
 _ENUMS = {
     "kind",
     "state",
@@ -72,7 +73,7 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
         **_fields(
             row,
             "id kind project role_id state run_id outcome model_tier retry_count "
-            "waiting_capacity capacity_reset_at dispatch_hold lease_expires_at",
+            "waiting_capacity capacity_reset_at dispatch_hold lease_expires_at review_skipped",
         ),
         "title": _public_text(row.get("title"), 120),
         "rejection_count": len(row.get("rejections", [])),
@@ -86,7 +87,7 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
             row,
             "run_id card_id role_id role_version claimed_at recorded_at profile provider model model_tier "
             "cli_version exit_code resumed forked cached_input_tokens uncached_input_tokens output_tokens "
-            "error_kind exploration_usage modification_usage",
+            "error_kind exploration_usage modification_usage phase",
         ),
         "submitted": row["submission"] is not None,
         "retrieval_count": len(row["retrieval"]),
@@ -101,13 +102,13 @@ def _public_text(value: str | None, limit: int | None = None) -> str | None:
 
 def _rejection_reason(reason: str, run: dict[str, Any]) -> str | None:
     if run.get("exit_code") not in (None, 0) or run.get("error_kind"):
-        return "Executor failed before acceptance checks."
+        return "Executor failed before automatic checks."
     summary = []
     for line in reason.splitlines():
         if match := _CHECK_FAILURE.fullmatch(line):
             summary.append(f"{match[1]} failed (exit {match[2]})")
-        elif line.startswith(("test: ", "lint: ")):
-            summary.append(f"{line.split(':', 1)[0]} could not complete")
+        elif match := _CHECK_ERROR.match(line):
+            summary.append(f"{match[1]} could not complete")
         elif line.lower().startswith(("fatal:", "error:")):
             summary.append("Repository verification failed.")
         else:
@@ -137,7 +138,7 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         board["active_runs"] = [
             _fields(
                 row,
-                "card_id run_id state role_id provider profile model elapsed_seconds",
+                "card_id run_id state role_id provider profile model elapsed_seconds phase",
             )
             for row in board["active_runs"]
         ]

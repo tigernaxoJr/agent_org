@@ -59,6 +59,33 @@
         "rotate_after_compactions": {"$ref": "#/$defs/positive"}
       }
     },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "project": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {"enum": ["test", "lint"]}
+              },
+              "schema": {"$ref": "#/$defs/text"},
+              "run": {"$ref": "#/$defs/text"}
+            }
+          }
+        },
+        "rubric": {"$ref": "#/$defs/textList"},
+        "review_tier": {"enum": ["high", "medium", "low"], "default": "low"}
+      }
+    },
     "skills": {
       "type": "array",
       "items": {

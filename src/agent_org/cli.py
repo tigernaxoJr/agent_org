@@ -41,6 +41,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("mcp", "serve role-scoped board tools over stdio"),
         ("runner", "dispatch and verify queued cards"),
         ("status", "show board counts and active runs"),
+        ("review", "enable or disable independent review"),
         ("stop", "stop dispatching new cards"),
         ("resume-dispatch", "allow new dispatches"),
         ("chat", "start an interactive orchestrator"),
@@ -59,6 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--run-id", help=argparse.SUPPRESS)
         elif command == "runner":
             sub.add_argument("--once", action="store_true")
+        elif command == "review":
+            sub.add_argument("setting", choices=("on", "off"))
         elif command == "chat":
             sub.add_argument("--provider", required=True, choices=PROVIDERS)
             sub.add_argument("--profile", default="default")
@@ -99,6 +102,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             runner.run_once() if args.once else runner.run()
         elif args.command == "status":
             _status(store, root)
+        elif args.command == "review":
+            store.set_review_enabled(args.setting == "on")
+            print(f"Independent review: {args.setting}")
         elif args.command in ("stop", "resume-dispatch"):
             stopped = args.command == "stop"
             store.set_stopped(stopped)
@@ -153,6 +159,11 @@ def _serve(
 def _status(store: Board, root: Path) -> None:
     summary = api.board(store)
     print("Dispatch stopped" if summary["stopped"] else "Dispatch enabled")
+    print(
+        "Independent review: on"
+        if summary["review_enabled"]
+        else "Independent review: off"
+    )
     for state, count in summary["counts"].items():
         print(f"{state}: {count}")
     waiting = sum(card["waiting_capacity"] for card in summary["cards"]["queued"])

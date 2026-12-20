@@ -74,6 +74,7 @@ soul 只回答三件事，其餘都是多餘的：
 - [ ] `session` 區塊已設（`max_idle_seconds`、`auto_compact_tokens`）
 - [ ] `status: draft`、`version` 已填；schema 驗證通過
 - [ ] 已加入 `registry.yaml`（狀態 `draft`）
+- [ ] 已寫 `verify` 區塊，能自動檢查的條件放在 `checks`，不放入 `rubric`
 
 ## role.yaml 範本
 

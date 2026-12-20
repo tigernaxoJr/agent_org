@@ -52,6 +52,7 @@ class RunRequest:
     persistent_accounting: bool = False
     read_only: bool = False
     git_safe_dirs: tuple[Path, ...] = ()
+    allow_outbox: bool = True
 
 
 @dataclass(frozen=True)

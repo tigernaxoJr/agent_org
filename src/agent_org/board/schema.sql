@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS cards (
     lease_expires_at REAL,
     waiting_capacity INTEGER NOT NULL DEFAULT 0 CHECK (waiting_capacity IN (0, 1)),
     capacity_reset_at REAL,
+    review_skipped INTEGER NOT NULL DEFAULT 0 CHECK (review_skipped IN (0, 1)),
     CHECK ((run_id IS NOT NULL) = (state IN ('claimed', 'in_review'))),
     CHECK ((lease_expires_at IS NOT NULL) = (state = 'claimed')),
     CHECK (state = 'queued' OR waiting_capacity = 0),
@@ -36,7 +37,11 @@ CREATE TABLE IF NOT EXISTS runs (
     cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0),
     uncached_input_tokens INTEGER CHECK (uncached_input_tokens >= 0),
     output_tokens INTEGER CHECK (output_tokens >= 0),
-    retrieval TEXT NOT NULL DEFAULT '[]'
+    retrieval TEXT NOT NULL DEFAULT '[]',
+    phase TEXT NOT NULL DEFAULT 'execute' CHECK (phase IN ('execute', 'review')),
+    review_of TEXT REFERENCES runs(run_id),
+    review_input TEXT,
+    review_result TEXT
 );
 
 CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, claimed_at);
@@ -56,7 +61,8 @@ CREATE INDEX IF NOT EXISTS transitions_by_card ON transitions (card_id, id);
 
 CREATE TABLE IF NOT EXISTS board_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1))
+    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+    review_enabled INTEGER CHECK (review_enabled IN (0, 1))
 );
 
 INSERT OR IGNORE INTO board_settings (id, stopped) VALUES (1, 0);

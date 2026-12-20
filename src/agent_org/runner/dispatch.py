@@ -5,9 +5,10 @@ import subprocess
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep, time
-from typing import Any
+from typing import Any, cast
 
 from jsonschema import ValidationError
 from yaml import YAMLError
@@ -28,6 +29,15 @@ from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
 from agent_org.runner.providers import ProviderRouter, Route
 from agent_org.runner.sessions import execute_session
+from agent_org.runner.verification import (
+    REVIEW_INSTRUCTIONS,
+    check_commands,
+    review_evidence,
+    review_input,
+    review_result,
+    validate_artifacts,
+    verify_scope,
+)
 from agent_org.runner.worktree import Worktree, card_lock, git, safe_component
 from agent_org.state import Session
 
@@ -211,9 +221,6 @@ class Runner:
                 self.store.block(card_id, reason=f"Unknown project: {card['project']}")
                 return
             worktree = Worktree.for_card(project, self.config.runtime_root, card_id)
-            if card["state"] == "in_review":
-                self._review(card, worktree)
-                return
             try:
                 role_dir, role = api.role_package(self.root, card["role_id"])
             except (
@@ -225,6 +232,9 @@ class Runner:
             ) as error:
                 self.store.block(card_id, reason=_run_error(error))
                 self._cleanup(worktree)
+                return
+            if card["state"] == "in_review":
+                self._review(card, worktree, role)
                 return
             retry_at = card["capacity_reset_at"]
             if card["waiting_capacity"] and retry_at and retry_at > time():
@@ -443,15 +453,15 @@ class Runner:
                     self.store.waiting_capacity(card_id, reset_at=reset_at)
             return
         reviewed = self.store.complete(card_id, run_id)
-        self._review(reviewed, worktree)
+        self._review(reviewed, worktree, role)
 
     def _check(
-        self, worktree: Worktree, directory: Path, name: str, command: str
+        self, worktree: Worktree, directory: Path, name: str, command: str | list[str]
     ) -> str | None:
         try:
             result = subprocess.run(
                 command,
-                shell=True,
+                shell=isinstance(command, str),
                 cwd=worktree.path,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -468,52 +478,233 @@ class Runner:
             return f"{name} failed (exit {result.returncode}): {_summary(output)}"
         return None
 
-    def _review(self, card: Card, worktree: Worktree) -> None:
-        card_id, run_id = card["id"], card["run_id"]
-        directory = self.config.runtime_root / "runs" / run_id
-        run = self.store.get_run(run_id)
+    def _automatic_checks(
+        self,
+        card: Card,
+        worktree: Worktree,
+        role: dict[str, Any],
+        run: dict[str, Any],
+        directory: Path,
+    ) -> tuple[list[str], list[str]]:
         failures: list[str] = []
+        passed: list[str] = []
         try:
             if (
-                run is None
+                not run
                 or run["exit_code"] != 0
                 or run["error_kind"]
                 or not run["base_head"]
             ):
                 stderr = directory / "stderr.log"
-                raise ValueError(
+                summary = (
                     _summary(stderr.read_text(encoding="utf-8"))
                     if stderr.is_file()
-                    else "The executor did not finish successfully"
+                    else ""
                 )
+                raise ValueError(summary or "The executor did not finish successfully")
             baseline = run["base_head"]
             if run["read_only"]:
                 worktree.verify_read_only(baseline)
                 if not run["submission"]:
-                    failures.append("A read-only run must submit its result")
+                    raise ValueError("A read-only run must submit its result")
+                head = baseline
+                passed.append("Read-only worktree unchanged")
             else:
-                worktree.commit_pending(f"org({card_id}): {card['title']}")
+                worktree.commit_pending(f"org({card['id']}): {card['title']}")
                 head = worktree.verify_commit(baseline)
-                for name, command in (
-                    ("test", worktree.project.test),
-                    ("lint", worktree.project.lint),
-                ):
-                    if failure := self._check(worktree, directory, name, command):
-                        failures.append(failure)
-                if worktree.verify_commit(baseline) != head:
-                    failures.append(
-                        "The branch changed while acceptance checks were running"
-                    )
+                verify_scope(worktree, baseline, head, card["scope"]["paths"])
+                passed.append("New commit verified within card scope")
+            verify = role.get("verify")
+            checks: list[dict[str, Any]] = (
+                [] if run["read_only"] else [{"project": ["test", "lint"]}]
+            )
+            if verify is not None:
+                checks = verify.get("checks", [])
+            for index, check in enumerate(checks, start=1):
+                if "project" in check:
+                    for name in check["project"]:
+                        command = getattr(worktree.project, name)
+                        if failure := self._check(worktree, directory, name, command):
+                            failures.append(failure)
+                        else:
+                            passed.append(f"Project {name} passed")
+                elif "schema" in check:
+                    validate_artifacts(worktree, run, check["schema"])
+                    passed.append(f"JSON Schema check {index} passed")
+                else:
+                    for artifact, command in enumerate(
+                        check_commands(worktree, run, check["run"]), start=1
+                    ):
+                        if failure := self._check(
+                            worktree, directory, f"check-{index}-{artifact}", command
+                        ):
+                            failures.append(failure)
+                        else:
+                            passed.append(
+                                f"Command check {index}, invocation {artifact} passed"
+                            )
+            if run["read_only"]:
+                worktree.verify_read_only(baseline)
+            elif worktree.verify_commit(baseline) != head:
+                failures.append(
+                    "The branch changed while automatic checks were running"
+                )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
+        return failures, passed
+
+    def _independent_review(
+        self,
+        card: Card,
+        worktree: Worktree,
+        role: dict[str, Any],
+        run: dict[str, Any],
+        criteria: list[str],
+        passed: list[str],
+    ) -> dict[str, str]:
+        def unsure(reason: str) -> dict[str, str]:
+            return {"status": "unsure", "reason": reason}
+
+        try:
+            evidence = review_evidence(worktree, run)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return unsure("Independent review could not read the submitted evidence")
+        data = review_input(criteria, evidence, passed)
+        prompt = f"{REVIEW_INSTRUCTIONS}\n\n{data}"
+        input_id = sha256(prompt.encode("utf-8")).hexdigest()
+        runs = self.store.runs_for_card(card["id"])
+        for row in reversed(runs):
+            if (
+                row["review_of"] == run["run_id"]
+                and row["review_input"] == input_id
+                and row["review_result"] is not None
+            ):
+                return cast(dict[str, str], row["review_result"])
+        used_providers = {
+            row["provider"]
+            for row in runs
+            if row["phase"] == "execute" and row["provider"]
+        }
+        used_models = {
+            row["model"] for row in runs if row["phase"] == "execute" and row["model"]
+        }
+        tier = role.get("verify", {}).get("review_tier", "low")
+        route, _ = self.router.select(
+            role,
+            {**card, "model_tier": tier},
+            worktree.path,
+            review_avoid=(used_providers, used_models),
+        )
+        if route is None:
+            return unsure("Independent review has no available provider")
+        log = RunLog(
+            role_version=role["version"],
+            skill_commit_sha=self.revision,
+            provider=route.adapter.provider,
+            profile=route.profile,
+            model=route.model.name if route.model else None,
+            model_tier=tier,
+            cli_version=route.cli_version,
+            read_only=route.read_only,
+        )
+        started = self.store.start_review_run(
+            card["id"],
+            run["run_id"],
+            limits=self.config.limits,
+            review_input=input_id,
+            log=log,
+        )
+        if started is None:
+            return unsure("Independent review has no token budget remaining")
+        review_id, budget = started
+        directory = self.config.runtime_root / "runs" / review_id
+        cwd = directory / "review"
+        supports_instructions = Capability.SYSTEM_INSTRUCTIONS in route.capabilities
+        try:
+            cwd.mkdir(parents=True)
+            result = route.adapter.run_headless(
+                RunRequest(
+                    prompt=data if supports_instructions else prompt,
+                    instructions=REVIEW_INSTRUCTIONS if supports_instructions else "",
+                    cwd=cwd,
+                    timeout_seconds=role["routing"]["timeout_seconds"],
+                    model=log.model,
+                    effort=route.model.effort if route.model else None,
+                    config_dir=route.config_dir,
+                    writable_root=None if route.read_only else cwd,
+                    token_budget=budget,
+                    persistent_accounting=True,
+                    read_only=route.read_only,
+                    allow_outbox=False,
+                ),
+                tools={"allow": [], "deny": []},
+            )
+        except (
+            OSError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as error:
+            result = RunResult(
+                exit_code=1, error=RunError.OTHER, stderr=_run_error(error)
+            )
+        usage = result.usage_cumulative or result.usage or Usage()
+        verdict = (
+            review_result(result.message or result.stdout, len(criteria))
+            if result.exit_code == 0
+            and result.error is None
+            and not (result.resumed or result.forked)
+            else unsure(
+                "Independent review did not finish successfully in a fresh session"
+            )
+        )
+        self.store.record_run(
+            review_id,
+            replace(
+                log,
+                model=result.model or log.model,
+                exit_code=result.exit_code,
+                error_kind=result.error,
+                artifact_path=str(directory),
+                session_id=result.session_id,
+                resumed=result.resumed,
+                forked=result.forked,
+                cached_input_tokens=usage.cached_input_tokens,
+                uncached_input_tokens=usage.uncached_input_tokens,
+                output_tokens=usage.output_tokens,
+            ),
+            review_result=verdict,
+        )
+        self.router.observe(route, review_id, result, retry_at=time() + SWEEP_SECONDS)
+        _write_log(directory / "stdout.log", result.stdout)
+        _write_log(directory / "stderr.log", result.stderr)
+        return verdict
+
+    def _review(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> None:
+        card_id, run_id = card["id"], card["run_id"]
+        directory = self.config.runtime_root / "runs" / run_id
+        run = self.store.get_run(run_id) or {}
+        failures, passed = self._automatic_checks(card, worktree, role, run, directory)
+        enabled = self.store.review_enabled()
+        criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
+        if not failures and enabled and criteria:
+            verdict = self._independent_review(
+                card, worktree, role, run, criteria, passed
+            )
+            if verdict["status"] == "unsure":
+                self.store.block_review(card_id, run_id, reason=verdict["reason"])
+                self._cleanup(worktree)
+                return
+            if verdict["status"] == "fail":
+                failures.append(verdict["reason"])
         if failures:
-            reason = "\n".join(failures)
             final = self.store.reject(
                 card_id,
                 run_id,
-                reason=reason,
+                reason="\n".join(failures),
                 lesson={
-                    "summary": f"Resolve the acceptance failure before resubmitting: {failures[0]}",
+                    "summary": f"Resolve the verification failure before resubmitting: {failures[0]}",
                     "applies_to": {
                         "paths": card["scope"]["paths"],
                         "labels": card["labels"],
@@ -522,6 +713,6 @@ class Runner:
                 },
             )
         else:
-            final = self.store.review(card_id, run_id)
+            final = self.store.review(card_id, run_id, review_skipped=not enabled)
         if final["state"] in ("done", "blocked"):
             self._cleanup(worktree)

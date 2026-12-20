@@ -310,7 +310,7 @@ class ManifestAdapter:
         prefix = []
         if instructions and self._spec["system_instructions"].get("strategy") == "first_message":
             prefix.append(instructions)
-        if not self._spec["mcp_inline"]:
+        if request.allow_outbox and not self._spec["mcp_inline"]:
             prefix.append(OUTBOX_INSTRUCTIONS.rstrip())
         prompt = "\n\n".join([*prefix, request.prompt])
         return argv + self._args("prompt", prompt=prompt)

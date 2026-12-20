@@ -37,6 +37,7 @@ def active_runs(store: Board, *, now: float | None = None) -> list[dict[str, Any
                     "provider",
                     "profile",
                     "model",
+                    "phase",
                 )
             },
             "elapsed_seconds": max(0.0, now - row["claimed_at"]),
@@ -54,6 +55,7 @@ def board(store: Board) -> dict[str, Any]:
         "counts": {state: len(cards) for state, cards in groups.items()},
         "active_runs": active_runs(store),
         "stopped": store.is_stopped(),
+        "review_enabled": store.review_enabled(),
     }
 
 

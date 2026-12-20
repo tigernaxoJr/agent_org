@@ -1,8 +1,8 @@
 # 修訂提案 05：職位自訂驗收與審查開關
 
-- 狀態：待審
+- 狀態：已採納（2026-12-20）
 - 日期：2026-12-20
-- 修訂對象：`doc/agent-org-bootstrap/`（`roles.md`、`board.md`、`runner.md`、`status-ui.md`）、`schemas/role.schema.json`、`schemas/task.schema.json`、`runner/config.yaml`
+- 已寫入：`doc/agent-org-bootstrap/`（`roles.md`、`board.md`、`runner.md`、`status-ui.md`）、`org-skills/role-design/SKILL.md`、`roles/orchestrator/soul.md`、`schemas/role.schema.json`、`schemas/task.schema.json`、`runner/config.yaml`
 - 相關：`org-skills/verification-gate/SKILL.md`、`org-skills/role-design/SKILL.md`
 
 ---
@@ -84,6 +84,6 @@ verify:
 | `org-skills/role-design/SKILL.md` | 新職位檢查清單加上「寫 `verify` 區塊」 |
 | 文件用詞 | 「驗收檢查」改為「自動檢查」與「獨立審查」兩個詞 |
 
-## 8. 待決定
+## 8. 採納決定
 
-1. 審查結果 `unsure` 時轉 `blocked`，還是直接 `done` 並標記「待人確認」？本提案建議 `blocked`，因為比較保守。
+只有 `unsure` 而沒有 `fail` 時轉 `blocked`，由人處理，不打回也不增加 `retry_count`。獨立審查開關預設 `off`。

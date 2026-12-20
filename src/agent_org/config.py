@@ -86,6 +86,7 @@ class RunnerConfig:
     runtime_root: Path
     limits: Limits
     quota_low_at: float = 0.2
+    review_enabled: bool = False
 
     @property
     def board_path(self) -> Path:
@@ -122,6 +123,11 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
     low = data.get("quota_low_at", 0.2)
     if isinstance(low, bool) or not isinstance(low, (float, int)) or not 0 <= low <= 1:
         raise ValueError("quota_low_at must be a fraction between 0 and 1")
+    verification = _mapping(data.get("verification", {}), "verification")
+    review = verification.get("review", "off")
+    # YAML 1.1 loaders also accept unquoted on/off as booleans.
+    if review not in ("on", "off") and not isinstance(review, bool):
+        raise ValueError("verification.review must be on or off")
     return RunnerConfig(
         runtime_root=runtime_root,
         limits=Limits(
@@ -131,4 +137,5 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
             max_retries=_integer(fields, "max_retries", minimum=0, default=3),
         ),
         quota_low_at=float(low),
+        review_enabled=review is True or review == "on",
     )
