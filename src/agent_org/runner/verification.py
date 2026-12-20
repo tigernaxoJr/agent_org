@@ -47,6 +47,8 @@ def _matches(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
 
 
 def verify_scope(worktree: Worktree, base: str, head: str, paths: list[str]) -> None:
+    if not paths:
+        return
     allowed = [_relative_path(path).parts for path in paths]
     changes = git(
         worktree.path,

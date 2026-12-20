@@ -7,16 +7,18 @@ import accounts from "./pages/accounts.js";
 import board from "./pages/board.js";
 import history from "./pages/history.js";
 import roles from "./pages/roles.js";
+import settings from "./pages/settings.js";
 import usage from "./pages/usage.js";
 
 const POLL_MS = 5000;
-const PAGES = { board, history, accounts, roles, usage };
+const PAGES = { board, history, accounts, roles, usage, settings };
 const NAV = [
   ["board", "看板", "board"],
   ["history", "任務歷史", "history"],
   ["accounts", "帳號與額度", "accounts"],
   ["roles", "職位", "roles"],
   ["usage", "用量", "usage"],
+  ["settings", "設定", "settings"],
 ];
 
 const view = document.getElementById("view");
@@ -177,6 +179,8 @@ function setupTheme() {
 setupTheme();
 installTooltip(document.getElementById("tooltip"));
 window.addEventListener("hashchange", () => refresh());
+// 寫入操作成功後立即重讀，不等下一次輪詢。
+window.addEventListener("org:refresh", () => refresh());
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });

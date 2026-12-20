@@ -1,7 +1,8 @@
 // 帳號與額度：各 provider/profile 的登入狀態、額度桶、可用等級與 adapter 狀態。
 // 只顯示觀察值、來源與觀察時間；不顯示 email、組織名稱或憑證（API 本身也不提供）。
 
-import { get } from "../lib/api.js";
+import { button, commandLine, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
+import { get, post } from "../lib/api.js";
 import { cls, empty, h, icon } from "../lib/dom.js";
 import { AUTH_LABEL, BUCKET_LABEL, CAPABILITY_LABEL, clock, label, pct, shortId, TIER_LABEL, TIER_STATE_LABEL } from "../lib/format.js";
 import { mono, pageHead, rel, stat, tag } from "../lib/ui.js";
@@ -56,7 +57,59 @@ function bucketRow(bucket, now) {
   );
 }
 
-function profileCard(profile, buckets, now) {
+// 登入一律交給 CLI 的官方流程：UI 只請 Runner 開新的終端機視窗，或給出要執行的指令。
+function loginControl(provider, profile, authStatus) {
+  const root = h("div", { class: "login" });
+  let busy = false;
+  let result = null;
+  let error = null;
+  const start = async () => {
+    busy = true;
+    error = null;
+    draw();
+    try {
+      result = await post("/login", { provider, profile });
+      requestRefresh();
+    } catch (failure) {
+      error = failure;
+    } finally {
+      busy = false;
+      draw();
+    }
+  };
+  function draw() {
+    const text = busy ? "開啟中…" : authStatus === "ok" ? "重新登入" : "登入";
+    const children = [
+      h(
+        "div",
+        { class: "login-row" },
+        h("span", { class: "login-hint" }, "登入交給 CLI 的官方流程，系統不經手憑證。"),
+        button(text, { tone: authStatus === "ok" ? "ghost" : "quiet", iconName: "login", disabled: busy, onclick: start }),
+      ),
+    ];
+    if (error) children.push(errorBlock(error));
+    if (result) {
+      children.push(
+        h(
+          "div",
+          { class: "login-result" },
+          h(
+            "div",
+            { class: "login-note" },
+            result.launched ? "已在新的終端機視窗開啟登入流程，完成後這裡會自動更新。沒看到視窗時，也可以自己執行：" : "請在 org repo 目錄的終端機執行下列指令，完成後這裡會自動更新：",
+          ),
+          commandLine(result.command),
+          h("button", { type: "button", class: "login-dismiss", "aria-label": "關閉提示", onclick: () => ((result = null), draw()) }, "×"),
+        ),
+      );
+    }
+    root.replaceChildren(...children);
+  }
+  draw();
+  return root;
+}
+
+function profileCard(provider, profile, buckets, now, keep) {
   const tiers = profile.tiers && typeof profile.tiers === "object" ? Object.entries(profile.tiers) : [];
   return h(
     "div",
@@ -94,6 +147,7 @@ function profileCard(profile, buckets, now) {
     buckets.length
       ? h("div", { class: "buckets" }, ...buckets.map((b) => bucketRow(b, now)))
       : h("div", { class: "muted small pad-y" }, "尚未觀察到額度數據。Runner 探測或下一次執行後會出現。"),
+    profile.profile ? keep(`login:${provider}/${profile.profile}:${profile.auth_status}`, () => loginControl(provider, profile.profile, profile.auth_status)) : null,
   );
 }
 
@@ -148,6 +202,7 @@ export default {
   mount(root) {
     const body = h("div", { class: "page-body" });
     const openSet = new Set();
+    const keep = keeper();
     root.append(pageHead("帳號與額度", "各 provider 帳號的登入狀態、額度餘裕與可用等級。數字都是觀察值，附來源與觀察時間。"), body);
     return (data) => {
       const now = Date.now() / 1000;
@@ -179,8 +234,8 @@ export default {
             const accounts = profiles.filter((p) => p.provider === provider);
             const orphan = buckets.filter((b) => b.provider === provider && !accounts.some((p) => p.profile === b.profile));
             const cards = [
-              ...accounts.map((p) => profileCard(p, buckets.filter((b) => b.provider === provider && b.profile === p.profile), now)),
-              ...[...new Set(orphan.map((b) => b.profile))].map((name) => profileCard({ profile: name, auth_status: "unknown" }, orphan.filter((b) => b.profile === name), now)),
+              ...accounts.map((p) => profileCard(provider, p, buckets.filter((b) => b.provider === provider && b.profile === p.profile), now, keep)),
+              ...[...new Set(orphan.map((b) => b.profile))].map((name) => profileCard(provider, { profile: name, auth_status: "unknown" }, orphan.filter((b) => b.profile === name), now, keep)),
             ];
             return h(
               "section",
@@ -188,7 +243,9 @@ export default {
               h("header", { class: "provider-head" }, h("h2", { class: "provider-name" }, provider), h("div", { class: "provider-meta" }, ...adapterSummary(mine))),
               adapterWarning(mine),
               modelList(data.available_models?.[provider]),
-              cards.length ? h("div", { class: "profiles" }, ...cards) : h("div", { class: "muted small pad" }, `還沒有登入的帳號。執行 org login ${provider}。`),
+              cards.length
+                ? h("div", { class: "profiles" }, ...cards)
+                : h("div", { class: "no-profile" }, h("span", { class: "muted small" }, "還沒有登入的帳號。"), keep(`login:${provider}/default`, () => loginControl(provider, "default", "unknown"))),
               capabilityList(mine, provider, openSet),
             );
           }),

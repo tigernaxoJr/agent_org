@@ -2,8 +2,10 @@
 
 import argparse
 import getpass
+import json
 import logging
 import re
+import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -18,6 +20,7 @@ from agent_org.adapters.registry import PROVIDERS, default_registry
 from agent_org.api.http import server
 from agent_org.board import Board
 from agent_org.config import load_config
+from agent_org.index import Filters, KnowledgeIndex
 from agent_org.mcp_server import create_server, mcp_command
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.outbox import archive, ingest
@@ -48,6 +51,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("login", "authenticate a provider profile using its CLI"),
         ("api", "serve read-only JSON on localhost"),
         ("ui", "serve the web status UI on localhost"),
+        ("index", "rebuild or search the knowledge index"),
     ):
         sub = commands.add_parser(command, help=help_text)
         sub.add_argument(
@@ -72,6 +76,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--port", type=int, default=8765)
         elif command == "ui":
             sub.add_argument("--port", type=int, default=8766)
+        elif command == "index":
+            index_commands = sub.add_subparsers(dest="index_command", required=True)
+            rebuild = index_commands.add_parser(
+                "rebuild", help="rebuild from the board"
+            )
+            search = index_commands.add_parser(
+                "search", help="search indexed documents"
+            )
+            for index_command in (rebuild, search):
+                index_command.add_argument(
+                    "--root", type=Path, default=argparse.SUPPRESS
+                )
+                index_command.add_argument(
+                    "--config", type=Path, default=argparse.SUPPRESS
+                )
+            search.add_argument("query")
+            search.add_argument("--project")
+            search.add_argument("--kind", choices=("card", "lesson"))
     args = parser.parse_args(argv)
     if args.command == "validate":
         errors = validate_files(args.root, args.cards)
@@ -96,6 +118,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = Board.from_config(config)
         if args.command == "mcp":
             return _serve(store, root, args.role, args.card, args.run_id)
+        if args.command == "index":
+            index = KnowledgeIndex(config.runtime_root)
+            if args.index_command == "rebuild":
+                print(f"Rebuilt knowledge index (index_version={index.rebuild(store)})")
+            else:
+                version, hits = index.search(
+                    args.query, Filters(project=args.project), kind=args.kind
+                )
+                print(
+                    json.dumps(
+                        {"index_version": version, "results": hits}, ensure_ascii=False
+                    )
+                )
+            return 0
         if args.command == "runner":
             logging.basicConfig(level=logging.INFO)
             runner = Runner(root, config_path, config, default_registry())
@@ -114,8 +150,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command in ("api", "ui"):
             if not 0 <= args.port <= 65535:
                 raise ValueError("port must be between 0 and 65535")
-            serve = ui_server if args.command == "ui" else server
-            with serve(store, root, args.port) as http:
+            http_server = (
+                ui_server(store, root, args.port, config_path=config_path)
+                if args.command == "ui"
+                else server(store, root, args.port)
+            )
+            with http_server as http:
                 print(f"http://127.0.0.1:{http.server_port}", flush=True)
                 http.serve_forever()
     except KeyboardInterrupt:
@@ -125,6 +165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TypeError,
         ValueError,
         RuntimeError,
+        sqlite3.Error,
         ValidationError,
         YAMLError,
     ) as error:

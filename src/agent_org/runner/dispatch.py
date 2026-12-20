@@ -1,6 +1,8 @@
 """Claim, execute, and independently verify queued work."""
 
+import json
 import logging
+import sqlite3
 import subprocess
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,7 +26,16 @@ from agent_org.adapters.base import (
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
 from agent_org.config import RunnerConfig, load_projects
+from agent_org.index import KnowledgeIndex
 from agent_org.mcp_server import mcp_command
+from agent_org.runner.merge import (
+    MergeBlocked,
+    MergeConflict,
+    project_merge_lock,
+    rebase,
+    restore_branch,
+    target_head,
+)
 from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
 from agent_org.runner.providers import ProviderRouter, Route
@@ -77,6 +88,7 @@ class Runner:
         self.config_path = config_path.resolve()
         self.config = config
         self.store = Board.from_config(config)
+        self.index = KnowledgeIndex(config.runtime_root)
         self.router = ProviderRouter(self.root, config, registry)
         # A projects.yaml beside an alternate --config lets deployments keep
         # their own (private) project paths outside the org repo.
@@ -119,9 +131,13 @@ class Runner:
                 ):
                     yield card
 
-    def _cleanup(self, worktree: Worktree) -> None:
+    def _cleanup(self, worktree: Worktree, merged_sha: str | None = None) -> None:
+        if merged_sha and worktree.project.keep_merged_worktree:
+            return
         try:
             worktree.cleanup()
+            if merged_sha and not worktree.project.keep_merged_branch:
+                worktree.delete_merged_branch(merged_sha)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             LOG.warning(
                 "Worktree cleanup will be retried for %s: %s",
@@ -129,9 +145,16 @@ class Runner:
                 _run_error(error),
             )
 
+    def _index_card(self, card_id: str) -> None:
+        try:
+            self.index.update_card(self.store, card_id)
+        except Exception:
+            LOG.warning("Knowledge index update failed for %s", card_id, exc_info=True)
+
     def _maintenance(self) -> None:
         self.router.refresh()
         self.store.reclaim_expired_leases()
+        self.router.state.reclaim_expired_paths()
         self.store.refresh_budget_holds(self.config.limits)
         for state in ("done", "blocked"):
             for card in self.store.list(state=state):
@@ -142,7 +165,11 @@ class Runner:
                     worktree = Worktree.for_card(
                         project, self.config.runtime_root, card["id"]
                     )
-                    if worktree.path.exists():
+                    if worktree.path.exists() or (
+                        state == "done"
+                        and project.auto_merge
+                        and not project.keep_merged_branch
+                    ):
                         with card_lock(self.config.runtime_root, card["id"]) as locked:
                             current = self.store.get(card["id"])
                             if (
@@ -150,7 +177,17 @@ class Runner:
                                 and current
                                 and current["state"] in ("done", "blocked")
                             ):
-                                self._cleanup(worktree)
+                                merged = next(
+                                    (
+                                        row.get("merged_sha")
+                                        for row in reversed(
+                                            self.store.runs_for_card(card["id"])
+                                        )
+                                        if row.get("merged_sha")
+                                    ),
+                                    None,
+                                )
+                                self._cleanup(worktree, merged)
                 except ValueError as error:
                     LOG.warning("Cannot locate worktree for %s: %s", card["id"], error)
 
@@ -199,7 +236,13 @@ class Runner:
             self._process(card_id)
         except InvalidTransition as error:
             LOG.info("Card %s changed while processing: %s", card_id, error)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+        ):
             LOG.exception("Could not dispatch card %s", card_id)
 
     def _process(self, card_id: str) -> None:
@@ -207,6 +250,7 @@ class Runner:
             safe_component(card_id)
         except ValueError as error:
             self.store.block(card_id, reason=str(error))
+            self._index_card(card_id)
             return
         with card_lock(self.config.runtime_root, card_id) as locked:
             card = self.store.get(card_id)
@@ -219,6 +263,7 @@ class Runner:
             project = self.projects.get(card["project"])
             if project is None:
                 self.store.block(card_id, reason=f"Unknown project: {card['project']}")
+                self._index_card(card_id)
                 return
             worktree = Worktree.for_card(project, self.config.runtime_root, card_id)
             try:
@@ -231,6 +276,7 @@ class Runner:
                 YAMLError,
             ) as error:
                 self.store.block(card_id, reason=_run_error(error))
+                self._index_card(card_id)
                 self._cleanup(worktree)
                 return
             if card["state"] == "in_review":
@@ -246,6 +292,10 @@ class Runner:
                 if not card["waiting_capacity"] or retry_at != reset_at:
                     self.store.waiting_capacity(card_id, reset_at=reset_at)
                 return
+            paths = card["scope"]["paths"]
+            use_paths = bool(paths) or not route.read_only
+            if use_paths and self.router.state.paths_busy(project.id, paths):
+                return
             if card["waiting_capacity"]:
                 self.store.clear_waiting_capacity(card_id)
             timeout = role["routing"]["timeout_seconds"]
@@ -260,7 +310,57 @@ class Runner:
                 model_tier=card.get("model_tier", role["routing"]["model_tier"]),
             )
             if claimed is not None:
-                self._execute(claimed, worktree, role_dir, role, route)
+                self._run_claimed(claimed, worktree, role_dir, role, route, use_paths)
+
+    def _run_claimed(
+        self,
+        card: Card,
+        worktree: Worktree,
+        role_dir: Path,
+        role: dict[str, Any],
+        route: Route,
+        use_paths: bool,
+    ) -> None:
+        card_id, run_id = card["id"], card["run_id"]
+        project = worktree.project.id
+        state = self.router.state
+        try:
+            if use_paths and not state.acquire_paths(
+                project,
+                card_id,
+                run_id,
+                card["scope"]["paths"],
+                card["lease_expires_at"],
+            ):
+                self.store.release_dispatch(card_id, run_id, reason="path_busy")
+                return
+            try:
+                temporary = self._execute(card, worktree, role_dir, role, route)
+            finally:
+                if use_paths:
+                    state.release_paths(project, card_id, run_id)
+        except Exception:
+            try:
+                self.store.release_dispatch(
+                    card_id, run_id, reason="dispatch_interrupted"
+                )
+            except InvalidTransition:
+                pass
+            raise
+        if temporary is not None:
+            queued = self.store.requeue_no_penalty(
+                card_id,
+                run_id,
+                reason=temporary,
+                retry_at=time() + POLL_SECONDS if temporary == "session_busy" else None,
+            )
+            if temporary in ("auth", "quota"):
+                alternative, reset_at = self.router.select(role, queued, worktree.path)
+                if alternative is None:
+                    self.store.waiting_capacity(card_id, reset_at=reset_at)
+            return
+        reviewed = self.store.complete(card_id, run_id)
+        self._review(reviewed, worktree, role)
 
     def _execute(
         self,
@@ -269,7 +369,7 @@ class Runner:
         role_dir: Path,
         role: dict[str, Any],
         route: Route,
-    ) -> None:
+    ) -> TemporaryFailure | None:
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
         key = route.session_key
@@ -291,10 +391,7 @@ class Runner:
                     error_kind=RunError.SESSION_BUSY,
                 ),
             )
-            self.store.requeue_no_penalty(
-                card_id, run_id, reason="session_busy", retry_at=time() + POLL_SECONDS
-            )
-            return
+            return "session_busy"
         update: Session | None = None
         try:
             baseline = worktree.prepare()
@@ -404,6 +501,7 @@ class Runner:
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
         usage = result.usage or Usage()
+        retrieval = (self.store.get_run(run_id) or {}).get("retrieval", [])
         self.store.record_run(
             run_id,
             RunLog(
@@ -428,32 +526,19 @@ class Runner:
                 modification_usage=asdict(result.modification_usage)
                 if result.modification_usage
                 else None,
-                retrieval=result.retrieval,
+                retrieval=(*retrieval, *result.retrieval),
                 read_only=route.read_only,
                 error_kind=result.error,
             ),
         )
+        if (directory / "handoff.txt").is_file():
+            self._index_card(card_id)
         temporary_errors: dict[RunError, TemporaryFailure] = {
             RunError.AUTH: "auth",
             RunError.QUOTA: "quota",
             RunError.SESSION_BUSY: "session_busy",
         }
-        if result.error is not None and result.error in temporary_errors:
-            queued = self.store.requeue_no_penalty(
-                card_id,
-                run_id,
-                reason=temporary_errors[result.error],
-                retry_at=time() + POLL_SECONDS
-                if result.error == RunError.SESSION_BUSY
-                else None,
-            )
-            if result.error in (RunError.AUTH, RunError.QUOTA):
-                alternative, reset_at = self.router.select(role, queued, worktree.path)
-                if alternative is None:
-                    self.store.waiting_capacity(card_id, reset_at=reset_at)
-            return
-        reviewed = self.store.complete(card_id, run_id)
-        self._review(reviewed, worktree, role)
+        return temporary_errors.get(result.error) if result.error is not None else None
 
     def _check(
         self, worktree: Worktree, directory: Path, name: str, command: str | list[str]
@@ -485,6 +570,8 @@ class Runner:
         role: dict[str, Any],
         run: dict[str, Any],
         directory: Path,
+        *,
+        after_rebase: bool = False,
     ) -> tuple[list[str], list[str]]:
         failures: list[str] = []
         passed: list[str] = []
@@ -510,7 +597,8 @@ class Runner:
                 head = baseline
                 passed.append("Read-only worktree unchanged")
             else:
-                worktree.commit_pending(f"org({card['id']}): {card['title']}")
+                if not after_rebase:
+                    worktree.commit_pending(f"org({card['id']}): {card['title']}")
                 head = worktree.verify_commit(baseline)
                 verify_scope(worktree, baseline, head, card["scope"]["paths"])
                 passed.append("New commit verified within card scope")
@@ -685,6 +773,10 @@ class Runner:
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
         run = self.store.get_run(run_id) or {}
+        if run.get("merge_progress"):
+            progress = json.loads(run["merge_progress"])
+            self._merge(card, worktree, role, run, directory, progress)
+            return
         failures, passed = self._automatic_checks(card, worktree, role, run, directory)
         enabled = self.store.review_enabled()
         criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
@@ -694,25 +786,145 @@ class Runner:
             )
             if verdict["status"] == "unsure":
                 self.store.block_review(card_id, run_id, reason=verdict["reason"])
+                self._index_card(card_id)
                 self._cleanup(worktree)
                 return
             if verdict["status"] == "fail":
                 failures.append(verdict["reason"])
         if failures:
-            final = self.store.reject(
-                card_id,
-                run_id,
-                reason="\n".join(failures),
-                lesson={
-                    "summary": f"Resolve the verification failure before resubmitting: {failures[0]}",
-                    "applies_to": {
-                        "paths": card["scope"]["paths"],
-                        "labels": card["labels"],
-                    },
-                    "source_card": card_id,
+            self._reject(card, worktree, failures)
+        elif worktree.project.auto_merge and not run["read_only"]:
+            self._merge(
+                card,
+                worktree,
+                role,
+                run,
+                directory,
+                {
+                    "original": worktree.head(),
+                    "review_skipped": not enabled,
                 },
             )
         else:
-            final = self.store.review(card_id, run_id, review_skipped=not enabled)
-        if final["state"] in ("done", "blocked"):
+            self.store.review(card_id, run_id, review_skipped=not enabled)
+            self._index_card(card_id)
             self._cleanup(worktree)
+
+    def _reject(self, card: Card, worktree: Worktree, failures: list[str]) -> None:
+        card_id = card["id"]
+        final = self.store.reject(
+            card_id,
+            card["run_id"],
+            reason="\n".join(failures),
+            lesson={
+                "summary": f"Resolve the verification failure before resubmitting: {failures[0]}",
+                "applies_to": {
+                    "paths": card["scope"]["paths"],
+                    "labels": card["labels"],
+                },
+                "source_card": card_id,
+            },
+        )
+        self._index_card(card_id)
+        if final["state"] == "blocked":
+            self._cleanup(worktree)
+
+    def _merge(
+        self,
+        card: Card,
+        worktree: Worktree,
+        role: dict[str, Any],
+        run: dict[str, Any],
+        directory: Path,
+        progress: dict[str, Any],
+    ) -> None:
+        card_id, run_id = card["id"], run["run_id"]
+        project = worktree.project
+        with project_merge_lock(self.config.runtime_root, project):
+            candidate = progress.get("candidate")
+            default_ref = f"refs/heads/{project.default_branch}"
+            if (
+                not candidate
+                or git(
+                    project.repo,
+                    "merge-base",
+                    "--is-ancestor",
+                    candidate,
+                    default_ref,
+                    check=False,
+                ).returncode
+                != 0
+            ):
+                original = progress["original"]
+                try:
+                    if run.get("merge_progress"):
+                        restore_branch(worktree, original)
+                    base = target_head(project)
+                    progress.pop("candidate", None)
+                    self.store.record_merge(card_id, run_id, progress=progress)
+                    rebase(worktree, run["base_head"], base)
+                    failures, _ = self._automatic_checks(
+                        card,
+                        worktree,
+                        role,
+                        {**run, "base_head": base},
+                        directory / "merge",
+                        after_rebase=True,
+                    )
+                    if failures:
+                        restore_branch(worktree, original)
+                        reason = "Post-rebase automatic checks failed"
+                        self.store.record_merge(
+                            card_id, run_id, error="\n".join([reason, *failures])
+                        )
+                        self._reject(card, worktree, [reason, *failures])
+                        return
+                    candidate = worktree.head()
+                    if target_head(project) != base:
+                        LOG.info(
+                            "Target branch advanced while checking %s; retrying merge on the next pass",
+                            card_id,
+                        )
+                        return
+                    self.store.record_merge(
+                        card_id, run_id, progress={**progress, "candidate": candidate}
+                    )
+                    result = git(
+                        project.repo,
+                        "merge",
+                        "--ff-only",
+                        "--no-autostash",
+                        candidate,
+                        check=False,
+                    )
+                    if (
+                        result.returncode
+                        and git(
+                            project.repo,
+                            "merge-base",
+                            "--is-ancestor",
+                            candidate,
+                            default_ref,
+                            check=False,
+                        ).returncode
+                        != 0
+                    ):
+                        raise MergeBlocked("Target repo refused the fast-forward merge")
+                except MergeBlocked as error:
+                    restore_branch(worktree, original)
+                    reason = str(error)
+                    self.store.record_merge(card_id, run_id, error=reason)
+                    self.store.block_review(card_id, run_id, reason=reason)
+                    self._index_card(card_id)
+                    self._cleanup(worktree)
+                    return
+                except MergeConflict as error:
+                    reason = str(error)
+                    self.store.record_merge(card_id, run_id, error=reason)
+                    self._reject(card, worktree, [reason])
+                    return
+            self.store.finish_merge(
+                card_id, run_id, candidate, review_skipped=progress["review_skipped"]
+            )
+            self._index_card(card_id)
+            self._cleanup(worktree, candidate)

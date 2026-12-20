@@ -87,7 +87,7 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
             row,
             "run_id card_id role_id role_version claimed_at recorded_at profile provider model model_tier "
             "cli_version exit_code resumed forked cached_input_tokens uncached_input_tokens output_tokens "
-            "error_kind exploration_usage modification_usage phase",
+            "error_kind exploration_usage modification_usage phase merged_sha",
         ),
         "submitted": row["submission"] is not None,
         "retrieval_count": len(row["retrieval"]),
@@ -170,9 +170,13 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
             "rejections": rejections,
             "transitions": [
                 {
-                    **_fields(row, "id card_id run_id from_state to_state occurred_at"),
+                    **_fields(row, "id card_id run_id from_state to_state occurred_at merged_sha"),
                     "has_reason": bool(row["reason"]),
                     "has_lesson": bool(row["lesson"]),
+                    # Only a person unblocks a card; that reason is their own note.
+                    "note": _public_text(row["reason"], 500)
+                    if row["from_state"] == "blocked" and row["to_state"] == "queued"
+                    else None,
                 }
                 for row in history["transitions"]
             ],

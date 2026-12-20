@@ -1,5 +1,5 @@
 id: orchestrator
-version: "1"
+version: "2"
 status: active
 title: "Task Orchestrator"
 capabilities:
@@ -19,8 +19,8 @@ tools:
     - get_card
     - get_skill
     - get_capacity
-    - search_history
-    - search_lessons
+    - search_history             # 開卡前按目標專案查相似卡片
+    - search_lessons             # 開卡前按目標專案查可用的教訓
   deny:
     - destructive_shell
     - write_roles               # 不得寫入 roles/**

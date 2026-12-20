@@ -194,3 +194,9 @@ class Worktree:
             git(
                 self.project.repo, "worktree", "remove", "--force", os.fspath(self.path)
             )
+
+    def delete_merged_branch(self, merged_sha: str) -> None:
+        ref = f"refs/heads/{self.branch}"
+        tip = git(self.project.repo, "rev-parse", "--verify", ref, check=False)
+        if tip.returncode == 0 and tip.stdout.strip() == merged_sha:
+            git(self.project.repo, "update-ref", "-d", ref, merged_sha)

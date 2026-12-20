@@ -2,9 +2,14 @@ import asyncio
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from threading import Barrier, Event
 from time import time
 
 import pytest
@@ -125,6 +130,7 @@ def org_repo(tmp_path):
         "id": "billing-service",
         "repo": str(target),
         "default_branch": "main",
+        "auto_merge": False,
         "test": _python_command(
             "from pathlib import Path; p=Path('source.txt'); "
             "assert 'pass' in p.read_text(), 'fixture test failure'"
@@ -167,13 +173,22 @@ class CommitAdapter(FakeAdapter):
 
 
 def _runner(
-    org_repo, adapter, *, tokens_per_card=100, tokens_per_day=100, max_retries=3
+    org_repo,
+    adapter,
+    *,
+    tokens_per_card=100,
+    tokens_per_day=100,
+    max_retries=3,
+    max_concurrency=1,
 ):
     root, _ = org_repo
     config = RunnerConfig(
         root.parent / "runtime",
         Limits(
-            tokens_per_card, tokens_per_day, max_concurrency=1, max_retries=max_retries
+            tokens_per_card,
+            tokens_per_day,
+            max_concurrency=max_concurrency,
+            max_retries=max_retries,
         ),
     )
     registry = AdapterRegistry()
@@ -184,6 +199,243 @@ def _runner(
     registry.get("codex").capabilities = frozenset()
     registry.get("claude").capabilities = frozenset()
     return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+def _merge_runner(org_repo, adapter, *, keep=False, keep_worktree=False):
+    runner = _runner(org_repo, adapter)
+    project = runner.projects["billing-service"]
+    runner.projects[project.id] = replace(
+        project,
+        auto_merge=True,
+        keep_merged_branch=keep,
+        keep_merged_worktree=keep_worktree,
+    )
+    return runner
+
+
+@pytest.mark.parametrize("scope", [["src/bill/**"], []])
+def test_path_locks_gate_parallel_runner_dispatch(org_repo, card, scope):
+    release, first, disjoint = Event(), Event(), Event()
+
+    class GatedAdapter(FakeAdapter):
+        def run_headless(self, request, *, tools=None):
+            if request.cwd.name == card["id"]:
+                first.set()
+                assert release.wait(20)
+            elif request.cwd.name == "T-0003":
+                disjoint.set()
+            return RunResult(1, "", stderr="End fixture run")
+
+    runner = _runner(org_repo, GatedAdapter([]), max_concurrency=3)
+    runner.store.create_card({**card, "scope": {"paths": scope}})
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(runner._process, card["id"])
+        try:
+            assert first.wait(10)
+            for id, paths in (
+                ("T-0002", ["src/bill/items/*.py"]),
+                ("T-0003", ["src/accounts/**"]),
+            ):
+                runner.store.create_card({**card, "id": id, "scope": {"paths": paths}})
+            runner.run_once()
+            assert disjoint.is_set() == bool(scope)
+            assert runner.store.get("T-0002")["state"] == "queued"
+            assert runner.store.get("T-0002")["retry_count"] == 0
+            assert runner.store.runs_for_card("T-0002") == []
+        finally:
+            release.set()
+        task.result()
+    assert not runner.router.state.paths_busy(card["project"], ["src/bill/**"])
+
+
+def test_expired_card_lease_reclaims_path_lock(org_repo, card, monkeypatch):
+    runner = _runner(org_repo, FakeAdapter([]))
+    now = 100.0
+    monkeypatch.setattr("agent_org.board.time", lambda: now)
+    monkeypatch.setattr("agent_org.state.time", lambda: now)
+    runner.store.create_card(card)
+    claim = runner.store.claim(card["id"], lease_seconds=5)
+    paths = card["scope"]["paths"]
+    state = runner.router.state
+    args = (card["project"], card["id"])
+    assert state.acquire_paths(*args, claim["run_id"], paths, claim["lease_expires_at"])
+    assert not state.acquire_paths(args[0], "T-0002", "other", paths, 200)
+    now = 106.0
+    runner._maintenance()
+    assert runner.store.get(card["id"])["state"] == "queued"
+    assert state.acquire_paths(*args, "new", paths, 200)
+    state.release_paths(*args, claim["run_id"])
+    assert state.paths_busy(args[0], paths)
+
+
+@pytest.mark.parametrize(
+    ("keep", "keep_worktree"), [(False, False), (True, False), (False, True)]
+)
+def test_merge_fast_forwards_latest_main_and_logs_sha(
+    org_repo, card, keep, keep_worktree
+):
+    root, target = org_repo
+    initial = git(target, "rev-parse", "HEAD").stdout.strip()
+
+    class AdvancingAdapter(CommitAdapter):
+        def run_headless(self, request, *, tools=None):
+            result = super().run_headless(request, tools=tools)
+            (target / "upstream.txt").write_text("upstream", encoding="utf-8")
+            git(target, "add", "upstream.txt")
+            git(target, "commit", "-m", "Upstream change")
+            self.upstream = git(target, "rev-parse", "HEAD").stdout.strip()
+            return result
+
+    adapter = AdvancingAdapter(passing=True)
+    runner = _merge_runner(org_repo, adapter, keep=keep, keep_worktree=keep_worktree)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    head = git(target, "rev-parse", "HEAD").stdout.strip()
+    assert (
+        head != initial
+        and git(target, "rev-parse", "HEAD^").stdout.strip() == adapter.upstream
+    )
+    assert (target / "source.txt").read_text(encoding="utf-8").endswith("pass\n")
+    runner.run_once()
+    assert (
+        runner.config.runtime_root / "worktrees" / card["id"]
+    ).exists() == keep_worktree
+    assert bool(git(target, "branch", "--list", f"org/{card['id']}").stdout) == (
+        keep or keep_worktree
+    )
+    assert runner.store.runs_for_card(card["id"])[0]["merged_sha"] == head
+    assert runner.store.history(card["id"])[-1]["merged_sha"] == head
+    status, history = _response(runner.store, root, f"/card_history/{card['id']}")
+    assert status == 200 and history["transitions"][-1]["merged_sha"] == head
+    assert history["runs"][0]["merged_sha"] == head
+
+
+def test_parallel_execution_serializes_project_merges(org_repo, card):
+    _, target = org_repo
+    ready = Barrier(2, timeout=15)
+
+    class ParallelAdapter(FakeAdapter):
+        def run_headless(self, request, *, tools=None):
+            filename = f"{request.cwd.name}.txt"
+            (request.cwd / filename).write_text(filename, encoding="utf-8")
+            git(request.cwd, "add", filename)
+            git(request.cwd, "commit", "-m", filename)
+            ready.wait()
+            return RunResult(0, "OK")
+
+    runner = _runner(org_repo, ParallelAdapter([]), max_concurrency=2)
+    project = runner.projects[card["project"]]
+    runner.projects[project.id] = replace(
+        project, auto_merge=True, test=_python_command("print('OK')")
+    )
+    ids = [card["id"], "T-0124"]
+    for id in ids:
+        runner.store.create_card({**card, "id": id, "scope": {"paths": [f"{id}.txt"]}})
+    runner.run_once()
+    for id in ids:
+        assert runner.store.get(id)["state"] == "done"
+        assert (target / f"{id}.txt").exists()
+    merged = {runner.store.history(id)[-1]["merged_sha"] for id in ids}
+    assert set(git(target, "log", "-2", "--format=%H").stdout.splitlines()) == merged
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_rebase_conflict_or_recheck_failure_rejects(org_repo, card, conflict):
+    _, target = org_repo
+
+    class AdvancingAdapter(CommitAdapter):
+        def run_headless(self, request, *, tools=None):
+            result = super().run_headless(request, tools=tools)
+            filename = "source.txt" if conflict else "breaking.txt"
+            (target / filename).write_text("upstream conflict\n", encoding="utf-8")
+            git(target, "add", filename)
+            git(target, "commit", "-m", "Upstream change")
+            self.upstream = git(target, "rev-parse", "HEAD").stdout
+            self.original = git(request.cwd, "rev-parse", "HEAD").stdout
+            return result
+
+    adapter = AdvancingAdapter(passing=True)
+    runner = _merge_runner(org_repo, adapter)
+    project = runner.projects[card["project"]]
+    runner.projects[project.id] = replace(
+        project,
+        test=_python_command(
+            "from pathlib import Path; assert not Path('breaking.txt').exists(), 'upstream broke test'"
+        ),
+    )
+    runner.store.create_card(card)
+    runner.run_once()
+    rejected = runner.store.get(card["id"])
+    assert rejected["state"] == "queued" and rejected["retry_count"] == 1
+    assert (
+        "Rebase conflict in: source.txt" if conflict else "upstream broke test"
+    ) in rejected["rejections"][0]
+    assert git(target, "rev-parse", "HEAD").stdout == adapter.upstream
+    assert git(target, "rev-parse", f"org/{card['id']}").stdout == adapter.original
+    assert runner.store.runs_for_card(card["id"])[0]["merge_error"]
+
+
+@pytest.mark.parametrize("dirty", [True, False])
+def test_merge_blocks_if_target_checkout_is_unavailable(org_repo, card, dirty):
+    _, target = org_repo
+    if dirty:
+        (target / "untracked.txt").touch()
+    else:
+        git(target, "switch", "-c", "other")
+    runner = _merge_runner(org_repo, CommitAdapter(passing=True))
+    runner.store.create_card(card)
+    runner.run_once()
+    blocked = runner.store.get(card["id"])
+    assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
+    reason = runner.store.history(card["id"])[-1]["reason"]
+    assert ("uncommitted changes" if dirty else "default branch") in reason
+    assert runner.store.runs_for_card(card["id"])[0]["merge_error"] == reason
+    assert git(target, "branch", "--list", f"org/{card['id']}").stdout
+
+
+def test_merge_recovers_after_git_succeeded_before_board_update(
+    org_repo, card, monkeypatch
+):
+    _, target = org_repo
+    runner = _merge_runner(org_repo, CommitAdapter(passing=True))
+    runner.store.create_card(card)
+    with monkeypatch.context() as patch:
+
+        def interrupted(*args, **kwargs):
+            raise RuntimeError("Interrupted after fast-forward")
+
+        patch.setattr(runner.store, "finish_merge", interrupted)
+        runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "in_review"
+    head = git(target, "rev-parse", "HEAD").stdout.strip()
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert runner.store.history(card["id"])[-1]["merged_sha"] == head
+
+
+def test_merge_retries_if_target_advances_during_checks(org_repo, card, monkeypatch):
+    _, target = org_repo
+    runner = _merge_runner(org_repo, CommitAdapter(passing=True))
+    runner.store.create_card(card)
+    checks = runner._automatic_checks
+
+    def advancing(*args, after_rebase=False):
+        result = checks(*args, after_rebase=after_rebase)
+        if after_rebase:
+            (target / "extra.txt").write_text("new base", encoding="utf-8")
+            git(target, "add", "extra.txt")
+            git(target, "commit", "-m", "Advance during merge checks")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_automatic_checks", advancing)
+        runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "in_review"
+    upstream = git(target, "rev-parse", "HEAD").stdout
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert git(target, "rev-parse", "HEAD^").stdout == upstream
 
 
 class SessionProvider(FakeAdapter):
@@ -304,6 +556,9 @@ def test_compaction_rotates_with_handoff(org_repo, card):
     runner.run_once()
     assert [request.session_id for request in retry.requests] == ["old", None]
     assert "Progress and pending checks" in retry.requests[1].prompt
+    assert runner.index.search("pending checks", kind="handoff")[1][0]["summary"] == (
+        "Progress and pending checks"
+    )
     last = api.card_history(runner.store, card["id"])["runs"][-1]
     assert (
         last["session_id"],
@@ -488,6 +743,137 @@ def test_submit_is_self_assessment_and_skills_are_logged(org_repo, card):
     assert run["skills"][0]["name"] == "dynamic"
 
 
+def test_stdio_retrieval_enforces_project_and_preserves_run_log(org_repo, card, lesson):
+    async def retrieve():
+        async with (
+            stdio_client(_stdio(runner, "backend-dev", card["id"])) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            assert {"search_history", "search_lessons", "get_card"} <= tools
+
+            async def call(tool, arguments):
+                result = await session.call_tool(tool, arguments)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            args = {"query": "payment", "k": 10}
+            cards = (await call("search_history", args))["result"]
+            assert len(cards) == 1 and cards[0]["id"] == "T-0124"
+            assert set(cards[0]) == {"id", "summary"}
+            other_args = {**args, "filters": {"project": "other"}}
+            assert (await call("search_history", other_args))["result"] == []
+            lessons = (await call("search_lessons", {**args, "paths": ["source.txt"]}))[
+                "result"
+            ]
+            assert len(lessons) == 1 and lessons[0]["summary"] == lesson["summary"]
+            visible = await call("get_card", {"id": "T-0124"})
+            visible = visible.get("result", visible)
+            assert (
+                visible["id"] == "T-0124"
+                and visible["history"][-1]["to_state"] == "done"
+            )
+            hidden = await call("get_card", {"id": "T-0125"})
+            assert hidden is None or hidden == {"result": None}
+            return lessons[0]["id"]
+
+    class RetrievalAdapter(CommitAdapter):
+        lesson_id = None
+
+        def run_headless(self, request, *, tools=None):
+            self.lesson_id = asyncio.run(retrieve())
+            return super().run_headless(request, tools=tools)
+
+    adapter = RetrievalAdapter(passing=True)
+    runner = _runner(org_repo, adapter)
+    for role_id in ("orchestrator", "backend-dev"):
+        role_path = runner.root / "roles" / role_id / "role.yaml"
+        role = yaml.safe_load(role_path.read_text(encoding="utf-8"))
+        role["tools"]["allow"].extend(("search_history", "search_lessons"))
+        _write_yaml(role_path, role)
+    for id, project in (("T-0124", card["project"]), ("T-0125", "other")):
+        runner.store.create_card({**card, "project": project, "id": id})
+        claim = runner.store.claim(id, lease_seconds=60)
+        runner.store.complete(id, claim["run_id"])
+        runner.store.reject(
+            id, claim["run_id"], reason="Fixture", lesson={**lesson, "source_card": id}
+        )
+        claim = runner.store.claim(id, lease_seconds=60)
+        runner.store.complete(id, claim["run_id"])
+        runner.store.review(id, claim["run_id"])
+    assert runner.index.rebuild(runner.store) == 1
+
+    async def orchestrator_retrieves():
+        async with (
+            stdio_client(_stdio(runner, "orchestrator")) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            assert (
+                await session.call_tool("search_history", {"query": "payment"})
+            ).isError
+            result = await session.call_tool(
+                "search_lessons", {"query": "payment", "project": "other"}
+            )
+            assert not result.isError
+            assert len(result.structuredContent["result"]) == 1
+            return result.structuredContent["result"][0]["id"]
+
+    interactive_hit = asyncio.run(orchestrator_retrieves())
+    with closing(sqlite3.connect(runner.store.path)) as db:
+        log = json.loads(
+            db.execute("SELECT retrieval FROM interactive_runs").fetchone()[0]
+        )
+    assert log == [
+        {
+            "tool": "search_lessons",
+            "query": "payment",
+            "ids": [interactive_hit],
+            "index_version": 1,
+        }
+    ]
+
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    runs = runner.store.runs_for_card(card["id"])
+    entries = runs[0]["retrieval"]
+    assert [entry["tool"] for entry in entries] == [
+        "search_history",
+        "search_history",
+        "search_lessons",
+        "get_card",
+        "get_card",
+    ]
+    assert [entry["ids"] for entry in entries] == [
+        ["T-0124"],
+        [],
+        [adapter.lesson_id],
+        ["T-0124"],
+        [],
+    ]
+    assert all(entry["index_version"] == 1 for entry in entries)
+    assert [entry["query"] for entry in entries] == [
+        "payment",
+        "payment",
+        "payment",
+        "T-0124",
+        "T-0125",
+    ]
+    assert runner.index.search(card["id"], kind="card")[1][0]["id"] == card["id"]
+
+
+def test_index_failure_does_not_stop_dispatch(org_repo, card, caplog):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    runner.index.path.mkdir(parents=True)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert not (runner.config.runtime_root / "worktrees" / card["id"]).exists()
+    assert f"Knowledge index update failed for {card['id']}" in caplog.text
+
+
 def test_rejection_then_block_preserves_branch(org_repo, card):
     _, target = org_repo
     runner = _runner(org_repo, CommitAdapter(passing=False, count=2), max_retries=1)
@@ -498,9 +884,15 @@ def test_rejection_then_block_preserves_branch(org_repo, card):
     assert rejected["state"] == "queued"
     assert "fixture test failure" in rejected["rejections"][0]
     assert worktree.exists()
+    assert runner.index.search("fixture test failure", kind="card")[1] == []
+    assert runner.index.search("fixture test failure", kind="lesson")[1]
     runner.run_once()
     assert runner.store.get(card["id"])["state"] == "blocked"
     assert not worktree.exists()
+    assert (
+        runner.index.search("fixture test failure", kind="card")[1][0]["id"]
+        == card["id"]
+    )
     assert git(target, "show", f"org/{card['id']}:source.txt").stdout.count("fail") == 2
 
 
@@ -878,10 +1270,18 @@ def test_role_version_prefix_stable_across_cards(org_repo, card):
     assert prefix.index("Preloaded content") < prefix.index("Architecture fixture")
     assert "Dynamic skill content" not in prefix
     first_task = task_prompt(prefix, card)
-    other_task = task_prompt(second, {**card, "id": "T-9999"})
+    context = {
+        "related_cards": ["T-0042"],
+        "lessons": [{"id": "lesson:1", "summary": "Save this lesson"}],
+    }
+    other_task = task_prompt(second, {**card, "id": "T-9999", "context": context})
     assert first_task != other_task
     assert (
         first_task.encode()[: len(prefix.encode())]
         == other_task.encode()[: len(prefix.encode())]
     )
     assert json.dumps(card["title"]) in first_task
+    assert "Save this lesson" not in second and "T-0042" not in second
+    assert (
+        json.loads(other_task[len(second) :].split("\n\n", 1)[1])["context"] == context
+    )

@@ -45,13 +45,19 @@ Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請�
 
 職位在自己的 worktree 分支自行 commit，不 push、不 merge。CLI 沙盒無法寫入 `.git` 時，由 Runner 代為 commit，作者固定為 `Agent Org Runner`。
 
+Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序取得鎖，離開時反向釋放。路徑鎖在卡片 lease 到期時回收。只有能確定 glob 不相交的卡片才可平行執行。
+
+寫入卡通過驗收後加入合併佇列。同一專案一次處理一張卡，先在卡片 worktree rebase 到預設分支最新版本，再重跑自動檢查，最後 fast-forward 並標記 `done`。衝突會中止 rebase 並附衝突檔案打回。目標 repo 有未提交變更、未在預設分支或有未完成的 Git 操作時，卡片轉 `blocked`。
+
+`projects.yaml` 的 `auto_merge` 預設為 `true`。設為 `false` 時驗收通過即完成，保留卡片分支供人合併。自動合併成功後預設移除 worktree 和分支，可用 `keep_merged_branch: true` 保留分支，或用 `keep_merged_worktree: true` 同時保留兩者。
+
 ## 四層驗收
 
 1. **執行者自評**。依 `verification-gate` 檢查並提交結果與 artifact。
 2. **自動檢查**。Runner 檢查新 commit 與變更範圍，並執行職位的 `verify.checks`。既有寫入類職位省略 `verify` 時，沿用專案的 `test` 和 `lint`。自動檢查失敗時打回。
-3. **獨立審查**。開關開啟且有 `rubric` 或卡片 `acceptance` 時，自動檢查全數通過才執行。Runner 以 `review_tier` 選擇模型，優先避開執行者用過的 provider 與模型。全新 session 只取得條件、diff 或 artifact，以及自動檢查摘要。每條回傳 `pass`、`fail` 或 `unsure` 與理由。全數通過即完成，有 `fail` 即打回，只有 `unsure` 或無法解析時轉 `blocked`。審查用量計入卡片及每日預算。
+3. **獨立審查**。開關開啟且有 `rubric` 或卡片 `acceptance` 時，自動檢查全數通過才執行。Runner 以 `review_tier` 選擇模型，優先避開執行者用過的 provider 與模型。全新 session 只取得條件、diff 或 artifact，以及自動檢查摘要。每條回傳 `pass`、`fail` 或 `unsure` 與理由。全數通過即通過驗收，有 `fail` 即打回，只有 `unsure` 或無法解析時轉 `blocked`。審查用量計入卡片及每日預算。
 4. **人**。處理 `blocked` 的卡片，檢視與合併分支。
 
 獨立審查的 JSON 回應使用 `results` 陣列，每條包含從 1 起算的 `criterion`、判定 `status` 和理由 `reason`。
 
-`runner/config.yaml` 的 `verification.review` 預設為 `off`。`org review on|off` 將覆寫值保存在 runtime，`org status` 和網頁 UI 顯示生效設定。關閉時，自動檢查通過即完成並標記 `review_skipped: true`。重新開啟只影響尚未完成的卡片。
+`runner/config.yaml` 的 `verification.review` 預設為 `off`。`org review on|off` 將覆寫值保存在 runtime，`org status` 和網頁 UI 顯示生效設定。關閉時，自動檢查通過即可進入合併流程或直接完成。卡片完成時標記 `review_skipped: true`。重新開啟只影響尚未完成的卡片。

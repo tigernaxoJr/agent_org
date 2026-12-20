@@ -1,6 +1,7 @@
 // 任務歷史：卡片索引，以及單張卡的時間軸（領單、每次執行、驗收、打回、token 成本）。
 
-import { get } from "../lib/api.js";
+import { action, keeper, noteField } from "../lib/actions.js";
+import { get, post } from "../lib/api.js";
 import { cls, empty, h, icon } from "../lib/dom.js";
 import {
   cacheRate,
@@ -215,10 +216,11 @@ function timeline(data) {
     const run = key === "queued>claimed" ? runs.find((r) => r.run_id === t.run_id) : null;
     const extras = [];
     const reason = t.from_state === "in_review" && t.has_reason ? takeReason(t) : null;
-    if (t.has_reason && !reason) extras.push(tag("已記錄原因", "muted", "原因內容不經讀取 API 公開"));
+    const humanNote = key === "blocked>queued" ? t.note : null;
+    if (t.has_reason && !reason && !humanNote) extras.push(tag("已記錄原因", "muted", "原因內容不經讀取 API 公開"));
     if (t.has_lesson) extras.push(tag("附教訓", "muted", "下次執行會帶上這則教訓"));
     if (run) placed.add(run.run_id);
-    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason });
+    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason, humanNote });
   }
   for (const run of runs) {
     if (!placed.has(run.run_id)) events.push({ at: run.claimed_at, title: "執行", tone: "info", extras: [], run });
@@ -240,6 +242,7 @@ function timeline(data) {
           h("div", { class: "tl-title" }, event.title, ...event.extras.map((x) => [" ", x])),
           event.note ? h("div", { class: "tl-note" }, event.note) : null,
           event.reason ? h("blockquote", { class: "reason" }, h("div", { class: "reason-label" }, "打回原因"), h("div", { class: "reason-text" }, event.reason)) : null,
+          event.humanNote ? h("blockquote", { class: "reason is-note" }, h("div", { class: "reason-label" }, "解除時的備註"), h("div", { class: "reason-text" }, event.humanNote)) : null,
           event.run ? runBlock(event.run, runIndex.get(event.run.run_id), event.run.recorded_at == null && (data.card.run_id === event.run.run_id || (event.run.phase === "review" && data.card.state === "in_review"))) : null,
         ),
       ),
@@ -286,7 +289,33 @@ function cardContent(card) {
   );
 }
 
+function unblockPanel(card, keep) {
+  const control = keep(`unblock:${card.id}`, () =>
+    action({
+      text: "放回佇列",
+      iconName: "unlock",
+      tone: "quiet",
+      confirm: {
+        title: "把這張卡放回佇列？",
+        body: `Runner 會重新派工。打回次數不歸零（目前 ${card.retry_count ?? 0} 次），再被打回超過上限仍會封鎖。`,
+        okText: "放回佇列",
+        tone: "warn",
+      },
+      fields: () => ({ note: noteField("備註（選填，記在時間軸與操作紀錄）", "例如：已補上測試資料，可以重跑") }),
+      run: ({ note }) => post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note }),
+      success: () => `${card.id} 已放回佇列。`,
+    }),
+  );
+  return h(
+    "div",
+    { class: "panel blocked-panel" },
+    h("div", { class: "blocked-text" }, h("div", { class: "blocked-title" }, icon("alert", 16), "這張卡已封鎖，需要人處理"), h("div", { class: "blocked-desc" }, "看過時間軸的原因並處理好後，再放回佇列。")),
+    control,
+  );
+}
+
 function mountCard(root, route) {
+  const keep = keeper();
   const head = h("div");
   const body = h("div", { class: "page-body" });
   const back = h("a", { class: "back", href: "#/history" }, icon("arrow", 15), "任務歷史");
@@ -305,6 +334,7 @@ function mountCard(root, route) {
     const flow = section("時間軸", `${(data.transitions ?? []).length} 次狀態變更 · ${(data.runs ?? []).length} 次執行`, h("div", { class: "panel pad" }, timeline(data)));
     body.replaceChildren(
       ...[
+        card.state === "blocked" ? unblockPanel(card, keep) : null,
         cardSummary(data),
         notes.length ? h("div", { class: "note-row" }, ...notes) : null,
         content ? h("div", { class: "card-layout" }, flow, h("aside", { class: "card-aside" }, section("卡片內容", null, content))) : flow,

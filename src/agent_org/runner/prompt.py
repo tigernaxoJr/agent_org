@@ -85,6 +85,7 @@ def fixed_prefix(root: Path, role_dir: Path, skills: dict[str, Skill]) -> str:
 
 
 def task_prompt(prefix: str, card: Card, target_context: str = "") -> str:
+    """Keep the saved lesson summaries and related card IDs in the variable suffix."""
     body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
     suffix = f"\n## Task card (including context and rejections)\n\n{body}\n"
     if target_context:

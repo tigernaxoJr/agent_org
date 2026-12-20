@@ -53,6 +53,11 @@ const ICONS = {
   inbox: "M3 13h5l1.5 3h5l1.5-3h5M5 5h14l2 8v6H3v-6z",
   key: "M15 7a4 4 0 1 1-3.9 4.9L4 19v2h3l1-1v-2h2v-2h2l1.1-1.1A4 4 0 0 1 15 7z",
   pulse: "M3 12h4l3-8 4 16 3-8h4",
+  settings: "M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4",
+  check: "M5 12.5l4.5 4.5L19 7",
+  copy: "M9 9h10v10H9zM5 15V5h10",
+  unlock: "M7 11V8a5 5 0 0 1 9.6-2M5 11h14v10H5zM12 15v2",
+  login: "M14 4h5v16h-5M10 8l4 4-4 4M14 12H4",
 };
 
 export function icon(name, size = 16) {

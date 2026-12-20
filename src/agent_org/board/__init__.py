@@ -855,3 +855,120 @@ class Board:
                     (since,),
                 )
             ]
+
+    def index_snapshot(
+        self, card_id: str | None = None
+    ) -> tuple[
+        builtins.list[Card], builtins.list[dict[str, Any]], builtins.list[dict[str, Any]]
+    ]:
+        """Read the board records used to derive knowledge documents in one snapshot."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            cards_where = " WHERE id = ?" if card_id is not None else ""
+            related_where = " WHERE card_id = ?" if card_id is not None else ""
+            params = (card_id,) if card_id is not None else ()
+            cards = [
+                self._card(row)
+                for row in db.execute("SELECT * FROM cards" + cards_where, params)
+            ]
+            transitions = [
+                {
+                    **dict(row),
+                    "lesson": json.loads(row["lesson"]) if row["lesson"] else None,
+                }
+                for row in db.execute(
+                    "SELECT id, card_id, run_id, to_state, occurred_at, reason, lesson"
+                    " FROM transitions" + related_where + " ORDER BY id",
+                    params,
+                )
+            ]
+            runs = [
+                {
+                    **dict(row),
+                    "submission": json.loads(row["submission"])
+                    if row["submission"] else None,
+                }
+                for row in db.execute(
+                    "SELECT run_id, card_id, claimed_at, submission FROM runs" + related_where,
+                    params,
+                )
+            ]
+            return cards, transitions, runs
+
+    def release_dispatch(self, card_id: str, run_id: str, *, reason: str) -> None:
+        """Return an unstarted or interrupted claim without recording a rejection."""
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "claimed", run_id, now)
+            self._move(db, row, "queued", now, reason=reason)
+
+    def record_merge(
+        self, card_id: str, run_id: str, *, progress: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._write() as db:
+            self._require_run(db, card_id, "in_review", run_id, time())
+            self._ensure_columns(db, "runs", {
+                "merge_progress": "TEXT", "merged_sha": "TEXT", "merge_error": "TEXT",
+            })
+            db.execute(
+                "UPDATE runs SET merge_progress = ?, merge_error = ? WHERE run_id = ?",
+                (json.dumps(progress) if progress is not None else None, error, run_id),
+            )
+
+    def finish_merge(
+        self, card_id: str, run_id: str, sha: str, *, review_skipped: bool,
+    ) -> Card:
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", run_id, now)
+            self._ensure_columns(db, "transitions", {"merged_sha": "TEXT"})
+            db.execute("UPDATE cards SET review_skipped = ? WHERE id = ?", (review_skipped, card_id))
+            db.execute(
+                "UPDATE runs SET merged_sha = ?, merge_progress = NULL, merge_error = NULL"
+                " WHERE run_id = ?", (sha, run_id),
+            )
+            card = self._move(db, row, "done", now)
+            db.execute(
+                "UPDATE transitions SET merged_sha = ? WHERE card_id = ? AND run_id = ?"
+                " AND to_state = 'done'", (sha, card_id, run_id),
+            )
+            return card
+
+    def record_retrieval(
+        self, role_id: str, run_id: str, entry: dict[str, Any], *, card_id: str | None
+    ) -> None:
+        """Append a query to an active role's run log, including interactive runs."""
+        with self._write() as db:
+            if card_id is not None:
+                card = self._require_run(db, card_id, "claimed", run_id, time())
+                if self._card(card)["role_id"] != role_id:
+                    raise PermissionError("Run belongs to another role")
+                table = "runs"
+            else:
+                self._ensure_columns(
+                    db, "interactive_runs", {"retrieval": "TEXT NOT NULL DEFAULT '[]'"}
+                )
+                table = "interactive_runs"
+            row = db.execute(
+                f"SELECT retrieval FROM {table} WHERE run_id = ? AND role_id = ? AND "
+                + (
+                    "recorded_at IS NULL" if card_id is not None else "finished_at IS NULL"
+                ),
+                (run_id, role_id),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Run is inactive or belongs to another role")
+            entries = json.loads(row["retrieval"])
+            entries.append(entry)
+            db.execute(
+                f"UPDATE {table} SET retrieval = ? WHERE run_id = ?",
+                (json.dumps(entries, ensure_ascii=False), run_id),
+            )
+
+    def unblock_by_human(self, card_id: str, *, note: str | None = None) -> Card:
+        """Requeue a blocked card for a person, keeping retry_count and recording the note."""
+        with self._write() as db:
+            now = time()
+            row = self._require(db, card_id, "blocked")
+            return self._move(db, row, "queued", now, reason=note or None)

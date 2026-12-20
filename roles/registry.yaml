@@ -3,7 +3,7 @@
 roles:
   - id: orchestrator
     title: "Task Orchestrator"
-    version: "1"
+    version: "2"
     status: active
     path: roles/orchestrator
     capabilities: [planning, delegation, acceptance-criteria]

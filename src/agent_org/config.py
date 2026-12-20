@@ -50,6 +50,9 @@ class Project:
     default_branch: str
     test: str
     lint: str
+    auto_merge: bool = True
+    keep_merged_branch: bool = False
+    keep_merged_worktree: bool = False
 
 
 def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Project]:
@@ -60,12 +63,24 @@ def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Projec
     projects: dict[str, Project] = {}
     for entry in entries:
         fields = _mapping(entry, "project")
+        auto_merge = fields.get("auto_merge", True)
+        keep_branch = fields.get("keep_merged_branch", False)
+        keep_worktree = fields.get("keep_merged_worktree", False)
+        if (
+            not isinstance(auto_merge, bool)
+            or not isinstance(keep_branch, bool)
+            or not isinstance(keep_worktree, bool)
+        ):
+            raise TypeError("Merge configuration flags must be booleans")
         project = Project(
             id=_text(fields, "id"),
             repo=_resolve(path, _text(fields, "repo")),
             default_branch=_text(fields, "default_branch"),
             test=_text(fields, "test"),
             lint=_text(fields, "lint"),
+            auto_merge=auto_merge,
+            keep_merged_branch=keep_branch,
+            keep_merged_worktree=keep_worktree,
         )
         if project.id in projects:
             raise ValueError(f"Duplicate project id: {project.id}")

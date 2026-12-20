@@ -1,6 +1,9 @@
 """Role-scoped stdio tools for Agent Org."""
 
+import logging
+import sqlite3
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -8,8 +11,11 @@ from mcp.server.fastmcp import FastMCP
 
 from agent_org import api
 from agent_org.board import Board, Card, State
+from agent_org.index import Filters, Kind, KnowledgeIndex
 from agent_org.runner.prompt import load_skills
 from agent_org.validation import validate_lesson
+
+LOG = logging.getLogger(__name__)
 
 
 def mcp_command(
@@ -37,23 +43,104 @@ def create_server(
 ) -> FastMCP:
     _, role = api.role_package(root, role_id)
     allowed = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+    project = None
     if card_id is not None:
         card = api.get_card(store, card_id)
         if card is None or card["role_id"] != role_id or card["run_id"] != run_id:
             raise PermissionError("Card is not assigned to this role and run")
+        project = card["project"]
     server = FastMCP("agent-org-board")
+    index = KnowledgeIndex(store.path.parent)
+
+    def index_version() -> int | None:
+        try:
+            return index.version()
+        except (OSError, sqlite3.Error):
+            LOG.warning("Could not read the knowledge index version", exc_info=True)
+            return None
+
+    def audit(tool: str, query: str, ids: list[str], version: int | None) -> None:
+        store.record_retrieval(
+            role_id,
+            run_id,
+            {"tool": tool, "query": query, "ids": ids, "index_version": version},
+            card_id=card_id,
+        )
 
     def write_task_card(card: Card) -> Card:
         """Create a queued task or role request from structured card content."""
         return store.create_card(card)
 
-    def get_card(card_id: str) -> Card | None:
-        """Get the current state of a card."""
-        return api.get_card(store, card_id)
+    def get_card(id: str | None = None, *, card_id: str | None = None) -> Card | None:
+        """Get a card and its transition history within the assigned project."""
+        target = id or card_id
+        if not target or (id and card_id and id != card_id):
+            raise ValueError("Provide one card id")
+        card = (
+            api.get_card(store, target)
+            if project is not None or role_id == "orchestrator"
+            else None
+        )
+        if card is not None and project is not None and card["project"] != project:
+            card = None
+        result = (
+            {**card, "history": store.history(target)} if card is not None else None
+        )
+        audit("get_card", target, [target] if card is not None else [], index_version())
+        return result
 
     def list_cards(state: State | None = None) -> list[Card]:
         """List cards, optionally filtered by their current state."""
-        return api.list_cards(store, state)
+        return [
+            card
+            for card in api.list_cards(store, state)
+            if project is None or card["project"] == project
+        ]
+
+    def search(
+        tool: str, query: str, filters: Filters, kind: Kind, k: int
+    ) -> list[dict[str, str]]:
+        if project is None and (role_id != "orchestrator" or not filters.project):
+            raise ValueError(
+                "Search without an assigned card requires an orchestrator project"
+            )
+        if project is not None and filters.project not in (None, project):
+            audit(tool, query, [], index_version())
+            return []
+        try:
+            version, hits = index.search(
+                query,
+                replace(filters, project=project or filters.project),
+                kind=kind,
+                k=k,
+            )
+        except (OSError, sqlite3.Error):
+            audit(tool, query, [], index_version())
+            raise
+        audit(tool, query, [hit["id"] for hit in hits], version)
+        return hits
+
+    def search_history(
+        query: str, filters: Filters | None = None, k: int = 10
+    ) -> list[dict[str, str]]:
+        """Find historical cards and return only their IDs and one-line summaries."""
+        return search("search_history", query, filters or Filters(), "card", k)
+
+    def search_lessons(
+        query: str,
+        paths: list[str] | None = None,
+        labels: list[str] | None = None,
+        k: int = 10,
+        project: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Find lessons by text and optional scope. Supply a project when opening cards."""
+        return search(
+            "search_lessons",
+            query,
+            Filters(project=project, paths=paths, labels=labels),
+            "lesson",
+            k,
+        )
 
     def submit_result(
         outcome: Literal["done", "blocked"],
@@ -106,6 +193,8 @@ def create_server(
     for tool in (
         write_task_card,
         get_card,
+        search_history,
+        search_lessons,
         list_cards,
         submit_result,
         get_skill,

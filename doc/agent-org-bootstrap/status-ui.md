@@ -32,12 +32,14 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
 | 職位 | registry 與版本 |
 | 用量 | token 用量與快取命中率 |
+| 設定 | 並發上限、獨立審查開關、派工狀態（唯讀）與 UI 寫入的操作紀錄 |
 
 ## 階段
 
 | 階段 | 內容 |
 |---|---|
 | Phase 1 | 讀取 API、`org status` 與已提前實作的網頁 UI（`org ui`） |
+| Phase 2 | UI 的人工寫入動作（見下方「人工寫入」） |
 
 ## 本機 HTTP 介面
 
@@ -46,3 +48,17 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 看板回傳狀態分類、卡片識別、標題、職位、狀態、執行及容量摘要；歷史另含描述、驗收條件、狀態轉換、經過濾的打回原因與執行紀錄。provider 回傳登入狀態、額度、模型與 adapter 狀態；職位回傳識別、版本、狀態與路由摘要；用量回傳分組、執行次數、token 數與快取命中率。
 
 HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也不直接回傳原始提交內容、檢索內容或 lesson 內容；文字欄位會遮蔽可能的敏感資訊。
+
+## 人工寫入（Phase 2，`org ui`）
+
+寫入只在 `org ui` 提供；`org api` 仍是唯讀。每個 `POST /api/...` 都要通過：Host 為 localhost、`Origin` 為同一個本機來源（`Sec-Fetch-Site` 若有必須是 `same-origin`）、`Content-Type: application/json`，以及每個行程啟動時產生、嵌在 `index.html` 的權杖（`X-Org-Token`）。
+
+| 端點 | 動作 |
+|---|---|
+| `POST /roles/{id}/approve` | 職位 `draft → active`：同時改 `role.yaml` 與 `registry.yaml`（保留註解），寫入前在副本上跑與 `org validate` 相同的校驗，失敗就不寫入並回傳相對路徑的錯誤 |
+| `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
+| `POST /settings/concurrency` | 改 `runner/config.yaml` 的 `limits.max_concurrency`（1–32）；Runner 下次啟動時生效 |
+| `POST /settings/review` | 獨立審查開關，同 `org review on|off` |
+| `POST /login` | 依 profile 啟動與 `org login` 相同的流程：Windows 開新的終端機視窗；其他平台或 UI 不是用預設設定啟動時，只回傳要執行的指令。系統不經手憑證 |
+
+另有唯讀的 `GET /settings`、`GET /audit`。每次成功的寫入都追加到 runtime 的 `audit.jsonl`（`time`、`who: human-ui`、`action`、`target`、`detail`）；`/audit` 不回傳備註內容。

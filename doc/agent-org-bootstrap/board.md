@@ -5,13 +5,15 @@
 卡片契約（`schemas/task.schema.json`）在 org repo；卡片狀態存在 runtime 目錄的 SQLite `<runtime_root>/board.db`，職位透過看板 MCP 工具或 outbox 檔案通道寫入（見 [repo-structure.md](repo-structure.md)）。
 
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
-- **打回機制**：自動檢查失敗或獨立審查有 `fail` → 卡片回到 `queued`，`retry_count` 加一，並附上具體的失敗摘要（`rejections`）；`retry_count` 超過上限（預設 3 次）→ `blocked`（交人類介入）。
+- **打回機制**：自動檢查失敗、獨立審查有 `fail`、rebase 衝突或 rebase 後檢查失敗時，卡片回到 `queued`，`retry_count` 加一並附上失敗摘要（`rejections`）。超過上限（預設 3 次）時轉為 `blocked`。
 - **獨立審查不確定**：有 `unsure` 且沒有 `fail`，或無法取得可解析的審查結果時，卡片轉為 `blocked`，不打回也不增加 `retry_count`。
 - **觸發模式**：
   - 主力：事件觸發（卡片進入 `queued` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
 - **卡片與 session**：卡片不記錄 session id，只可帶 `lane_id`（所屬工作線，由 orchestrator 指定，可省略）。見 [session.md](session.md)。
 - **不計打回的退回**：未登入、額度用完、session 忙碌時，卡片回到 `queued`，`retry_count` 不加一（見 [providers.md](providers.md#錯誤處理)）。沒有可用的 provider 時，卡片標上 `waiting_capacity` 與最早的重置時間。
+- **路徑鎖**：同一專案下 `scope.paths` 可能相交的卡片不會同時執行，等候的卡維持 `queued`，不增加 `retry_count`。未宣告路徑的寫入卡鎖整個 repo。
+- **合併前置條件**：目標 repo 有未提交變更或未切在預設分支時，待合併卡直接轉為 `blocked`，記錄原因且不增加 `retry_count`。
 
 ## 卡片欄位
 
@@ -61,3 +63,4 @@ lesson:
 - 本次呼叫的 input tokens（拆成 cached / uncached）與 output tokens。CLI 只回報累計值時須記錄差值（見 [session.md](session.md#計量與工作目錄)）。
 - 執行者自己做的檢索：`retrieval`（工具、查詢、回傳的 id、`index_version`，見 [retrieval.md](retrieval.md)）。
 - 獨立審查另記一筆 `phase: review`，執行者的紀錄是 `phase: execute`。審查 token 計入原卡及每日預算。審查使用全新 session，不讀取或寫入 session 重用表。
+- 自動合併的 `merged_sha` 記入執行 run 與完成轉換，卡片歷史 API 可讀取。合併失敗時，執行 run 和轉換會記錄失敗原因。

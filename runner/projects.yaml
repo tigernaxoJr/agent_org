@@ -3,5 +3,8 @@ projects:
     # Relative paths are resolved from this file's directory.
     repo: ../../example-test-repo
     default_branch: main
+    auto_merge: true
+    keep_merged_branch: false
+    keep_merged_worktree: false
     test: uv run pytest
     lint: uv run ruff check

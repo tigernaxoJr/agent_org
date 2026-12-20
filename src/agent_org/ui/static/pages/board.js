@@ -164,7 +164,7 @@ export default {
     return (data) => {
       status.replaceChildren(
         data.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"),
-        data.review_enabled ? tag("獨立審查開啟", "ok") : tag("獨立審查關閉", "muted"),
+        h("a", { class: "tag-link", href: "#/settings", "data-tip": "到設定切換" }, data.review_enabled ? tag("獨立審查開啟", "ok") : tag("獨立審查關閉", "muted")),
       );
       banner.replaceChildren(
         data.stopped

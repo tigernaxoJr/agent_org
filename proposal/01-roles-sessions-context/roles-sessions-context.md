@@ -1,6 +1,6 @@
 # 修訂提案 01：職位精簡、Session 管理與 Codebase 上下文成本
 
-- 狀態：部分採納。§3 固定前綴、§4 Session 管理（重用、session 表、lease、自動壓縮、fork、CLI 約束）與 §7 量測欄位已於 2026-12-20 併入 `doc/agent-org-bootstrap/`（主檔核心原則與 Phase 1、`roles.md`、`board.md`、`runner.md`、`session.md`）；§2 職位（Phase 1 只有 orchestrator、schema 移到 `schemas/`）已於 2026-12-20 採納，並改為「職位設計原則寫成 `role-design` skill」；§6 看板的 `retry_count` 取代 `changes_requested` 亦已採納；其餘項目（§5 codebase 上下文，以及 §4.5 中的路徑鎖與 merge queue）仍待審；其中卡片的 `scope.paths` 與 `context` 欄位已隨提案 03 寫入 `board.md`，session key 的 `home_slot` 已由提案 02 的 `profile` 取代。
+- 狀態：部分採納。§3 固定前綴、§4 Session 管理（重用、session 表、lease、自動壓縮、fork、CLI 約束）與 §7 量測欄位已於 2026-12-20 併入 `doc/agent-org-bootstrap/`（主檔核心原則與 Phase 1、`roles.md`、`board.md`、`runner.md`、`session.md`）；§2 職位（Phase 1 只有 orchestrator、schema 移到 `schemas/`）已於 2026-12-20 採納，並改為「職位設計原則寫成 `role-design` skill」；§6 看板的 `retry_count` 取代 `changes_requested` 亦已採納；其餘項目（§5 codebase 上下文，以及 §4.5 中的路徑鎖與 merge queue）仍待審；其中卡片的 `scope.paths` 與 `context` 欄位已隨提案 03 寫入 `board.md`，session key 的 `home_slot` 已由提案 02 的 `profile` 取代。 2026-12-20 更新：§4.5 路徑鎖與 merge queue 已採納（自動合併到目標 repo 預設分支，見 `doc/phase2-plan/phase2-plan.md` E1）；§5 只採納「探索／修改階段量測」，其餘（程式碼索引、上下文包快取、便宜模型探索）暫緩，等有實際執行數據再評估。
 - 日期：2026-12-20
 - 修訂對象：`doc/agent-org-bootstrap/`（提案撰寫時為單一檔案 `doc/AGENT_ORG_BOOTSTRAP.md`，下文的 §編號指該舊檔；現已拆為主檔與細節檔）
 - 路徑慣例：除上一行外，本提案提到的路徑皆相對於本提案資料夾（例如 `experiments/session-resume/`）

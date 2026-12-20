@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import time
 from typing import Any
 
@@ -39,9 +39,38 @@ CREATE TABLE IF NOT EXISTS adapter_status (
     cli_version TEXT, verified_with TEXT, checked_at REAL NOT NULL,
     PRIMARY KEY (provider, capability)
 );
+CREATE TABLE IF NOT EXISTS path_locks (
+    project TEXT NOT NULL, card_id TEXT NOT NULL, run_id TEXT NOT NULL,
+    paths TEXT NOT NULL, lease_expires_at REAL NOT NULL,
+    PRIMARY KEY (project, card_id)
+);
 """
 _KEY = "(role_id, role_version, provider, profile, model, lane_id)"
 _MATCH = f"{_KEY} = (?, ?, ?, ?, ?, ?)"
+
+
+def _path_prefix(path: str) -> tuple[str, ...]:
+    pattern = PurePosixPath(path.replace("\\", "/").casefold())
+    if pattern.is_absolute() or any(
+        part == ".." or ":" in part for part in pattern.parts
+    ):
+        return ()
+    parts: list[str] = []
+    for part in pattern.parts:
+        if any(char in part for char in "*?["):
+            break
+        parts.append(part)
+    return tuple(parts)
+
+
+def _paths_overlap(paths: list[str], other: list[str]) -> bool:
+    # Only literal prefixes can prove disjointness. A path may cover descendants.
+    for left in map(_path_prefix, paths or ["."]):
+        for right in map(_path_prefix, other or ["."]):
+            shared = min(len(left), len(right))
+            if left[:shared] == right[:shared]:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -96,6 +125,51 @@ class RuntimeState:
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.row_factory = sqlite3.Row
             yield db
+
+    def paths_busy(self, project: str, paths: list[str]) -> bool:
+        with self._connect() as db:
+            return self._paths_busy(db, project, paths, time())
+
+    @staticmethod
+    def _paths_busy(
+        db: sqlite3.Connection, project: str, paths: list[str], now: float
+    ) -> bool:
+        rows = db.execute(
+            "SELECT paths FROM path_locks WHERE project = ? AND lease_expires_at > ?",
+            (project, now),
+        )
+        return any(_paths_overlap(paths, json.loads(row["paths"])) for row in rows)
+
+    def acquire_paths(
+        self,
+        project: str,
+        card_id: str,
+        run_id: str,
+        paths: list[str],
+        expires_at: float,
+    ) -> bool:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time()
+            db.execute("DELETE FROM path_locks WHERE lease_expires_at <= ?", (now,))
+            if expires_at <= now or self._paths_busy(db, project, paths, now):
+                return False
+            db.execute(
+                "INSERT INTO path_locks VALUES (?, ?, ?, ?, ?)",
+                (project, card_id, run_id, json.dumps(paths), expires_at),
+            )
+            return True
+
+    def release_paths(self, project: str, card_id: str, run_id: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "DELETE FROM path_locks WHERE project = ? AND card_id = ? AND run_id = ?",
+                (project, card_id, run_id),
+            )
+
+    def reclaim_expired_paths(self) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM path_locks WHERE lease_expires_at <= ?", (time(),))
 
     @staticmethod
     def _session(row: sqlite3.Row) -> Session:
