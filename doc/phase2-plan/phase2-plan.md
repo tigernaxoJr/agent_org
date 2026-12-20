@@ -12,11 +12,11 @@
 
 ## P1：知識檢索
 
-- [ ] `<runtime_root>/index/knowledge.db`：FTS5（trigram）＋中繼資料過濾，可刪除重建
-- [ ] Runner 在卡片轉 `done` / `blocked`、產出 `lesson` 時增量更新；`org index rebuild` 全量重建並遞增 `index_version`
-- [ ] MCP 工具 `search_history`、`search_lessons`、`get_card`，依卡片專案強制過濾，受 `tools.allow` 控制
-- [ ] Runner 把卡片 `context.lessons` 放進 prompt 變動部分；檢索紀錄寫入 run log
-- [ ] orchestrator 開卡流程與 soul 更新
+- [x] `<runtime_root>/index/knowledge.db`：FTS5（trigram）＋中繼資料過濾，可刪除重建
+- [x] Runner 在卡片轉 `done` / `blocked`、產出 `lesson` 時增量更新；`org index rebuild` 全量重建並遞增 `index_version`
+- [x] MCP 工具 `search_history`、`search_lessons`、`get_card`，依卡片專案強制過濾，受 `tools.allow` 控制
+- [x] Runner 把卡片 `context.lessons` 放進 prompt 變動部分；檢索紀錄寫入 run log
+- [x] orchestrator 開卡流程與 soul 更新
 
 ## P2：路徑鎖與合併佇列
 
