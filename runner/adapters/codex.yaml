@@ -2,6 +2,13 @@ cli: codex
 verified_with: codex-cli 0.179.0
 verified_at: 2026-12-20
 contract_model: gpt-6.1-terra
+headless_env:
+  platform: win32
+  append:
+    PYTEST_ADDOPTS: "-p no:cacheprovider"
+  set:
+    PYTHONDONTWRITEBYTECODE: "1"
+    RUFF_NO_CACHE: "true"
 capabilities:
   version: {cmd: [codex, --version]}
   run_headless:
@@ -37,6 +44,9 @@ capabilities:
   system_instructions: {args: [-c, 'developer_instructions={encoded_instructions}']}
   write_scope:
     args: [-s, workspace-write]
+  sandbox_cleanup:
+    platform: win32
+    cmd: [codex, sandbox, -c, 'sandbox_mode="workspace-write"', --, cmd.exe, /d, /c, rmdir, /s, /q, '{directory}']
   tool_allowlist:
     strategy: shell_toggle
     disable_shell: [--disable, shell_tool]

@@ -163,6 +163,7 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         return 200, {
             "card": {
                 **_card(card),
+                "merged_sha": card["merged_sha"],
                 "description": _public_text(card.get("description"), 2000),
                 "acceptance": [
                     _public_text(item) for item in card.get("acceptance", [])

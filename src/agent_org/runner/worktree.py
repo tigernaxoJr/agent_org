@@ -2,14 +2,33 @@
 
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent_org.config import Project
+
+
+def _retry_readonly(
+    remove: Callable[[str], object], path: str, error: BaseException
+) -> None:
+    if (
+        not isinstance(error, PermissionError)
+        or remove not in (os.unlink, os.rmdir)
+        or os.path.islink(path)
+        or os.path.isjunction(path)
+    ):
+        raise error
+    mode = os.lstat(path).st_mode
+    if mode & stat.S_IWRITE:
+        raise error
+    os.chmod(path, mode | stat.S_IWRITE)
+    remove(path)
 
 
 def safe_component(value: str) -> str:
@@ -67,11 +86,13 @@ class Worktree:
     project: Project
     path: Path
     branch: str
+    runtime: Path
 
     @classmethod
     def for_card(cls, project: Project, runtime: Path, card_id: str) -> "Worktree":
         card_id = safe_component(card_id)
-        root = runtime.resolve() / "worktrees"
+        runtime = runtime.resolve()
+        root = runtime / "worktrees"
         path = root / card_id
         if root.is_symlink() or path.resolve() != path:
             raise ValueError(
@@ -79,7 +100,7 @@ class Worktree:
             )
         if path.is_relative_to(project.repo) or project.repo.is_relative_to(path):
             raise ValueError("Worktree and target repo must be separate")
-        return cls(project, path, f"org/{card_id}")
+        return cls(project, path, f"org/{card_id}", runtime)
 
     def _verify_link(self) -> None:
         if not (self.path / ".git").is_file() or self.path.is_symlink():
@@ -188,15 +209,83 @@ class Worktree:
         ):
             raise ValueError("A read-only run changed the branch or worktree")
 
-    def cleanup(self) -> None:
-        if self.path.exists():
+    def _check_cleanup_path(self) -> None:
+        root = self.runtime / "worktrees"
+        safe_component(self.path.name)
+        if (
+            self.path.parent != root
+            or root.resolve() != root
+            or self.path.resolve() != self.path
+            or self.path.is_symlink()
+            or self.path.is_junction()
+        ):
+            raise ValueError(f"Unsafe worktree cleanup path: {self.path}")
+
+    def cleanup(
+        self, *, sandbox_cleanup: Callable[[Path, str], bool] | None = None
+    ) -> None:
+        self._check_cleanup_path()
+        if not self.path.exists():
+            return
+        if self._registered():
             self._verify_link()
-            git(
-                self.project.repo, "worktree", "remove", "--force", os.fspath(self.path)
+            result = git(
+                self.project.repo, "worktree", "remove", "--force", os.fspath(self.path),
+                check=False,
             )
+            if result.returncode == 0:
+                return
+            if self._registered():
+                result.check_returncode()
+        if self.path.exists():
+            self._verify_orphan()
+            # Git for Windows can unregister the worktree before deletion fails.
+            # Directories made with mode 0700 by another sandbox user on Python
+            # 3.13+ have creator-only ACLs, which chmod cannot repair here.
+            try:
+                shutil.rmtree(self.path, onexc=_retry_readonly)
+            except PermissionError:
+                self._check_cleanup_path()
+                if sandbox_cleanup is None or not sandbox_cleanup(
+                    self.path.parent, self.path.name
+                ):
+                    raise
+                self._check_cleanup_path()
+                if self.path.exists():
+                    shutil.rmtree(self.path, onexc=_retry_readonly)
+        git(self.project.repo, "worktree", "prune")
+
+    def _registered(self) -> bool:
+        listing = git(self.project.repo, "worktree", "list", "--porcelain", "-z")
+        return any(
+            Path(field.removeprefix("worktree ")) == self.path
+            for field in listing.stdout.split("\0")
+            if field.startswith("worktree ")
+        )
+
+    def _verify_orphan(self) -> None:
+        marker = self.path / ".git"
+        if not marker.exists() and not marker.is_symlink():
+            return
+        if marker.is_file() and not marker.is_symlink():
+            pointer = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if pointer.startswith("gitdir: "):
+                admin = (self.path / pointer.removeprefix("gitdir: ")).resolve()
+                common = git(
+                    self.project.repo, "rev-parse", "--path-format=absolute",
+                    "--git-common-dir",
+                )
+                worktrees = Path(common.stdout.strip()).resolve() / "worktrees"
+                if admin.parent == worktrees and not admin.exists():
+                    return
+        raise ValueError(f"Refusing to delete unrelated Git metadata at {self.path}")
 
     def delete_merged_branch(self, merged_sha: str) -> None:
         ref = f"refs/heads/{self.branch}"
         tip = git(self.project.repo, "rev-parse", "--verify", ref, check=False)
         if tip.returncode == 0 and tip.stdout.strip() == merged_sha:
-            git(self.project.repo, "update-ref", "-d", ref, merged_sha)
+            git(
+                self.project.repo, "merge-base", "--is-ancestor", merged_sha,
+                f"refs/heads/{self.project.default_branch}",
+            )
+            git(self.project.repo, "branch", "-d", "--", self.branch)

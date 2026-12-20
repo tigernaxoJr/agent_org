@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -98,7 +99,10 @@ class ManifestAdapter:
         known = {member.value: member for member in Capability} | _CAPABILITY_ALIASES
         return frozenset(
             known[name] for name, description in self._spec.items()
-            if description and name in known
+            if description and name in known and (
+                not isinstance(description, dict)
+                or description.get("platform", sys.platform) == sys.platform
+            )
         )
 
     def _args(self, name: str, **values: object) -> list[str]:
@@ -124,6 +128,27 @@ class ManifestAdapter:
         if config_dir is not None:
             env[self._spec["config_dir"]["env"]] = str(config_dir.resolve())
         return env
+
+    def _headless_env(self, request: RunRequest) -> dict[str, str]:
+        env = self._env(request.config_dir, request.git_safe_dirs)
+        settings = self.manifest.get("headless_env", {})
+        if settings.get("platform", sys.platform) == sys.platform:
+            env.update(settings.get("set", {}))
+            for name, options in settings.get("append", {}).items():
+                current = env.get(name)
+                env[name] = f"{current} {options}" if current else options
+        return env
+
+    def sandbox_cleanup(
+        self, parent: Path, directory: str, *, config_dir: Path | None = None
+    ) -> None:
+        if Capability.SANDBOX_CLEANUP not in self.capabilities:
+            raise NotImplementedError(f"{self.provider} has no sandbox cleanup on this platform")
+        # cmd.exe receives a literal child name, never a path or shell metacharacters.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", directory):
+            raise ValueError(f"Invalid sandbox cleanup directory: {directory!r}")
+        command = self._format(self._spec["sandbox_cleanup"]["cmd"], directory=directory)
+        _process.capture(command, parent, self._env(config_dir), 30).check_returncode()
 
     def _probe(
         self, name: str, cwd: Path | None, config_dir: Path | None, timeout_seconds: float,
@@ -466,7 +491,7 @@ class ManifestAdapter:
             argv = self._headless_command(request, instructions or request.instructions, tools)
             started_at = time()
             completed = _process.capture(
-                argv, request.cwd.resolve(), self._env(request.config_dir, request.git_safe_dirs),
+                argv, request.cwd.resolve(), self._headless_env(request),
                 request.timeout_seconds,
             )
         except (OSError, ValueError) as error:

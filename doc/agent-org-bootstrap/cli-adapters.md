@@ -30,6 +30,7 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 | `list_models` | 列出可用模型 | 只依 `providers.yaml` 的人工目錄 |
 | `system_instructions` | 互動模式下交付指示 | 改用「第一則訊息」交付 |
 | `write_scope` | 把檔案寫入限制在工作目錄（或唯讀） | 該 provider 不可用於需要寫入隔離的職位；改靠 Runner 的 OS 層級限制 |
+| `sandbox_cleanup` | 由沙盒身分清除 Runner 指定的卡片工作目錄 | 一般清除失敗時記警告並重試 |
 | `tool_allowlist` | 限制可用工具／指令（唯讀、禁止 shell） | 該 provider 不可用於需要工具限制的職位 |
 | `mcp_inline` | 無頭模式掛載本次專用的 stdio MCP server，且不載入全域 MCP | 該 provider 不可用於需要 MCP 的職位 |
 | `isolate_user_config` | 無頭執行時不載入使用者的 hooks、設定、全域 MCP | 只能接受使用者設定的影響，並在契約測試標警告 |
@@ -90,6 +91,8 @@ capabilities:
 | `login` | `codex login`（`--device-auth`）（help） | `claude auth login`（help） | `agy login`（`--no-browser`）（help） |
 | `config_dir` | `CODEX_HOME`；放在系統暫存目錄下會警告（實測） | `CLAUDE_CONFIG_DIR`（實測） | 只有 `USERPROFILE` 有效：設定目錄是 `%USERPROFILE%\.gemini\antigravity-cli`；`GEMINI_HOME`、`HOME` 等無效；登入狀態不受影響（實測） |
 | `list_models` | `codex debug models`，JSON（實測） | 無；`--model` 接受別名或完整名稱 | `agy models`（實測） |
+| Windows 沙盒快取 | Python 3.13 以上將 pytest 以 `0o700` 建立的 `.pytest_cache` 限制為沙盒建立者可存取，Runner 連改權限也會被拒（codex-cli 0.179.0，2026-12-20，Windows 實測）。manifest 在 `PYTEST_ADDOPTS` 附加 `-p no:cacheprovider`，並設定 `PYTHONDONTWRITEBYTECODE=1`、`RUFF_NO_CACHE=true` 以減少快取檔案。 | — | — |
+| `sandbox_cleanup` | 以上層目錄為 cwd，跑 `codex sandbox -c sandbox_mode="workspace-write" -- cmd.exe /d /c rmdir /s /q <卡片目錄名>` 可刪除受限目錄。沙盒啟動使用者目錄下的 Python 會被拒（codex-cli 0.179.0，2026-12-20，Windows 實測）。以 subprocess 參數陣列執行以保留 `/c` 原樣。 | — | — |
 | `system_instructions` | `-c developer_instructions="…"`、`-c model_instructions_file=<檔>`、cwd 的 `AGENTS.md`（非 git 目錄也會注入）；`codex debug prompt-input` 可免費驗證；前兩者實際呼叫時模型有引用（實測） | `--system-prompt` / `--append-system-prompt`；`--system-prompt-snapshot` 預設 on：第一次請求時記錄，之後 resume 即使傳入新文字也沿用舊的，直到壓縮（help）；`--append-system-prompt` 實測有效 | cwd 的 `AGENTS.md` 會讀（實測）；設定目錄內的 `AGENTS.md` 在 `USERPROFILE` 隔離下沒生效（實測）；沒有系統指示旗標（help） |
 | `write_scope` | `-s workspace-write -C <dir>`：可寫 cwd 與**系統暫存目錄**，家目錄下其他路徑被拒（以 `codex sandbox` 驗證）；`-s read-only`：連 cwd 都不能寫；使用者設定可能是 `danger-full-access`，所以一律明確傳 `-s`（實測）。`codex sandbox -P :workspace\|:read-only -C <dir> -- <cmd>` 可免費驗證（實測） | `--permission-mode acceptEdits` 下，cwd 內寫入成功、cwd 外在無頭模式被拒（實測）；`--restricted`：檔案工具限制在工作目錄、移除指令工具（實測） | `--sandbox` **不擋**工作目錄外的寫入（`--mode auto` 下家目錄下的外部路徑可寫；預設 mode 下外部暫存路徑可寫）；`--mode plan` 拒絕 shell（實測） |
 | `tool_allowlist` | `--disable shell_tool` 移除 shell（實測）；沒有逐指令白名單；MCP server 有 `enabled_tools`／`disabled_tools` 設定鍵（二進位字串，?） | `--tools "<清單>"`（`""` 為全部停用）限制內建工具、`--allowedTools` 放行（含 `mcp__<名>__<工具>`）（實測） | 無白名單旗標；只有 `--mode accept-edits\|auto\|plan`（help，plan 實測） |

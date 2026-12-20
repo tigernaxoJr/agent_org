@@ -24,6 +24,7 @@ class Capability(StrEnum):
     ERROR_SIGNATURES = "error_signatures"
     MCP_STDIO = "mcp_stdio"
     WORKSPACE_WRITE_SANDBOX = "workspace_write_sandbox"
+    SANDBOX_CLEANUP = "sandbox_cleanup"
     READ_ONLY = "read_only"
 
 
@@ -127,6 +128,10 @@ class Adapter(Protocol):
         self, *, config_dir: Path | None = None
     ) -> tuple[Quota, ...]: ...
     def login(self, *, config_dir: Path | None = None) -> int: ...
+
+    def sandbox_cleanup(
+        self, parent: Path, directory: str, *, config_dir: Path | None = None
+    ) -> None: ...
 
     def run_headless(
         self, request: RunRequest, *, tools: Mapping[str, Sequence[str]] | None = None

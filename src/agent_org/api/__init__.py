@@ -60,9 +60,20 @@ def board(store: Board) -> dict[str, Any]:
 
 
 def card_history(store: Board, card_id: str) -> dict[str, Any]:
+    card = store.get(card_id)
+    transitions = store.history(card_id)
+    if card is not None:
+        card["merged_sha"] = next(
+            (
+                event["merged_sha"]
+                for event in reversed(transitions)
+                if event["to_state"] == "done" and event.get("merged_sha")
+            ),
+            None,
+        )
     return {
-        "card": store.get(card_id),
-        "transitions": store.history(card_id),
+        "card": card,
+        "transitions": transitions,
         "runs": store.runs_for_card(card_id),
     }
 

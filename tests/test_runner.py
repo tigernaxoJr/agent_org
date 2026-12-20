@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -32,9 +33,10 @@ from agent_org.api.http import _response
 from agent_org.board import Board
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
+from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
-from agent_org.runner.worktree import git
+from agent_org.runner.worktree import Worktree, git
 
 
 def _write_yaml(path, data):
@@ -316,6 +318,133 @@ def test_merge_fast_forwards_latest_main_and_logs_sha(
     status, history = _response(runner.store, root, f"/card_history/{card['id']}")
     assert status == 200 and history["transitions"][-1]["merged_sha"] == head
     assert history["runs"][0]["merged_sha"] == head
+    assert history["card"]["merged_sha"] == head
+
+
+def test_cleanup_retries_after_git_unregisters_worktree(org_repo, card, monkeypatch, caplog):
+    root, target = org_repo
+    runner = _merge_runner(org_repo, CommitAdapter(passing=True))
+    worktree = runner.config.runtime_root / "worktrees" / card["id"]
+    branch = f"org/{card['id']}"
+    attempts = []
+
+    def partial_remove(repo, *args, check=True):
+        if args[:2] == ("worktree", "remove"):
+            moved = worktree.with_name("temporarily-moved")
+            worktree.rename(moved)
+            git(target, "worktree", "prune", "--expire", "now")
+            moved.rename(worktree)
+            (worktree / ".venv").mkdir()
+            cache = worktree / ".venv" / "cache"
+            cache.write_text("leftover", encoding="utf-8")
+            cache.chmod(stat.S_IREAD)
+            return subprocess.CompletedProcess(args, 1, "", "Directory not empty")
+        return git(repo, *args, check=check)
+
+    rmtree = worktree_module.shutil.rmtree
+
+    def temporarily_locked(path, **kwargs):
+        if path == worktree:
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("File is still open")
+        rmtree(path, **kwargs)
+
+    monkeypatch.setattr(worktree_module, "git", partial_remove)
+    monkeypatch.setattr(worktree_module.shutil, "rmtree", temporarily_locked)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert "Worktree cleanup will be retried" in caplog.text
+    assert worktree.exists()
+    listing = git(target, "worktree", "list", "--porcelain")
+    assert worktree.as_posix() not in listing.stdout
+    assert git(target, "branch", "--list", branch).stdout
+
+    runner.run_once()
+    assert attempts == [worktree, worktree]
+    assert not worktree.exists()
+    assert not git(target, "branch", "--list", branch).stdout
+    status, history = _response(runner.store, root, f"/card_history/{card['id']}")
+    assert status == 200
+    assert history["card"]["merged_sha"] == git(target, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_cleanup_unregistered_worktree_with_readonly_file(org_repo, card):
+    _, target = org_repo
+    runner = _merge_runner(org_repo, FakeAdapter([]))
+    project = runner.projects[card["project"]]
+    worktree = Worktree.for_card(project, runner.config.runtime_root, card["id"])
+    worktree.path.mkdir(parents=True)
+    cache = worktree.path / "readonly"
+    cache.write_text("cache", encoding="utf-8")
+    cache.chmod(stat.S_IREAD)
+    worktree.cleanup()
+    worktree.cleanup()
+    assert not worktree.path.exists()
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_sandbox_cleanup_recovers_orphan_and_deletes_merged_branch(
+    org_repo, card, monkeypatch, fallback,
+):
+    _, target = org_repo
+    rmtree = worktree_module.shutil.rmtree
+    calls = []
+
+    class CleanupAdapter(CommitAdapter):
+        capabilities = CommitAdapter.capabilities | {Capability.SANDBOX_CLEANUP}
+
+        def sandbox_cleanup(self, parent, directory, *, config_dir=None):
+            calls.append((parent, directory))
+            rmtree(parent / directory / ".pytest_cache")
+
+    executor = CommitAdapter(passing=True) if fallback else CleanupAdapter(passing=True)
+    runner = _merge_runner(org_repo, executor, keep_worktree=True)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert runner.store.runs_for_card(card["id"])[-1]["provider"] == "fake"
+
+    if fallback:
+        class EnabledAdapter(CleanupAdapter):
+            provider = "codex"
+
+            def version(self, *, config_dir=None):
+                return "fixture 1.0.0"
+
+        runner.router.registry.register("codex", lambda: EnabledAdapter(passing=True))
+
+    card_id = card["id"]
+    project = runner.projects[card["project"]]
+    worktree = Worktree.for_card(project, runner.config.runtime_root, card_id)
+    moved = worktree.path.with_name("temporarily-moved")
+    worktree.path.rename(moved)
+    git(target, "worktree", "prune", "--expire", "now")
+    moved.rename(worktree.path)
+    cache = worktree.path / ".pytest_cache"
+    cache.mkdir()
+    (cache / "test").write_text("protected", encoding="utf-8")
+    sibling = worktree.path.with_name("unrelated")
+    sibling.mkdir()
+    runner.projects[project.id] = replace(project, keep_merged_worktree=False)
+    attempts = []
+
+    def protected_rmtree(path, **kwargs):
+        if path == worktree.path:
+            attempts.append(path)
+            if cache.exists():
+                raise PermissionError("Sandbox ACL denies access")
+        rmtree(path, **kwargs)
+
+    monkeypatch.setattr(worktree_module.shutil, "rmtree", protected_rmtree)
+    runner.run_once()
+    assert calls == [(worktree.path.parent, card_id)]
+    assert attempts == [worktree.path, worktree.path]
+    assert sibling.is_dir()
+    assert not worktree.path.exists()
+    assert not git(target, "branch", "--list", worktree.branch).stdout
 
 
 def test_parallel_execution_serializes_project_merges(org_repo, card):

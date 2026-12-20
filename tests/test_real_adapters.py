@@ -92,6 +92,48 @@ def test_codex_command(process, tmp_path):
     assert not any("dangerously" in part for part in argv)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox workaround")
+@pytest.mark.parametrize("existing", [None, "-q --strict-markers"])
+def test_codex_headless_cache_environment(process, tmp_path, monkeypatch, existing):
+    calls, _ = process
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("RUFF_NO_CACHE", raising=False)
+    if existing is None:
+        monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_ADDOPTS", existing)
+    request = RunRequest("task", tmp_path, 5, writable_root=tmp_path)
+    codex().run_headless(request)
+    claude().run_headless(request)
+    env = calls[0][2]
+    assert env["PYTEST_ADDOPTS"] == " ".join(filter(None, (existing, "-p no:cacheprovider")))
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["RUFF_NO_CACHE"] == "true"
+    assert os.environ.get("PYTEST_ADDOPTS") == calls[1][2].get("PYTEST_ADDOPTS") == existing
+    assert "PYTHONDONTWRITEBYTECODE" not in calls[1][2]
+    assert "RUFF_NO_CACHE" not in calls[1][2]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox cleanup")
+def test_codex_sandbox_cleanup_command(process, tmp_path):
+    calls, _ = process
+    adapter = codex()
+    assert Capability.SANDBOX_CLEANUP in adapter.capabilities
+    assert Capability.SANDBOX_CLEANUP not in claude().capabilities
+    profile = tmp_path / "profile"
+    adapter.sandbox_cleanup(tmp_path, "test-card", config_dir=profile)
+    argv, cwd, env, _ = calls[0]
+    assert argv == [
+        "codex", "sandbox", "-c", 'sandbox_mode="workspace-write"', "--",
+        "cmd.exe", "/d", "/c", "rmdir", "/s", "/q", "test-card",
+    ]
+    assert cwd == tmp_path
+    assert env["CODEX_HOME"] == str(profile)
+    with pytest.raises(ValueError, match="Invalid sandbox cleanup"):
+        adapter.sandbox_cleanup(tmp_path, "../other")
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("use_rollout", [False, True])
 def test_codex_first_edit_and_phase_usage(process, tmp_path, monkeypatch, use_rollout):
     _, outputs = process

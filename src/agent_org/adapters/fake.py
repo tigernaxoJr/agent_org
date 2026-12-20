@@ -79,6 +79,11 @@ class FakeAdapter:
     def login(self, *, config_dir: Path | None = None) -> int:
         return 0
 
+    def sandbox_cleanup(
+        self, parent: Path, directory: str, *, config_dir: Path | None = None
+    ) -> None:
+        raise NotImplementedError("Fake adapter has no sandbox")
+
     @property
     def requests(self) -> tuple[RunRequest, ...]:
         with self._lock:

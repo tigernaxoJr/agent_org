@@ -39,7 +39,7 @@ from agent_org.runner.merge import (
 )
 from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
-from agent_org.runner.providers import ProviderRouter, Route
+from agent_org.runner.providers import ProviderRouter, Route, profile_directory
 from agent_org.runner.sessions import execute_session
 from agent_org.runner.verification import (
     REVIEW_INSTRUCTIONS,
@@ -158,11 +158,42 @@ class Runner:
                 ):
                     yield card
 
+    def _sandbox_cleanup(self, parent: Path, card_id: str) -> bool:
+        latest = next(
+            (
+                row for row in reversed(self.store.runs_for_card(card_id))
+                if row.get("provider")
+            ),
+            {},
+        )
+        preferred = latest.get("provider")
+        providers = dict.fromkeys(
+            provider for provider in (preferred, *self.router.enabled, "fake") if provider
+        )
+        for provider in providers:
+            adapter = self.router.registry.get(provider)
+            if adapter is None:
+                continue
+            _, capabilities = self.router.enabled.get(
+                provider,
+                (None, adapter.capabilities if provider == "fake" else frozenset()),
+            )
+            if Capability.SANDBOX_CLEANUP in capabilities:
+                profile = latest.get("profile") if provider == preferred else None
+                adapter.sandbox_cleanup(
+                    parent, card_id,
+                    config_dir=profile_directory(
+                        self.config.runtime_root, provider, profile or "default"
+                    ),
+                )
+                return True
+        return False
+
     def _cleanup(self, worktree: Worktree, merged_sha: str | None = None) -> None:
         if merged_sha and worktree.project.keep_merged_worktree:
             return
         try:
-            worktree.cleanup()
+            worktree.cleanup(sandbox_cleanup=self._sandbox_cleanup)
             if merged_sha and not worktree.project.keep_merged_branch:
                 worktree.delete_merged_branch(merged_sha)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
