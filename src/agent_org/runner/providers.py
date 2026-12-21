@@ -23,6 +23,8 @@ from agent_org.state import (
 )
 
 _TIER_NAMES = {"high", "medium", "low"}
+# Effort levels differ by CLI and model (codex lists xhigh, max, ...); keep them shell-safe.
+EFFORT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _VERSION = re.compile(r"(?<!\d)\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?")
 _WRITE_TOOLS = {"write_repo", "edit_repo", "shell", "bash", "run_tests", "git_commit"}
 _PROBE_FAILURES = (
@@ -93,7 +95,7 @@ def load_model_catalog(path: Path) -> tuple[dict[str, dict[str, Model]], dict[st
             if (
                 not isinstance(name, str)
                 or not name
-                or (effort is not None and effort not in _TIER_NAMES)
+                or (effort is not None and not (isinstance(effort, str) and EFFORT.fullmatch(effort)))
             ):
                 raise ValueError(f"Invalid model or effort: {provider}/{tier}")
             tiers[tier] = Model(name, effort, _quota_group(name, groups))

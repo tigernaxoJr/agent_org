@@ -58,6 +58,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | 端點 | 回應 |
 |---|---|
 | `GET /api/onboarding` | `{steps:[{id,done}]}`，順序為 `login`、`project`、`chat`。登入須為職位允許的 provider，對話須完成至少一輪。 |
+| `GET /api/roles/models?refresh=1` | 各 CLI 可選的模型：`{<cli>:{source,supports_effort,models:[{model,label,efforts,default_effort}]}}`。`source` 為 `cli` 表示清單取自 CLI 的 `list_models`（伺服器快取 10 分鐘，`refresh=1` 重取），否則為 `catalog`，只含 `providers.yaml` 的等級模型與執行紀錄裡看過的模型。職位頁的模型與 effort 下拉選單用這份清單，另有「自訂」可輸入其他名稱。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
 | `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 要是本機 Git 工作目錄的絕對路徑，預設分支自動偵測。回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
 | `GET /api/chat?after=N` | `{busy,provider,messages}`。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。未指定 `after` 時從頭回傳。 |

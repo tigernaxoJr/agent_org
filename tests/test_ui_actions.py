@@ -529,7 +529,8 @@ def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
     {"allowed_cli": ["claude"]},
     {"models": {"codex": {"model": "bad name\npreferred_cli: agy"}}},
     {"models": {"agy": {"model": "gemini"}}},
-    {"models": {"codex": {"effort": "extreme"}}},
+    {"models": {"codex": {"effort": 'high" --x'}}},
+    {"models": {"codex": {"effort": "High"}}},
 ])
 def test_role_routing_rejects_invalid_updates(org, body):
     role_path = org.root / "roles" / "reviewer" / "role.yaml"
@@ -797,3 +798,12 @@ def test_chat_without_mcp_registers_project_from_outbox(org, tmp_path):
         reply = client.get("/chat")[1]["messages"][-1]
         assert reply["text"] == "Registered.\n\n系統處理結果：\n- 已登記專案 home-prism。"
         assert [project["id"] for project in client.get("/projects")[1]] == ["home-prism"]
+
+
+def test_role_routing_accepts_cli_specific_effort(org):
+    with running(org) as client:
+        status, body, _ = client.post(
+            "/roles/reviewer/routing", {"models": {"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}},
+        )
+    assert status == 200
+    assert body["routing"]["models"] == {"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}

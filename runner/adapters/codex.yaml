@@ -41,7 +41,16 @@ capabilities:
   auth_status: {cmd: [codex, login, status], ok_exit: 0, test: tests/test_live.py}
   login: {cmd: [codex, login]}
   config_dir: {env: CODEX_HOME}
-  list_models: {cmd: [codex, debug, models]}
+  list_models:
+    cmd: [codex, debug, models]
+    format: json
+    items: models
+    hidden: {visibility: hide}
+    fields:
+      name: slug
+      label: display_name
+      efforts: supported_reasoning_levels[].effort
+      default_effort: default_reasoning_level
   system_instructions: {args: [-c, 'developer_instructions={encoded_instructions}']}
   write_scope:
     args: [-s, workspace-write]

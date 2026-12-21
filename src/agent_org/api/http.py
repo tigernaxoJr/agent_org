@@ -232,6 +232,11 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         ]
     if url.path == "/roles/defaults":
         return 200, api.role_defaults(root)
+    if url.path == "/roles/models":
+        args = parse_qs(url.query, max_num_fields=4)
+        return 200, api.model_options(
+            root, store.observed_models(), refresh=args.get("refresh", ["0"])[0] == "1",
+        )
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
         group = args.get("group_by", ["date"])[0]

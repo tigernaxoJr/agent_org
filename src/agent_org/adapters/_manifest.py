@@ -16,6 +16,7 @@ from agent_org.adapters import _process
 from agent_org.adapters._phases import claude_meter, codex_meter, with_phase_usage
 from agent_org.adapters.base import (
     Capability,
+    ModelOption,
     PhaseSplit,
     Quota,
     RunError,
@@ -97,6 +98,54 @@ def _usage(raw: Mapping[str, object], rules: Mapping[str, Any]) -> Usage | None:
     return Usage(cached, uncached, output) if any(
         value is not None for value in (cached, uncached, output)
     ) else None
+
+
+_MODEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+
+
+def _pick(record: object, path: str) -> object:
+    for key in path.split("."):
+        record = record.get(key) if isinstance(record, dict) else None
+    return record
+
+
+def parse_model_list(text: str, spec: Mapping[str, Any]) -> tuple[ModelOption, ...]:
+    """Parse ``list_models`` output: ``tsv`` (name, label per line) or ``json``."""
+    options: dict[str, ModelOption] = {}
+    if spec.get("format") == "json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return ()
+        fields = spec.get("fields", {})
+        hidden = spec.get("hidden", {})
+        items = _pick(data, spec["items"]) if spec.get("items") else data
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or any(item.get(k) == v for k, v in hidden.items()):
+                continue
+            name = _pick(item, fields.get("name", "name"))
+            if not isinstance(name, str) or not _MODEL_TOKEN.fullmatch(name):
+                continue
+            label = _pick(item, fields["label"]) if "label" in fields else None
+            efforts: tuple[str, ...] = ()
+            if "efforts" in fields:
+                listing, _, key = fields["efforts"].partition("[].")
+                raw = _pick(item, listing)
+                efforts = tuple(
+                    value for entry in raw if isinstance(entry, dict)
+                    and isinstance(value := entry.get(key), str) and _MODEL_TOKEN.fullmatch(value)
+                ) if isinstance(raw, list) else ()
+            default = _pick(item, fields["default_effort"]) if "default_effort" in fields else None
+            options.setdefault(name, ModelOption(
+                name, label if isinstance(label, str) else None, efforts,
+                default if isinstance(default, str) and default in efforts else None,
+            ))
+    else:
+        for line in text.splitlines():
+            name, _, label = line.strip().partition("\t")
+            if _MODEL_TOKEN.fullmatch(name):
+                options.setdefault(name, ModelOption(name, label.strip() or None))
+    return tuple(options.values())
 
 
 class ManifestAdapter:
@@ -216,6 +265,18 @@ class ManifestAdapter:
         except ValueError:
             return grouped_windows(_objects(completed.stdout, "jsonl_or_json"))
         return grouped_windows(raw if isinstance(raw, list) else [raw])
+
+    def list_models(
+        self, *, config_dir: Path | None = None, timeout_seconds: float = 30,
+    ) -> tuple[ModelOption, ...]:
+        """Ask the CLI which models it offers; an empty tuple means it could not say."""
+        spec = self._spec.get("list_models")
+        if not isinstance(spec, dict) or "cmd" not in spec:
+            return ()
+        completed = self._probe("list_models", None, config_dir, timeout_seconds)
+        if completed is None or completed.returncode != 0:
+            return ()
+        return parse_model_list(completed.stdout, spec)
 
     def offline_contract(self) -> set[Capability]:
         """Check the installed CLI's non-billing headless syntax after an upgrade."""

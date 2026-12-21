@@ -8,6 +8,7 @@ import { mono, pageHead, section, stat, tag } from "../lib/ui.js";
 
 const CLI = ["codex", "claude", "agy"];
 const TIERS = ["high", "medium", "low"];
+const CUSTOM = "__custom__"; // 不會是模型名稱：模型名稱必須以英數字開頭
 
 function option(value, text = value) {
   return h("option", { value }, text);
@@ -36,22 +37,84 @@ function routingEditor() {
         TIERS.map((value) => option(value, label(TIER_LABEL, value))),
       );
       tier.value = routing.model_tier;
+      // 模型清單向各 CLI 取得（伺服器快取 10 分鐘）；CLI 不提供清單時，用等級設定與執行紀錄裡的模型。
       const models = CLI.map((cli) => {
         const override = routing.models[cli] ?? {};
-        const model = h("input", {
-          class: "form-input", maxlength: 100, value: override.model ?? "", spellcheck: false,
+        const model = h("select", { class: "form-input", onchange: () => { syncCustom(); fillEfforts(); } });
+        const custom = h("input", {
+          class: "form-input", maxlength: 100, spellcheck: false, placeholder: "輸入模型名稱", hidden: true,
         });
-        const effort = role.supports_effort[cli] ? h("select", { class: "form-input" },
-          option("", "依等級"), TIERS.map((value) => option(value)),
-        ) : null;
-        if (effort) effort.value = override.effort ?? "";
+        const effort = role.supports_effort[cli] ? h("select", { class: "form-input" }) : null;
+        const hint = h("span", { class: "field-hint" }, "正在向 CLI 取得模型清單…");
+        let catalog = null;
+        const preset = () => defaults[cli]?.tiers[tier.value];
+        const value = () => (model.value === CUSTOM ? custom.value.trim() : model.value);
+        function syncCustom() {
+          custom.hidden = model.value !== CUSTOM;
+        }
+        function fillModels() {
+          const current = model.options.length ? value() : override.model ?? "";
+          const names = catalog ?? [];
+          model.replaceChildren(
+            option("", preset()?.model ? `依等級（${preset().model}）` : "依等級"),
+            ...names.map((item) => option(item.model, item.label && item.label !== item.model ? `${item.label}（${item.model}）` : item.model)),
+            option(CUSTOM, "自訂…"),
+          );
+          if (!current) model.value = "";
+          else if (names.some((item) => item.model === current)) model.value = current;
+          else {
+            model.value = CUSTOM;
+            custom.value = current;
+          }
+          syncCustom();
+          fillEfforts();
+        }
+        function fillEfforts() {
+          if (!effort) return;
+          const current = effort.options.length ? effort.value : override.effort ?? "";
+          const info = catalog?.find((item) => item.model === (value() || preset()?.model));
+          const levels = info?.efforts?.length ? info.efforts : TIERS.slice().reverse();
+          effort.replaceChildren(
+            option("", preset()?.effort ? `依等級（${preset().effort}）` : "依等級"),
+            ...[...levels, ...(current && !levels.includes(current) ? [current] : [])].map((level) =>
+              option(level, level === info?.default_effort ? `${level}（模型預設）` : level)),
+          );
+          effort.value = current;
+        }
         const row = h("fieldset", { class: "routing-model" },
           h("legend", { class: "mono" }, cli),
-          field("模型（空白＝依等級）", model),
+          field("模型", h("div", { class: "routing-model-pick" }, model, custom)),
           effort ? field("effort", effort) : null,
+          hint,
         );
-        return { cli, model, effort, row };
+        return {
+          cli, effort, row, value, fillModels,
+          setCatalog(entry) {
+            catalog = entry?.models ?? [];
+            hint.textContent = entry?.source === "cli"
+              ? `清單取自 ${cli} CLI`
+              : `${cli} 沒有提供模型清單；選項來自等級設定與執行紀錄，其他模型請選「自訂」`;
+            fillModels();
+          },
+          failed() {
+            catalog ??= [];
+            hint.textContent = "無法取得模型清單，請選「自訂」輸入模型名稱";
+            fillModels();
+          },
+        };
       });
+      const reload = button("重新取得模型清單", { tone: "ghost", onclick: () => loadModels(true) });
+      async function loadModels(refresh = false) {
+        reload.disabled = true;
+        try {
+          const data = await get(`/roles/models${refresh ? "?refresh=1" : ""}`);
+          for (const item of models) item.setCatalog(data[item.cli]);
+        } catch {
+          for (const item of models) item.failed();
+        } finally {
+          reload.disabled = false;
+        }
+      }
       const errorBox = h("div");
       const cancel = button("取消", { tone: "ghost", onclick: () => dialog.close() });
       const submit = button("儲存", { tone: "primary" });
@@ -63,6 +126,7 @@ function routingEditor() {
         ),
         field("偏好 CLI", preferred), field("備援 CLI", fallback), field("預設等級", tier),
         models.map(({ row }) => row),
+        reload,
       );
 
       function update() {
@@ -72,11 +136,9 @@ function routingEditor() {
           select.replaceChildren(...values.map((cli) => option(cli)));
           if (values.includes(previous)) select.value = previous;
         }
-        for (const { cli, model, effort, row } of models) {
+        for (const { cli, row, fillModels } of models) {
           row.hidden = row.disabled = !values.includes(cli);
-          const preset = defaults[cli]?.tiers[tier.value];
-          model.placeholder = preset?.model ?? "未設定";
-          if (effort) effort.options[0].textContent = preset?.effort ? `依等級（${preset.effort}）` : "依等級";
+          fillModels();
         }
         submit.disabled = !values.length;
       }
@@ -87,9 +149,9 @@ function routingEditor() {
         const allowed_cli = allowed();
         const body = {
           allowed_cli, preferred_cli: preferred.value, fallback_cli: fallback.value, model_tier: tier.value,
-          models: Object.fromEntries(models.map(({ cli, model, effort }) => [
+          models: Object.fromEntries(models.map(({ cli, value, effort }) => [
             cli,
-            allowed_cli.includes(cli) ? { model: model.value, ...(effort ? { effort: effort.value } : {}) } : {},
+            allowed_cli.includes(cli) ? { model: value(), ...(effort ? { effort: effort.value } : {}) } : {},
           ])),
         };
         saving = fields.disabled = submit.disabled = cancel.disabled = true;
@@ -114,6 +176,7 @@ function routingEditor() {
         h("div", { class: "act-buttons" }, submit, cancel),
       ));
       dialog.showModal();
+      loadModels();
     },
   };
 }

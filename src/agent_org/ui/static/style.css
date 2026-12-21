@@ -808,6 +808,9 @@ h1, h2 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 .routing-options, .routing-model { margin: 0; min-width: 0; }
 .routing-options label { display: inline-flex; align-items: center; gap: 5px; margin-right: 12px; }
 .routing-model .field + .field { margin-top: 8px; }
+.routing-model-pick { display: grid; gap: 6px; }
+.routing-model-pick [hidden] { display: none; }
+.routing-model .field-hint { display: block; margin-top: 6px; color: var(--text-2); font-size: 12px; }
 .project-toggle { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
 .project-toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
 .project-list ul { list-style: none; margin: 0; padding: 0; }

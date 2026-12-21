@@ -1,15 +1,18 @@
 """Shared read-only views for the CLI, MCP and future UI."""
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
+from threading import Lock
 from time import time
 from typing import Any, Literal, cast
 
 from jsonschema import ValidationError
 from yaml import YAMLError
 
-from agent_org.adapters.registry import PROVIDERS, default_registry
+from agent_org.adapters.base import ModelOption
+from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.board import Board, Card, State
 from agent_org.config import read_yaml
 from agent_org.runner.providers import (
@@ -105,6 +108,66 @@ def role_definition(root: Path, entry: dict[str, Any]) -> tuple[Path, dict[str, 
     if role["id"] != entry["id"]:
         raise ValueError("Role definition does not match the registry")
     return path, role
+
+
+_MODEL_CACHE_SECONDS = 600
+_model_cache: dict[str, tuple[float, tuple[ModelOption, ...]]] = {}
+_model_cache_lock = Lock()
+_DEFAULT_EFFORTS = ("low", "medium", "high")
+
+
+def _listed_models(
+    registry: AdapterRegistry, provider: str, refresh: bool,
+) -> tuple[ModelOption, ...]:
+    now = time()
+    with _model_cache_lock:
+        cached = _model_cache.get(provider)
+        if cached and not refresh and now - cached[0] < _MODEL_CACHE_SECONDS:
+            return cached[1]
+    listing = getattr(registry.get(provider), "list_models", None)
+    try:
+        options = tuple(listing()) if listing else ()
+    except (OSError, ValueError, TypeError):
+        options = ()
+    if options:
+        with _model_cache_lock:
+            _model_cache[provider] = (now, options)
+    return options
+
+
+def model_options(
+    root: Path, observed: dict[str, list[str]], *, refresh: bool = False,
+    registry: AdapterRegistry | None = None,
+) -> dict[str, Any]:
+    """Selectable models per CLI: what the CLI lists, then the tier catalog and observed runs."""
+    registry = registry or default_registry()
+    catalog = load_models(root / "runner" / "providers.yaml")
+    with ThreadPoolExecutor(max_workers=len(PROVIDERS)) as pool:
+        listed = dict(zip(
+            PROVIDERS, pool.map(lambda cli: _listed_models(registry, cli, refresh), PROVIDERS), strict=True,
+        ))
+    result = {}
+    for cli in PROVIDERS:
+        effort = supports_effort(registry.get(cli))
+        rows: dict[str, dict[str, Any]] = {}
+        for option in listed[cli]:
+            rows[option.name] = {
+                "model": option.name, "label": option.label,
+                "efforts": list(option.efforts or (_DEFAULT_EFFORTS if effort else ())),
+                "default_effort": option.default_effort,
+            }
+        extra = [model.name for model in catalog.get(cli, {}).values()] + observed.get(cli, [])
+        for name in extra:
+            rows.setdefault(name, {
+                "model": name, "label": None,
+                "efforts": list(_DEFAULT_EFFORTS if effort else ()), "default_effort": None,
+            })
+        result[cli] = {
+            "source": "cli" if listed[cli] else "catalog",
+            "supports_effort": effort,
+            "models": list(rows.values()),
+        }
+    return result
 
 
 def role_defaults(root: Path) -> dict[str, Any]:

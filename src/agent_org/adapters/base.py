@@ -88,6 +88,16 @@ class Quota:
 
 
 @dataclass(frozen=True)
+class ModelOption:
+    """A model the CLI reports as selectable, with the efforts it accepts when known."""
+
+    name: str
+    label: str | None = None
+    efforts: tuple[str, ...] = ()
+    default_effort: str | None = None
+
+
+@dataclass(frozen=True)
 class RunResult:
     exit_code: int
     stdout: str = ""

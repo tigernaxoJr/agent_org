@@ -28,7 +28,7 @@ capabilities:
   auth_status: {cmd: [agy, login, --status], ok_exit: 0, test: tests/test_live.py}
   login: {cmd: [agy, login]}
   config_dir: {env: USERPROFILE}
-  list_models: {cmd: [agy, models]}
+  list_models: {cmd: [agy, models], format: tsv}
   system_instructions: {strategy: first_message, interactive_file: AGENTS.md}
   write_scope: false
   read_only: {args: [--mode, plan]}
