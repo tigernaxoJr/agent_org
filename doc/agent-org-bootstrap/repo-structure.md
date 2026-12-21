@@ -11,7 +11,10 @@
 
 ```text
 .
-├── AGENTS.md                    # 給開發本 repo 的 agent；職位執行時不會讀到
+├── AGENTS.md                    # 給在本 repo 工作的 agent：只放共用規則，並依任務指向下列其一；職位執行時不會讀到
+├── .agents/skills/              # 給在本 repo 工作的 agent（不是給職位），放在跨供應商的標準 skill 目錄；執行與開發分開，避免交叉汙染
+│   ├── run-agent-org/SKILL.md   # 搭建、啟動、排除啟動問題；不改 repo
+│   └── develop-agent-org/SKILL.md  # 開發規則：提案、文件結構、測試、Git
 ├── doc/                         # 規格文件：doc/<名稱>/<名稱>.md（精簡主檔）+ 細節檔
 │   ├── agent-org-bootstrap/     # 架構與啟動規格
 │   └── phase1-plan/             # Phase 1 實作計畫（checklist）

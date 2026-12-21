@@ -67,6 +67,41 @@ def _append(original: str, entry: dict[str, Any]) -> str:
     return prefix + (newline if prefix and not prefix.endswith("\n") else "") + extra.replace("\n", newline) + original[end:]
 
 
+def detect_commands(repo: Path) -> dict[str, str]:
+    """Guess setup, test and lint commands from the project's own files.
+
+    Test and lint run without a shell, so only commands that resolve to a real
+    executable on every platform (uv) are guessed for them.
+    """
+    def read(name: str) -> str:
+        try:
+            return (repo / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    pyproject = read("pyproject.toml")
+    if (repo / "uv.lock").is_file() or re.search(r"^\[project\]", pyproject, re.MULTILINE):
+        python = pyproject + read("uv.lock")
+        detected = {"setup": "uv sync"}
+        if re.search(r"\bpytest\b", python):
+            detected["test"] = "uv run pytest"
+        if re.search(r"\bruff\b", python) or any(
+            (repo / name).is_file() for name in ("ruff.toml", ".ruff.toml")
+        ):
+            detected["lint"] = "uv run ruff check"
+        return detected
+    if (repo / "package.json").is_file():
+        for lockfile, command in (
+            ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
+            ("yarn.lock", "yarn install --frozen-lockfile"),
+            ("package-lock.json", "npm ci"),
+        ):
+            if (repo / lockfile).is_file():
+                return {"setup": command}
+        return {"setup": "npm install"}
+    return {}
+
+
 def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> Project:
     project_id, repo = body.get("id"), body.get("repo")
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
@@ -93,8 +128,14 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
     entry: dict[str, Any] = {
         "id": project_id, "repo": str(target), "default_branch": branch,
         "auto_merge": body.get("auto_merge", True),
-        **{name: body[name] for name in ("test", "lint", "setup") if name in body},
     }
+    # A blank field means "work it out"; the result is written to projects.yaml where
+    # the user can see and change it.
+    commands = {
+        name: body[name] for name in ("setup", "test", "lint")
+        if isinstance(body.get(name), str) and body[name].strip()
+    }
+    entry.update({**detect_commands(target), **commands})
     updated = _append(original, entry)
     handle, candidate = tempfile.mkstemp(prefix=f".{path.name}.check-", dir=path.parent)
     copy = Path(candidate)

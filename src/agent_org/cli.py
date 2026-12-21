@@ -1,6 +1,7 @@
 """The org command line entry point."""
 
 import argparse
+import errno
 import json
 import logging
 import sqlite3
@@ -253,7 +254,17 @@ def _start(
         except Exception as error:  # noqa: BLE001 - re-raise in the main thread
             errors.append(error)
 
-    with ui_server(store, root, port, config_path=config_path, registry=registry) as http:
+    try:
+        http_server = ui_server(store, root, port, config_path=config_path, registry=registry)
+    except OSError as error:
+        in_use = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None), getattr(errno, "WSAEACCES", None)}
+        if error.errno in in_use or getattr(error, "winerror", None) in in_use:
+            raise RuntimeError(
+                f"埠 {port} 已被占用。Agent Org 可能已經在執行，請直接開啟 "
+                f"http://127.0.0.1:{port} ；或關掉另一個視窗，或用 --port 換一個埠。"
+            ) from error
+        raise
+    with http_server as http:
         dispatch_thread = Thread(target=dispatch, name="org-runner")
         ui_thread = Thread(target=http.serve_forever, name="org-ui")
         ui_thread.start()

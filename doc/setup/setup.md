@@ -1,6 +1,6 @@
 # Agent Org 搭建指南
 
-本指南供 coding agent 協助使用者搭建。Windows 已實測；其他作業系統是否能完整運作待確認。不得讀取或回報憑證，也不得貼出 CLI 設定目錄內容；登入與密碼輸入一律由使用者自行操作。
+本指南供 coding agent 協助使用者搭建；使用者只要在本資料夾說「幫我啟動 Agent Org」。最簡單的路徑是第 7 步的啟動檔，它會自己檢查 Git 與 uv、安裝依賴並啟動；以下步驟用於排查或手動搭建。Windows 已實測；其他作業系統是否能完整運作待確認。不得讀取或回報憑證，也不得貼出 CLI 設定目錄內容；登入與密碼輸入一律由使用者自行操作。
 
 1. **確認工具**：檢查 `uv --version` 與 `git --version`。缺少時依各工具的官方安裝方式安裝，並重新開啟或更新終端機環境。
    **確認成功**：兩個指令都能顯示版本。
@@ -14,10 +14,11 @@
    **確認成功**：所選 CLI 的版本指令可執行；不讀取登入資料。
 6. **校驗設定**：執行 `uv run org validate`。
    **確認成功**：指令成功結束；若有錯誤，依訊息修正並重試。
-7. **啟動**：執行 `uv run org start`，保持程序運行。
-   **確認成功**：本機網頁開啟；若瀏覽器未自動開啟，檢查終端機顯示的網址。接著交給使用者在 UI 引導中自行登入 CLI 並登記專案；也可由使用者自行執行 `org login`。
+7. **啟動**：Windows 執行 `start.cmd`，其他系統執行 `sh start.sh`（等同 `uv run org start`），保持程序運行。
+   **確認成功**：本機網頁開啟；若瀏覽器未自動開啟，檢查終端機顯示的網址。接著交給使用者在 UI 引導中自行登入 CLI 並登記專案；也可由使用者自行執行 `org login`。登記專案時安裝依賴、測試、靜態檢查三個指令可留空，系統會依專案檔案自動偵測（Python／uv 專案偵測三項，Node 專案只偵測安裝指令），結果寫入 `projects.yaml` 並顯示在專案頁。
 
 ## 常見問題
 
+- 顯示「埠 … 已被占用」：Agent Org 多半已在另一個視窗執行，直接開啟訊息中的網址即可；或用 `uv run org start --port <其他埠>`。
 - `uv run org` 顯示 program not found：執行 `uv sync --reinstall-package agent-org`，再以 `uv run org --help` 確認。
 - Windows 上 codex 沙盒留下無法刪除的快取目錄：參考 [CLI adapter 的實測與清理說明](../agent-org-bootstrap/cli-adapters.md)。

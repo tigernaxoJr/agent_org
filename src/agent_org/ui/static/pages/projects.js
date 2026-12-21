@@ -40,9 +40,9 @@ export function projectForm(onAdded) {
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
     }),
     h("div", { class: "project-commands" },
-      field("setup", "安裝依賴指令（選填）", { spellcheck: "false" }),
-      field("test", "測試指令（選填）", { spellcheck: "false" }),
-      field("lint", "靜態檢查指令（選填）", { spellcheck: "false" }),
+      field("setup", "安裝依賴指令（留空自動偵測）", { spellcheck: "false" }),
+      field("test", "測試指令（留空自動偵測）", { spellcheck: "false" }),
+      field("lint", "靜態檢查指令（留空自動偵測）", { spellcheck: "false" }),
     ),
     h("label", { class: "project-toggle" },
       h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true }),
@@ -102,6 +102,9 @@ export function projectList() {
               h("span", null, publicText(project.repo_display)),
             ),
             h("span", { class: "project-branch" }, "預設分支 ", h("code", null, publicText(project.default_branch))),
+            h("span", { class: "project-commands-summary" },
+              [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
+                .map(([label, command]) => h("span", null, `${label} `, h("code", null, command ? publicText(command) : "無")))),
           ),
         )) : empty("projects", "尚未登記專案"));
     },

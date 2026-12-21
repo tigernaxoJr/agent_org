@@ -1,37 +1,23 @@
 # AGENTS.md
 
-給**開發這個 repo 的 agent** 看的工作說明（不限 CLI 供應商）。
+給在這個 repo 工作的 agent（不限 CLI 供應商）。這份只放共用內容；依任務讀對應的 skill，**不要讀另一份**，避免把開發規則帶進執行、或把執行習慣帶進開發。
 
-> **Phase 1 你是開發者，不是 orchestrator。** 這個 repo 定義並建造 Agent Org；orchestrator 等職位由 Runner 依 `roles/` 組裝上下文後啟動，不讀這份檔案。
+## 第一步：先判斷任務是哪一種
+
+| 使用者要的是 | 例子 | 讀這份 |
+|---|---|---|
+| **執行**：搭建、啟動、登入、登記專案、排除啟動問題 | 「幫我啟動 Agent Org」「網頁打不開」 | `.agents/skills/run-agent-org/SKILL.md` |
+| **開發**：改程式、規格、文件、測試、提案 | 「修這個 bug」「加一個功能」 | `.agents/skills/develop-agent-org/SKILL.md` |
+
+判斷不出來就問使用者，不要兩份都讀。任務中途變成另一種（例如啟動失敗後要改程式），先告訴使用者，再改讀另一份。
 
 ## 這是什麼
 
-AI 員工協作系統（Agent Org）的規格與實作：以看板為唯一真實來源，由 Runner 驅動無頭 CLI（`codex` / `claude` / `agy`）執行各職位的任務。目前已有 Phase 1 Runner、看板、adapter 與狀態介面實作。
+AI 員工協作系統（Agent Org）：以看板為唯一真實來源，由 Runner 驅動無頭 CLI（`codex` / `claude` / `agy`）執行各職位的任務，網頁介面讓使用者交辦、看進度。
 
-## 閱讀順序
+`org-skills/` 與 `roles/` 是**Agent Org 裡各職位**用的，不是給你的；職位執行時也不會讀到這份檔案。
 
-1. `doc/agent-org-bootstrap/agent-org-bootstrap.md`：主規格（原則、組成、Phase 1）。細節檔需要時再讀，不要一次全讀。
-2. `proposal/*/`：開頭狀態不是「已採納」的提案，代表仍在討論中的設計。
+## 共用規則
 
-## 修改規則
-
-- **文件結構**：`doc/<名稱>/<名稱>.md` 是精簡主檔，只放概要、原則與索引；細節放同資料夾的其他檔案。慣例見 `doc/agent-org-bootstrap/repo-structure.md`。
-- **改規格先寫提案**：放在 `proposal/<編號-名稱>/<名稱>.md`；採納後把結論寫回 `doc/`，並在提案開頭標註採納狀態。小範圍修正可直接改 `doc/`，但要在 commit 訊息說明理由。
-- **實驗**：腳本放在該提案的 `experiments/` 底下；結論要附 CLI 版本與日期。已記錄的實測數據不要改寫，結果有變就新增一筆。
-- **CLI 會變**：CLI 的具體指令、參數、輸出格式與已知陷阱只寫在 `doc/agent-org-bootstrap/cli-adapters.md`（標註實測版本、日期與來源），其他文件只寫能力。新的 CLI 事實先更新那份對照表。
-- **供應商中立**：repo 內不放任何特定 CLI 專用的設定檔；供應商差異只寫在 Runner 的 adapter。
-
-## 開發指令
-
-- 安裝依賴：`uv sync`；測試：`uv run pytest`；靜態檢查：`uv run ruff check`；校驗：`uv run org validate`。
-- 即時契約測試設定環境變數 `ORG_LIVE_CONTRACT=1`。
-
-## Git
-
-- 不直接 commit 到 `main`，在分支上工作。
-- 委派給其他 agent 執行的工作不由執行者 commit，由驗收者檢查後 commit。
+- 不讀取、不回報、不貼出任何憑證或 CLI 設定目錄的內容；登入與密碼輸入一律由使用者自己操作。
 - 不 commit 憑證、session 資料或 runtime 目錄的任何內容。
-
-## 未決事項在哪
-
-不在這裡列清單（容易過時）。看各提案開頭的狀態欄，以及提案中「尚未驗證」的附錄。

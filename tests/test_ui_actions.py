@@ -194,6 +194,7 @@ def test_onboarding_and_project_registration(org, tmp_path):
     path.write_text(original, encoding="utf-8")
     target = tmp_path / "product"
     target.mkdir()
+    (target / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     git(target, "init", "-b", "trunk")
     git(target, "-c", "user.name=Tests", "-c", "user.email=test@example.org",
         "commit", "--allow-empty", "-m", "initial")
@@ -215,7 +216,7 @@ def test_onboarding_and_project_registration(org, tmp_path):
         status, created, raw = client.post("/projects", body)
         assert (status, created) == (201, {
             "id": "product", "default_branch": "trunk", "test": "pytest", "lint": None,
-            "setup": None, "auto_merge": True, "repo_exists": True, "repo_display": "product",
+            "setup": "uv sync", "auto_merge": True, "repo_exists": True, "repo_display": "product",
         })
         assert str(target).encode() not in raw and "repo" not in created
         assert client.get("/projects") == (200, [created])

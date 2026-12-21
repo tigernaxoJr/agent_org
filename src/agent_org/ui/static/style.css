@@ -801,6 +801,7 @@ h1, h2 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 .project-list .icon { color: var(--accent); }
 .project-name { display: flex; flex: 1; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
 .project-name span, .project-branch { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+.project-commands-summary { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 4px 14px; padding-left: 28px; color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
 .project-list .empty { padding: 24px 16px; }
 
 @media (prefers-color-scheme: dark) {
