@@ -40,6 +40,7 @@ export function projectForm(onAdded) {
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
     }),
     h("div", { class: "project-commands" },
+      field("setup", "安裝依賴指令（選填）", { spellcheck: "false" }),
       field("test", "測試指令（選填）", { spellcheck: "false" }),
       field("lint", "靜態檢查指令（選填）", { spellcheck: "false" }),
     ),
@@ -56,7 +57,7 @@ export function projectForm(onAdded) {
     if (fields.disabled) return;
     const data = new FormData(form);
     const body = { id: data.get("id").trim(), repo: data.get("repo").trim(), auto_merge: data.has("auto_merge") };
-    for (const name of ["test", "lint"]) {
+    for (const name of ["setup", "test", "lint"]) {
       const command = data.get(name).trim();
       if (command) body[name] = command;
     }

@@ -36,6 +36,8 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 
 `projects.yaml` 的 `auto_merge` 預設為 `true`。設為 `false` 時驗收通過即完成，保留卡片分支供人合併。自動合併成功後預設移除 worktree 和分支，可用 `keep_merged_branch: true` 保留分支，或用 `keep_merged_worktree: true` 同時保留兩者。
 
+`projects.yaml` 可選填 `setup`（例如 `uv sync`）：Runner 每次建好或沿用 worktree 後、啟動執行者前，在沙盒外於 worktree 執行它，輸出寫入 run 目錄的 `setup.log`。失敗時該 run 記為失敗，不啟動執行者。
+
 已取消登記的 worktree 若因權限問題無法刪除，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
 
 ## 四層驗收

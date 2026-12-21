@@ -24,6 +24,7 @@ def public_project(project: Project) -> dict[str, Any]:
         "default_branch": project.default_branch,
         "test": command(project.test),
         "lint": command(project.lint),
+        "setup": command(project.setup),
         "auto_merge": project.auto_merge,
         "repo_exists": project.repo.is_dir(),
         "repo_display": project.repo.name,
@@ -72,7 +73,7 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
         raise ValueError("Project id must contain lowercase letters, numbers or hyphens.")
     if not isinstance(repo, str) or "\0" in repo or not Path(repo).is_absolute():
         raise ValueError("Provide an absolute path to a local Git repository.")
-    if set(body) - {"id", "repo", "test", "lint", "auto_merge"}:
+    if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge"}:
         raise ValueError("Unknown project field.")
     target = Path(repo).resolve()
     if target.is_relative_to(runtime) or runtime.is_relative_to(target):
@@ -92,7 +93,7 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
     entry: dict[str, Any] = {
         "id": project_id, "repo": str(target), "default_branch": branch,
         "auto_merge": body.get("auto_merge", True),
-        **{name: body[name] for name in ("test", "lint") if name in body},
+        **{name: body[name] for name in ("test", "lint", "setup") if name in body},
     }
     updated = _append(original, entry)
     handle, candidate = tempfile.mkstemp(prefix=f".{path.name}.check-", dir=path.parent)

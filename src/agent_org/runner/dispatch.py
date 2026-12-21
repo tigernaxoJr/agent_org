@@ -570,6 +570,9 @@ class Runner:
         update: Session | None = None
         try:
             baseline = worktree.prepare()
+            setup = worktree.project.setup
+            if setup and (failure := self._check(worktree, directory, "setup", setup)):
+                raise RuntimeError(failure)
             if not route.read_only:
                 # Work committed by an earlier attempt still counts on a retry, for example
                 # when only the result submission was rejected.
@@ -735,7 +738,14 @@ class Runner:
                 timeout=CHECK_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            return f"{name}: {_run_error(error)}"
+            output = ""
+            if isinstance(error, subprocess.TimeoutExpired):
+                for part in (error.stdout, error.stderr):
+                    if part:
+                        output += part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+            message = f"{name} failed (exit unavailable): {_run_error(error)}"
+            _write_log(directory / f"{name}.log", f"{output}\n{message}")
+            return f"{message}: {_summary(output)}"
         output = f"{result.stdout}\n{result.stderr}"
         _write_log(directory / f"{name}.log", output)
         if result.returncode:

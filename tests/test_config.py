@@ -56,6 +56,7 @@ def test_projects_load_placeholder_and_reject_duplicate(tmp_path):
     assert sample["example"].default_branch == "main"
     assert sample["example"].test == "uv run pytest"
     assert sample["example"].lint == "uv run ruff check"
+    assert sample["example"].setup == "uv sync"
 
     path = tmp_path / "projects.yaml"
     entry = {

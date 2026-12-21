@@ -6,5 +6,6 @@ projects:
     auto_merge: true
     keep_merged_branch: false
     keep_merged_worktree: false
+    setup: uv sync
     test: uv run pytest
     lint: uv run ruff check

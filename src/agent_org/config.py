@@ -56,6 +56,7 @@ class Project:
     auto_merge: bool = True
     keep_merged_branch: bool = False
     keep_merged_worktree: bool = False
+    setup: str = ""
 
 
 def projects_file(root: Path, config_path: Path) -> Path:
@@ -93,6 +94,7 @@ def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Projec
             default_branch=_text(fields, "default_branch"),
             test=_project_command(fields, "test"),
             lint=_project_command(fields, "lint"),
+            setup=_project_command(fields, "setup"),
             auto_merge=auto_merge,
             keep_merged_branch=keep_branch,
             keep_merged_worktree=keep_worktree,

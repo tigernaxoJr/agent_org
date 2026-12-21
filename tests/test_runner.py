@@ -211,6 +211,46 @@ def _runner(
     return Runner(root, root / "runner" / "config.yaml", config, registry)
 
 
+def test_setup_runs_in_worktree_before_agent(org_repo, card):
+    class SetupAdapter(CommitAdapter):
+        def run_headless(self, request, *, tools=None):
+            assert (request.cwd / "setup-marker").read_text() == "ready"
+            (request.cwd / "setup-marker").unlink()
+            return super().run_headless(request, tools=tools)
+
+    runner = _runner(org_repo, SetupAdapter(passing=True))
+    project = runner.projects[card["project"]]
+    runner.projects[project.id] = replace(project, setup=_python_command(
+        "from pathlib import Path; Path('setup-marker').write_text('ready'); print('installed')"
+    ))
+    runner.store.create_card(card)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    run = runner.store.runs_for_card(card["id"])[0]
+    assert "installed" in (Path(run["artifact_path"]) / "setup.log").read_text()
+    assert not (org_repo[1] / "setup-marker").exists()
+
+
+def test_setup_failure_prevents_agent_launch(org_repo, card):
+    class UnexpectedAdapter(FakeAdapter):
+        def run_headless(self, request, *, tools=None):
+            pytest.fail("Agent must not start after setup failure")
+
+    runner = _runner(org_repo, UnexpectedAdapter([]))
+    project = runner.projects[card["project"]]
+    runner.projects[project.id] = replace(project, setup=_python_command(
+        "import sys; print('installation failed'); sys.exit(7)"
+    ))
+    runner.store.create_card(card)
+    runner.run_once()
+    run = runner.store.runs_for_card(card["id"])[0]
+    assert run["exit_code"] == 1
+    assert run["error_kind"] == RunError.OTHER
+    directory = Path(run["artifact_path"])
+    assert "installation failed" in (directory / "setup.log").read_text()
+    assert "exit 7" in (directory / "stderr.log").read_text()
+
+
 def _merge_runner(org_repo, adapter, *, keep=False, keep_worktree=False):
     runner = _runner(org_repo, adapter)
     project = runner.projects["billing-service"]

@@ -215,7 +215,7 @@ def test_onboarding_and_project_registration(org, tmp_path):
         status, created, raw = client.post("/projects", body)
         assert (status, created) == (201, {
             "id": "product", "default_branch": "trunk", "test": "pytest", "lint": None,
-            "auto_merge": True, "repo_exists": True, "repo_display": "product",
+            "setup": None, "auto_merge": True, "repo_exists": True, "repo_display": "product",
         })
         assert str(target).encode() not in raw and "repo" not in created
         assert client.get("/projects") == (200, [created])

@@ -37,6 +37,7 @@
 ## 觀察與未解決
 
 - codex 沙盒沒有網路、也讀不到 uv 快取：`uv run pytest` 在沙盒內失敗，第 2 次 run 的 `submit_result` 因此自報 `blocked`；Runner 在沙盒外自行驗收，仍通過並 `done`。「執行者自報」與「Runner 驗收」不一致時以後者為準（符合設計），但執行者沒機會先自測。待決：目標專案預先同步依賴，或讓 Runner 把可用的 venv 放進沙盒可讀處。
+  - 2026-12-21：採前者。`projects.yaml` 新增選填 `setup`，Runner 每次 run 前在沙盒外於 worktree 執行；失敗則該 run 失敗、不啟動執行者。
 - Runner 代為 commit 的 author 固定為 `Agent Org Runner <runner@agent-org.invalid>`，commit 訊息是 `org(<card>): <title>`；是否需要執行者署名待決。
 - claude 的 scoped Bash 白名單前綴是 manifest 內的靜態清單（git、uv run pytest／ruff、pytest、ruff）；其他專案的測試指令要擴充，或改由 `projects.yaml` 的 `test`／`lint` 推導。
 - agy 沒有 MCP 也沒有寫入沙盒，只能靠 `allow_unscoped_writes` 與驗收把關；本次 run 沒有越界寫入，但沒有技術保證。

@@ -116,6 +116,7 @@ capabilities:
 - codex workspace-write 在 Windows 上以另一個使用者身分跑 git，會報 `detected dubious ownership`；用環境變數 `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=<worktree>` 即可（實測，0.179.0，2026-12-20）。
 - codex workspace-write 下 `.git` 唯讀：linked worktree 的 gitdir（`<repo>/.git/worktrees/<id>`）寫不進去，`git commit` 回 `Unable to create '.../index.lock': Permission denied`；`--add-dir` 加上該 gitdir 仍被拒（實測）。因此 Runner 在驗收前代為 commit 沙盒內留下的變更。
 - codex sandbox 沒有網路，也讀不到家目錄的 uv 快取：沙盒內 `uv run pytest` 若需下載依賴會失敗（實測）；驗收指令由 Runner 在沙盒外執行。
+- 因應上一條：Runner 建好 worktree 後、啟動執行者前，會在沙盒外於 worktree 執行 `projects.yaml` 的 `setup`（例如 `uv sync`）。沙盒內 `uv run` 能否完全離線使用已同步的 `.venv` 尚未實測（2026-12-21）。
 - claude 無頭模式下 Bash 未列入 `--allowedTools` 的指令被拒（回報在 `permission_denials`）；`--tools Bash,... --allowedTools "Bash(git commit:*),..."` 只放行指定指令前綴（實測，2.1.353，2026-12-20）。
 - agy 的 outbox 檔案通道 schema 嚴格：照 `submit_result` 的樣子多寫 `outcome`、`checks`、`criteria` 欄位會整份被拒（實測，1.6.1）；prompt 與職位 soul 必須明講只有 `kind`、`summary`、`artifacts`。
 
