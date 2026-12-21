@@ -42,15 +42,34 @@ class Model:
     quota_group: str | None = None
 
 
+QuotaGroups = dict[str, list[str]]
+
+
+def _quota_group(name: str, groups: QuotaGroups) -> str | None:
+    matched = [
+        group for group, patterns in groups.items()
+        if any(fnmatchcase(name, pattern) for pattern in patterns)
+    ]
+    if len(matched) > 1:
+        raise ValueError(f"Overlapping quota groups for model: {name}")
+    return next(iter(matched), None)
+
+
 def load_models(path: Path) -> dict[str, dict[str, Model]]:
+    models, _ = load_model_catalog(path)
+    return models
+
+
+def load_model_catalog(path: Path) -> tuple[dict[str, dict[str, Model]], dict[str, QuotaGroups]]:
     if not path.is_file():
-        return {}
+        return {}, {}
     data = read_yaml(path)
     if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
         raise TypeError("providers.yaml must contain a providers mapping")
     if not isinstance(data.get("tiers"), list) or set(data["tiers"]) != _TIER_NAMES:
         raise ValueError("providers.yaml must declare high, medium and low tiers")
     models = {}
+    quota_groups = {}
     for provider, spec in data["providers"].items():
         if (
             provider not in PROVIDERS
@@ -65,6 +84,7 @@ def load_models(path: Path) -> dict[str, dict[str, Model]]:
             for patterns in groups.values()
         ):
             raise ValueError(f"Invalid quota_groups for {provider}")
+        quota_groups[provider] = groups
         tiers = {}
         for tier, value in spec["tiers"].items():
             if tier not in _TIER_NAMES or not isinstance(value, dict):
@@ -76,16 +96,25 @@ def load_models(path: Path) -> dict[str, dict[str, Model]]:
                 or (effort is not None and effort not in _TIER_NAMES)
             ):
                 raise ValueError(f"Invalid model or effort: {provider}/{tier}")
-            matched = [
-                group
-                for group, patterns in groups.items()
-                if any(fnmatchcase(name, p) for p in patterns)
-            ]
-            if len(matched) > 1:
-                raise ValueError(f"Overlapping quota groups: {provider}/{tier}")
-            tiers[tier] = Model(name, effort, next(iter(matched), None))
+            tiers[tier] = Model(name, effort, _quota_group(name, groups))
         models[provider] = tiers
-    return models
+    return models, quota_groups
+
+
+def supports_effort(adapter: Adapter | None) -> bool:
+    spec = getattr(adapter, "manifest", {}).get("capabilities", {}).get("effort")
+    return isinstance(spec, dict) and bool(spec.get("args"))
+
+
+def resolve_model(
+    default: Model | None, override: dict[str, str], groups: QuotaGroups, *,
+    effort_supported: bool,
+) -> Model | None:
+    name = override.get("model", default.name if default else None)
+    if name is None:
+        return None
+    effort = override.get("effort", default.effort if default else None)
+    return Model(name, effort if effort_supported else None, _quota_group(name, groups))
 
 
 @dataclass(frozen=True)
@@ -177,7 +206,7 @@ class ProviderRouter:
         self.registry = registry
         self.store = store
         self.state = RuntimeState(config.runtime_root)
-        self.models = load_models(root / "runner" / "providers.yaml")
+        self.models, self.quota_groups = load_model_catalog(root / "runner" / "providers.yaml")
         self.enabled: dict[str, tuple[str | None, frozenset[Capability]]] = {}
         self.degraded: set[tuple[str, str | None, Capability]] = set()
 
@@ -319,7 +348,12 @@ class ProviderRouter:
                 continue
             if unscoped and not write and Capability.READ_ONLY not in caps:
                 continue
-            model = self.models.get(provider, {}).get(tier)
+            model = resolve_model(
+                self.models.get(provider, {}).get(tier),
+                routing.get("models", {}).get(provider, {}),
+                self.quota_groups.get(provider, {}),
+                effort_supported=supports_effort(adapter),
+            )
             if provider != "fake" and model is None:
                 continue
             # A degraded MCP contract may not be silently substituted for a normally MCP-capable CLI.

@@ -12,6 +12,8 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 - **開卡時**：檢索相關歷史與教訓寫進卡片（[retrieval.md](retrieval.md)）；只寫需要的模型等級，不指定實際模型（[providers.md](providers.md)）。
 - **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更，不得寫入 `roles/**`。
 - **缺職位處理**：用 `role-design` 的四題評估缺口，需要新職位時以 `propose_role` 提出草稿。
+- **缺專案處理**：人給了本機 repo 路徑時，以 `register_project` 自行登記，不請人改 `projects.yaml`。
+- **沒有 MCP 時**：開卡、職位草稿、專案登記都改寫成 outbox 檔案（`card`、`role`、`project`），Runner 在回覆後依「專案 → 職位 → 卡片」的順序套用，並把結果附在回覆下方。系統能做的事不轉交給人；唯一的人工步驟是核准草稿，對話頁可直接核准。
 
 ## 職位設計
 
@@ -63,6 +65,7 @@ routing:                        # 見 providers.md
   allowed_cli: [codex, claude, agy]
   preferred_cli: codex
   fallback_cli: claude
+  models: {codex: {effort: high}} # 選填，按 CLI 覆寫
   timeout_seconds: 600
 tools:
   allow:
@@ -86,6 +89,8 @@ skills:
   - {path: org-skills/git-workflow, preload: true}
   - {path: org-skills/verification-gate}
 ```
+
+`routing.models` 以 `allowed_cli` 裡的 CLI 為鍵。每個 CLI 可設定 `model`（非空字串）或 `effort`（`low`、`medium`、`high`）。覆寫優先於卡片與職位的等級對應，省略的欄位沿用等級預設。Runner 只會傳送 adapter 支援的 effort，並以選定的模型名稱比對額度群組。草稿與啟用職位都可在網頁調整路由，職位版本號維持原值。
 
 `session` 區塊的語意見 [session.md](session.md)。
 

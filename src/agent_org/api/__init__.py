@@ -6,9 +6,19 @@ from pathlib import Path
 from time import time
 from typing import Any, Literal, cast
 
+from jsonschema import ValidationError
+from yaml import YAMLError
+
+from agent_org.adapters.registry import PROVIDERS, default_registry
 from agent_org.board import Board, Card, State
 from agent_org.config import read_yaml
-from agent_org.runner.providers import capacity_windows, load_models
+from agent_org.runner.providers import (
+    capacity_windows,
+    load_model_catalog,
+    load_models,
+    resolve_model,
+    supports_effort,
+)
 from agent_org.state import QUOTA_RECHECK_SECONDS, provider_records
 from agent_org.validation import validate_role
 
@@ -85,22 +95,77 @@ def roles(root: Path) -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], registry["roles"])
 
 
+def role_definition(root: Path, entry: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    path = (root / entry["path"] / "role.yaml").resolve()
+    if not path.is_relative_to((root / "roles").resolve()):
+        raise ValueError("Role package is outside roles/")
+    definition = read_yaml(path)
+    validate_role(definition)
+    role = cast(dict[str, Any], definition)
+    if role["id"] != entry["id"]:
+        raise ValueError("Role definition does not match the registry")
+    return path, role
+
+
+def role_defaults(root: Path) -> dict[str, Any]:
+    registry = default_registry()
+    models = load_models(root / "runner" / "providers.yaml")
+    return {
+        cli: {
+            "supports_effort": (effort_supported := supports_effort(registry.get(cli))),
+            "tiers": {
+                tier: {"model": model.name, "effort": model.effort if effort_supported else None}
+                for tier, model in models.get(cli, {}).items()
+            },
+        }
+        for cli in PROVIDERS
+    }
+
+
+def role_routing(root: Path) -> list[dict[str, Any]]:
+    registry = default_registry()
+    effort = {cli: supports_effort(registry.get(cli)) for cli in PROVIDERS}
+    models, groups = load_model_catalog(root / "runner" / "providers.yaml")
+    result = []
+    for entry in roles(root):
+        row = dict(entry)
+        result.append(row)
+        try:
+            _, definition = role_definition(root, entry)
+            routing = definition["routing"]
+            overrides = routing.get("models", {})
+            resolved = {}
+            for cli in routing["allowed_cli"]:
+                override = overrides.get(cli, {})
+                model = resolve_model(
+                    models.get(cli, {}).get(routing["model_tier"]), override,
+                    groups.get(cli, {}), effort_supported=effort[cli],
+                )
+                resolved[cli] = {
+                    "model": model.name if model else None,
+                    "effort": model.effort if model else None,
+                    "source": "override" if override.get("model") or (
+                        effort[cli] and override.get("effort")
+                    ) else "tier",
+                }
+        except (OSError, KeyError, TypeError, ValueError, ValidationError, YAMLError):
+            continue
+        row.update(
+            routing={key: routing[key] for key in (
+                "allowed_cli", "preferred_cli", "fallback_cli", "model_tier"
+            )} | {"models": overrides},
+            resolved=resolved,
+            supports_effort=effort,
+        )
+    return result
+
+
 def role_package(root: Path, role_id: str) -> tuple[Path, dict[str, Any]]:
     entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
     if entry is None:
         raise ValueError(f"Unknown role: {role_id}")
-    roles_root = (root / "roles").resolve()
-    path = (root / entry["path"] / "role.yaml").resolve()
-    if not path.is_relative_to(roles_root):
-        raise ValueError(f"Role package is outside roles/: {role_id}")
-    definition = read_yaml(path)
-    validate_role(definition)
-    role = cast(dict[str, Any], definition)
-    if (
-        role["id"] != role_id
-        or role["status"] != "active"
-        or entry["status"] != "active"
-    ):
+    path, role = role_definition(root, entry)
+    if role["status"] != "active" or entry["status"] != "active":
         raise ValueError(
             f"Role is not active or does not match the registry: {role_id}"
         )

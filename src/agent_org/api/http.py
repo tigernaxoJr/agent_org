@@ -85,7 +85,7 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **_fields(
             row,
-            "run_id card_id role_id role_version claimed_at recorded_at profile provider model model_tier "
+            "run_id card_id role_id role_version claimed_at recorded_at profile provider model model_tier effort "
             "cli_version exit_code resumed forked cached_input_tokens uncached_input_tokens output_tokens "
             "error_kind exploration_usage modification_usage phase merged_sha "
             "explore_tokens modify_tokens first_edit_at phase_split_method",
@@ -224,9 +224,14 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         }
     if url.path == "/roles":
         return 200, [
-            _fields(row, "id version status model_tier preferred_cli")
-            for row in api.roles(root)
+            {
+                **_fields(row, "id version status model_tier preferred_cli"),
+                **{key: row[key] for key in ("routing", "resolved", "supports_effort") if key in row},
+            }
+            for row in api.role_routing(root)
         ]
+    if url.path == "/roles/defaults":
+        return 200, api.role_defaults(root)
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
         group = args.get("group_by", ["date"])[0]

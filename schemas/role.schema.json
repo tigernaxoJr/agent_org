@@ -27,6 +27,18 @@
         },
         "preferred_cli": {"$ref": "#/$defs/cli"},
         "fallback_cli": {"$ref": "#/$defs/cli"},
+        "models": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/cli"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "model": {"$ref": "#/$defs/text"},
+              "effort": {"enum": ["low", "medium", "high"]}
+            }
+          }
+        },
         "allow_unscoped_writes": {"type": "boolean", "default": false},
         "timeout_seconds": {"$ref": "#/$defs/positive"}
       }

@@ -1,9 +1,9 @@
-import { action, button, errorBlock, requestRefresh } from "../lib/actions.js";
+import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { empty, h, icon } from "../lib/dom.js";
 import { clock, full, STATES, STATE_LABEL } from "../lib/format.js";
 import { publicText } from "../lib/public-text.js";
-import { pageHead, statePill } from "../lib/ui.js";
+import { mono, pageHead, statePill } from "../lib/ui.js";
 import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
 
@@ -19,6 +19,10 @@ function providersFrom(data) {
     ...(data?.adapters ?? []).map((row) => row.provider),
   ]);
   return Object.keys(PROVIDER_LABELS).filter((name) => names.has(name));
+}
+
+function modelLabel(route) {
+  return [route?.model, route?.effort ? `effort ${route.effort}` : null].filter(Boolean).join(" · ");
 }
 
 function chatError(error) {
@@ -104,6 +108,7 @@ function onboarding() {
 function messageRow(message, pending = false) {
   const isUser = message.role === "user";
   const body = h("p", { class: "chat-text" });
+  const routeLabel = isUser ? null : h("p", { class: "chat-route", hidden: true });
   const cards = h("div", { class: "chat-message-cards", hidden: true });
   const note = isUser ? h("p", { class: "chat-turn-note", hidden: true }) : null;
   const root = h("article", { class: isUser ? "chat-message is-user" : "chat-message" },
@@ -113,11 +118,17 @@ function messageRow(message, pending = false) {
         h("strong", null, isUser ? "你" : "調度助理"),
         h("time", { datetime: new Date(message.at * 1000).toISOString(), title: full(message.at) }, clock(message.at)),
       ),
-      body, cards, note,
+      routeLabel, body, cards, note,
     ),
   );
   let cardKey;
   const update = (value) => {
+    if (routeLabel) {
+      const routeText = value.provider
+        ? [value.provider, modelLabel(value), value.profile].filter(Boolean).join(" · ") : "";
+      if (routeLabel.textContent !== routeText) routeLabel.textContent = routeText;
+      routeLabel.hidden = !routeText;
+    }
     const safeText = publicText(value.text);
     const text = safeText || (pending && !value.cards.length ? "正在準備回覆…" : "");
     if (body.textContent !== text) body.textContent = text;
@@ -138,14 +149,21 @@ export default {
   title: () => "對話",
   updateOnPoll: true,
   async load() {
-    const [guide, projects, providerData, board, history] = await Promise.all([
+    const [guide, projects, providerData, board, history, roles] = await Promise.all([
       get("/onboarding"),
       get("/projects"),
       get("/providers").catch(() => null),
       get("/board").catch(() => null),
       get("/chat"),
+      get("/roles").catch(() => []),
     ]);
-    return { steps: guide.steps, projects, providers: providersFrom(providerData), board, history };
+    const orchestrator = roles.find((role) => role.id === "orchestrator");
+    const available = providersFrom(providerData);
+    const allowed = orchestrator?.routing?.allowed_cli;
+    // Offer only CLIs the orchestrator may use that are also installed or logged in.
+    const providers = allowed ? allowed.filter((name) => !providerData || available.includes(name)) : available;
+    const drafts = roles.filter((role) => role.status === "draft");
+    return { steps: guide.steps, projects, providers, orchestrator, drafts, board, history };
   },
   mount(view, route) {
     const guide = onboarding();
@@ -163,11 +181,15 @@ export default {
       "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "輸入要交給調度助理的工作…",
     });
     const provider = h("select", { class: "form-input" }, h("option", { value: "" }, "自動"));
+    const routePreview = h("span", { class: "chat-route-preview", "aria-live": "polite" });
     const send = button("送出", { tone: "primary", iconName: "send", disabled: true });
     send.type = "submit";
     const stop = button("停止", { iconName: "stop", onclick: stopTurn });
     const status = h("span", { class: "chat-status", role: "status" });
     const feedback = h("div", { class: "chat-feedback", hidden: true });
+    const draftBar = h("div", { class: "chat-drafts", role: "region", "aria-label": "待核准職位草稿", hidden: true });
+    const keepDraft = keeper();
+    let draftKey;
     const create = h("fieldset", { class: "chat-new", hidden: true },
       action({
         text: "開新對話", iconName: "plus",
@@ -188,11 +210,12 @@ export default {
       area,
       h("div", { class: "chat-composer-tools" },
         h("label", { class: "chat-provider" }, "服務", provider),
+        routePreview,
         h("span", { class: "chat-keys", id: "chat-keyboard" }, "Enter 送出 · Shift+Enter 換行"),
         h("div", { class: "chat-send" }, status, stop, send),
       ),
     );
-    layout.append(h("section", { class: "panel chat-panel", "aria-label": "與調度助理對話" }, messages, feedback, form), sidebar);
+    layout.append(h("section", { class: "panel chat-panel", "aria-label": "與調度助理對話" }, messages, feedback, draftBar, form), sidebar);
     view.append(h("div", { class: "chat-page" },
       pageHead("對話", "與調度助理協作，並追蹤對話建立的任務。", create),
       h("div", { class: "page-body" }, guide.root, layout),
@@ -273,11 +296,11 @@ export default {
       stream = null;
     }
 
-    function connect(user) {
+    function connect(user, selectedRoute) {
       if (stream?.turn === user.turn) return;
       disconnect();
       const source = new EventSource("api/chat/stream?turn=" + user.turn);
-      const value = { role: "orchestrator", at: Date.now() / 1000, text: "", cards: user.cards };
+      const value = { ...selectedRoute, role: "orchestrator", at: Date.now() / 1000, text: "", cards: user.cards };
       const row = messageRow(value, true);
       const active = { turn: user.turn, source, row, interrupted: false };
       stream = active;
@@ -295,6 +318,11 @@ export default {
         // 重連會重播完整串流，等重播趕上目前顯示的字數再繼續更新。
         if (replay.length < value.text.length) return;
         value.text = replay;
+        followBottom(() => row.update(value));
+      });
+      source.addEventListener("route", (event) => {
+        if (stream !== active) return;
+        Object.assign(value, JSON.parse(event.data));
         followBottom(() => row.update(value));
       });
       source.addEventListener("card", (event) => {
@@ -380,6 +408,7 @@ export default {
     }
 
     area.addEventListener("input", controls);
+    provider.addEventListener("change", previewRoute);
     area.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
@@ -390,6 +419,50 @@ export default {
     function drawGuide() {
       if (!data) return;
       layout.hidden = guide.update(data, route.query.has("setup"));
+    }
+
+    // Approving a draft is the one step left to a person; keep it next to the conversation.
+    function drawDrafts(drafts = []) {
+      const key = drafts.map((role) => `${role.id}:${role.version}`).join(",");
+      if (key === draftKey) return;
+      draftKey = key;
+      draftBar.hidden = !drafts.length;
+      draftBar.replaceChildren(...(drafts.length ? [
+        h("div", { class: "chat-drafts-head" },
+          h("strong", null, `${drafts.length} 個職位草稿待核准`),
+          h("a", { class: "link small", href: "#/roles" }, "到職位頁檢視定義"),
+        ),
+        ...drafts.map((role) => h("div", { class: "chat-draft" },
+          h("span", { class: "chat-draft-name" }, mono(role.id), role.version != null ? ` v${role.version}` : ""),
+          keepDraft(`approve:${role.id}:${role.version}`, () => action({
+            text: "核准", iconName: "check", tone: "quiet",
+            confirm: {
+              title: `核准 ${role.id} v${role.version ?? "?"}？`,
+              body: "會先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
+              okText: "確認核准", tone: "warn",
+            },
+            run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
+            success: () => `已核准 ${role.id}，現在可以被派工。`,
+          })),
+        )),
+      ] : []));
+    }
+
+    function previewRoute() {
+      const role = data?.orchestrator;
+      let preview = "";
+      if (role?.routing) {
+        if (provider.value) {
+          preview = modelLabel(role.resolved[provider.value]);
+        } else {
+          const { preferred_cli, fallback_cli } = role.routing;
+          const model = modelLabel(role.resolved[preferred_cli]);
+          preview = `自動：偏好 ${preferred_cli}${model ? `（${model}）` : ""}`;
+          if (fallback_cli !== preferred_cli) preview += ` → 備援 ${fallback_cli}`;
+        }
+      }
+      if (routePreview.textContent !== preview) routePreview.textContent = preview;
+      routePreview.hidden = !preview;
     }
 
     function renderSnapshot(next) {
@@ -404,6 +477,8 @@ export default {
         );
         if (next.providers.includes(selected)) provider.value = selected;
       }
+      previewRoute();
+      drawDrafts(next.drafts);
       let cards = null;
       if (next.board) {
         const open = ["claimed", "in_review", "queued", "blocked"]
@@ -429,7 +504,7 @@ export default {
         disconnect();
       }
       history = snapshot.messages;
-      if (snapshot.busy && user) connect(user);
+      if (snapshot.busy && user) connect(user, snapshot.provider);
       busy = snapshot.busy || Boolean(stream);
       if (!busy) stopping = false;
       drawHistory();

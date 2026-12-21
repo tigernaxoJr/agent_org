@@ -98,7 +98,7 @@ providers:
 
 **Runner 的選擇規則（確定性）**：
 
-1. **候選**：`allowed_cli` ∩ `provider_pref`（有填才取交集）∩ 目錄裡有該等級、且 `run_headless` 能力可用的 provider。
+1. **候選**：`allowed_cli` ∩ `provider_pref`（有填才取交集）∩ 可解析模型且 `run_headless` 能力可用的 provider。職位的 `routing.models` 逐欄覆寫卡片等級（省略時為職位等級）的模型與 effort。
 2. **過濾**：profile 已登入、相關額度桶都不是 `exhausted`、並發未滿。
 3. **排序**：
    1. 能 resume 既有 session 的優先（session 隸屬於原 provider/profile）。
@@ -123,4 +123,4 @@ providers:
 
 ## 寫入能力
 
-沒有 MCP 的 provider 使用 outbox 檔案通道。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。
+沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`（依職位的工具權限）。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。

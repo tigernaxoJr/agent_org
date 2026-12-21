@@ -9,9 +9,9 @@ from typing import Any
 
 import yaml
 
-from agent_org.config import PROJECT_ID, Project, load_projects
-from agent_org.roles_admin import atomic_write
-from agent_org.runner.worktree import git
+from agent_org.config import PROJECT_ID, Project, load_projects, projects_file
+from agent_org.roles_admin import append_audit, atomic_write
+from agent_org.runner.worktree import card_lock, git
 from agent_org.validation import validate_files
 
 
@@ -151,3 +151,20 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
         return validated[project_id]
     finally:
         copy.unlink(missing_ok=True)
+
+
+class ProjectBusy(ValueError):
+    pass
+
+
+def register_project(
+    root: Path, config_path: Path, runtime: Path, body: dict[str, Any], *, who: str,
+) -> dict[str, Any]:
+    """Register a project under the configuration lock and audit it as ``who``."""
+    path = projects_file(root, config_path)
+    with card_lock(runtime / "projects", "configuration") as locked:
+        if not locked:
+            raise ProjectBusy("Project configuration is being updated.")
+        project = add_project(path, root, runtime, body)
+    append_audit(runtime, who, "add_project", f"project:{project.id}")
+    return public_project(project)

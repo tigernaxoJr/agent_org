@@ -119,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok else 1
         store = Board.from_config(config)
         if args.command == "mcp":
-            return _serve(store, root, args.role, args.card, args.run_id)
+            return _serve(store, root, args.role, args.card, args.run_id, config_path)
         if args.command == "index":
             index = KnowledgeIndex(config.runtime_root)
             if args.index_command == "rebuild":
@@ -181,7 +181,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _serve(
-    store: Board, root: Path, role_id: str, card_id: str | None, run_id: str | None
+    store: Board, root: Path, role_id: str, card_id: str | None, run_id: str | None,
+    config_path: Path | None = None,
 ) -> int:
     own_run = run_id is None and card_id is None
     if own_run:
@@ -195,7 +196,7 @@ def _serve(
         raise ValueError("Card has no active run")
     exit_code = 1
     try:
-        create_server(store, root, role_id, run_id, card_id).run(transport="stdio")
+        create_server(store, root, role_id, run_id, card_id, config_path).run(transport="stdio")
         exit_code = 0
         return exit_code
     finally:

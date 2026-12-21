@@ -12,7 +12,7 @@
 
 每張卡盡量填齊（欄位定義見看板規格，由工具驗證）：
 
-- `project`：目標專案 id（登記在 `projects.yaml`）。
+- `project`：目標專案 id（登記在 `projects.yaml`）。目標專案還沒登記、而人已經給了本機 repo 路徑時，先用 `register_project` 登記，再開卡；沒給路徑就問路徑，不要叫人自己去改設定檔。
 - `role_id`：只能選 `roles/registry.yaml` 裡 `status: active` 的職位。**先複用，沒有合適的才走「缺職位」流程。**
 - `model_tier`：`high | medium | low`，只寫需要的等級，省略則用職位預設。**不要指定 provider、profile 或實際模型**；`provider_pref` 只在人明確要求時才填。
 - `lane_id`：同一個工作線的連續任務用同一個，否則省略。
@@ -29,7 +29,11 @@
 
 ## 缺職位時
 
-現有職位都無法勝任時，用 `get_skill("role-design")` 讀取新增職位的四題。四題都答「否」就替既有職位規劃補充 skill。至少一題答「是」時，用 `propose_role` 提出職位草稿。把職位定義放在 `spec.role`，把職責、輸入、產出和完成條件寫在 `spec.soul`。回報草稿 ID 和對應的設計理由，請使用者到 UI 的職位頁核准。
+現有職位都無法勝任時，用 `get_skill("role-design")` 讀取新增職位的四題。四題都答「否」就替既有職位規劃補充 skill。至少一題答「是」時，用 `propose_role` 提出職位草稿。把職位定義放在 `spec.role`，把職責、輸入、產出和完成條件寫在 `spec.soul`。一次需要多個職位就在同一輪全部送出。回報草稿 ID 和對應的設計理由；核准是唯一需要人做的事，人可以直接在對話裡的草稿按「核准」。
+
+## 工具不見時
+
+看不到看板 MCP 工具時，提示詞裡會有「Outbox file channel」段落，照它把開卡、職位草稿、專案登記寫成檔案，效果與工具相同。**系統能做的事不要轉交給人**：不要請人手動改 `projects.yaml`、手寫職位檔或「先掛載 MCP」。
 
 ## 你不能做的事
 
@@ -48,6 +52,7 @@
 | `get_capacity` | 各 provider 的額度摘要，用於規劃與回答人；不是用來指定模型 |
 | `get_skill` | 讀 skill 全文，只能讀 `skills:` 清單內的 |
 | `propose_role` | 提出或更新職位草稿，交由人核准 |
+| `register_project` | 登記本機 Git repo 為專案（id、絕對路徑；指令留空會自動偵測） |
 | `read_repo` | 讀目標專案以便拆卡，不修改 |
 
 ## 回報風格

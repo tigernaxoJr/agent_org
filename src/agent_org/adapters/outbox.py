@@ -10,12 +10,19 @@ from agent_org.validation import validate_card
 
 OUTBOX_DIRECTORY = ".org-outbox"
 OUTBOX_INSTRUCTIONS = """## Outbox file channel
-Write each result or new task card as one UTF-8 JSON file in .org-outbox/ under
-the working directory. Use a unique name, write a temporary file first, and
-rename it to *.json after completing it. For results use
-{"kind":"result","summary":"...","artifacts":["relative/path"]}.
-For new cards use {"kind":"card","card":{...}} with a complete Agent Org task
-card. The runner reads these as submissions for validation and acceptance.
+Board MCP tools are not loaded in this session. This file channel replaces them,
+so never ask the user to do something because a tool is missing: write the file.
+Write each message as one UTF-8 JSON file in .org-outbox/ under the working
+directory. Use a unique name, write a temporary file first, and rename it to
+*.json after completing it. Use only the kinds whose tool your role allows:
+- submit_result: {"kind":"result","summary":"...","artifacts":["relative/path"]}
+- write_task_card: {"kind":"card","card":{...}} with a complete Agent Org task card.
+- propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
+- register_project: {"kind":"project","project":{"id":"...","repo":"<absolute path>"}}
+  with optional "setup", "test" and "lint" commands.
+The runner applies them after your reply, in the order projects, roles, cards,
+results, so a card may target a project registered in the same reply. The
+runner reports each outcome to the user.
 """
 
 _SCHEMAS = {
@@ -38,6 +45,18 @@ _SCHEMAS = {
         "required": ["kind", "card"],
         "properties": {"kind": {"const": "card"}, "card": {"type": "object"}},
     },
+    "role": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "spec"],
+        "properties": {"kind": {"const": "role"}, "spec": {"type": "object"}},
+    },
+    "project": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "project"],
+        "properties": {"kind": {"const": "project"}, "project": {"type": "object"}},
+    },
 }
 _validators = {kind: Draft202012Validator(schema) for kind, schema in _SCHEMAS.items()}
 
@@ -45,7 +64,7 @@ _validators = {kind: Draft202012Validator(schema) for kind, schema in _SCHEMAS.i
 def _validate(message: Any) -> None:
     kind = message.get("kind") if isinstance(message, dict) else None
     if kind not in _validators:
-        raise ValueError('"kind" must be "result" or "card"')
+        raise ValueError('"kind" must be one of: ' + ", ".join(sorted(_validators)))
     # Validating against the matching schema names the offending field, unlike a oneOf.
     error = next(iter(_validators[kind].iter_errors(message)), None)
     if error is not None:

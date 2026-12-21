@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event, Thread
 from time import sleep
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -233,13 +234,23 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
         "projects: [{id: example, repo: ../target, default_branch: main}]\n", encoding="utf-8",
     )
     (root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
+    (root / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex:\n"
+        "    tiers: {medium: {model: requested-model, effort: medium}}\n",
+        encoding="utf-8",
+    )
     entered, release = Event(), Event()
     requests = []
 
     class Agent(FakeAdapter):
+        provider = "codex"
+        manifest: ClassVar = {"capabilities": {"effort": {"args": ["{effort}"]}}}
         capabilities = FakeAdapter.capabilities | {
-            Capability.HEADLESS_TEXT_STREAM, Capability.RESUME,
+            Capability.AUTH_STATUS, Capability.HEADLESS_TEXT_STREAM, Capability.RESUME,
         }
+
+        def version(self, *, config_dir=None):
+            return "codex 1.2.3"
 
         def run_headless(self, request, *, tools=None):
             requests.append(request)
@@ -266,31 +277,45 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
             elif position == 5:
                 return RunResult(1, stdout="C:\\private\\path session123")
             return RunResult(0, message="reply", session_id=f"session-{position}",
+                             model="observed-model" if position == 1 else None,
                              usage=Usage(1, 2, 3), resumed=bool(request.session_id))
 
     registry = AdapterRegistry()
     for provider in PROVIDERS:
         registry.register(provider, lambda: FakeAdapter([]))
-    registry.register("fake", lambda: Agent([]))
+    registry.register("codex", lambda: Agent([]))
     with running(org, registry) as client:
         assert client.post("/chat", {"text": "private prompt"}, token="bad")[0] == 403
         assert client.post("/chat", {"text": "private prompt"}, Origin="http://elsewhere")[0] == 403
         status, body, _ = client.post("/chat", {"text": "private prompt"})
         assert status == 202 and entered.wait(5)
         turn = body["turn"]
-        assert client.get("/chat")[1]["busy"]
+        live_route = {"provider": "codex", "profile": "default", "model": "requested-model", "effort": "medium"}
+        live_history = client.get("/chat")[1]
+        assert live_history["busy"]
+        assert live_history["provider"] == live_route
         assert client.post("/chat", {"text": "overlap"})[0] == 409
         assert client.post("/chat/new")[0] == 409
         events = client.events(turn, release=release)
+        assert events[0][0] == "route"
+        assert [data for event, data in events if event == "route"] in [
+            [live_route], [{**live_route, "model": "observed-model"}],
+        ]
         assert [event for event, _ in events][-2:] == ["card", "done"]
         assert "".join(data["text"] for event, data in events if event == "delta") == "First reply"
         assert events[-2][1]["id"] == "T-9876"
-        assert client.get(f"/chat?after={turn}")[1]["messages"][0]["text"] == "First reply"
+        completed = client.get(f"/chat?after={turn}")[1]
+        assert completed["provider"] == {**live_route, "model": "observed-model"}
+        reply = completed["messages"][0]
+        assert reply["text"] == "First reply"
+        assert {key: reply[key] for key in live_route} == completed["provider"]
+        assert requests[0].model == "requested-model" and requests[0].effort == "medium"
         assert client.get("/onboarding")[1]["steps"][2]["done"]
         assert org.store.measured_runs(0)[0]["uncached_input_tokens"] == 2
 
         second = client.post("/chat", {"text": "next"})[1]["turn"]
         assert client.events(second)[-1] == ("done", {"status": "ok"})
+        assert client.get("/chat")[1]["provider"] == live_route
         assert requests[1].session_id == "session-1"
         assert client.post("/chat/new")[0] == 200
         fresh = client.post("/chat", {"text": "fresh"})[1]["turn"]
@@ -301,10 +326,10 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
         stopping = client.post("/chat", {"text": "stop me"})[1]["turn"]
         assert entered.wait(5)
         assert client.post("/chat/stop")[1] == {"stopping": True}
-        assert client.events(stopping) == [("done", {"status": "stopped"})]
+        assert client.events(stopping) == [("route", live_route), ("done", {"status": "stopped"})]
         failed = client.post("/chat", {"text": "fail safely"})[1]["turn"]
         events = client.events(failed)
-        assert [event for event, _ in events] == ["error", "done"]
+        assert [event for event, _ in events] == ["route", "error", "done"]
         assert "private" not in str(events) and "session123" not in str(events)
     audit_text = (org.store.path.parent / "audit.jsonl").read_text(encoding="utf-8")
     assert "chat_send" in audit_text and "private prompt" not in audit_text
@@ -440,6 +465,112 @@ def test_approve_role_refuses_when_validation_fails(org, tmp_path):
     assert (org.root / "roles" / "registry.yaml").read_text(
         encoding="utf-8"
     ) == registry_before
+    assert audit(org) == []
+
+
+def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
+    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    registry_path = org.root / "roles" / "registry.yaml"
+    original = ROLE.replace(
+        "allowed_cli: [codex, claude]",
+        "allowed_cli: # allowed\n    - codex # first\n    - claude",
+    ).replace("timeout_seconds: 600", "timeout_seconds: 600 # time limit")
+    role_path.write_bytes(original.replace("\n", "\r\n").encode())
+    registry_path.write_text(REGISTRY.replace("preferred_cli: codex", "preferred_cli: codex # mirror"), encoding="utf-8")
+    (org.root / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n"
+        "  codex: {tiers: {low: {model: tier-low, effort: low}}}\n"
+        "  claude: {tiers: {low: {model: haiku}}}\n",
+        encoding="utf-8",
+    )
+    with running(org) as client:
+        path = "/roles/reviewer/routing"
+        status, body, _ = client.post(path, {
+            "allowed_cli": ["claude", "codex", "agy"], "preferred_cli": "claude",
+            "fallback_cli": "codex", "model_tier": "low",
+            "models": {"codex": {"model": "custom/model", "effort": "high"}, "claude": {"effort": "high"}},
+        })
+        assert status == 200
+        assert body["routing"]["model_tier"] == "low"
+        written = role_path.read_bytes()
+        assert b'# allowed\r\n  # first\r\n' in written
+        assert b'version: "0.1.0"\r\n' in written
+        assert b"timeout_seconds: 600 # time limit\r\n  models: {" in written
+        registry = registry_path.read_text(encoding="utf-8")
+        assert 'preferred_cli: "claude" # mirror' in registry
+        old, draft = yaml.safe_load(registry)["roles"]
+        assert (old["preferred_cli"], old["model_tier"]) == ("codex", "medium")
+        assert (draft["preferred_cli"], draft["model_tier"]) == ("claude", "low")
+        roles = {entry["id"]: entry for entry in client.get("/roles")[1]}
+        assert roles["reviewer"]["resolved"] == {
+            "codex": {"model": "custom/model", "effort": "high", "source": "override"},
+            "claude": {"model": "haiku", "effort": None, "source": "tier"},
+            "agy": {"model": None, "effort": None, "source": "tier"},
+        }
+        assert roles["reviewer"]["supports_effort"] == {"codex": True, "claude": False, "agy": False}
+        assert client.get("/roles/defaults")[1]["codex"]["tiers"]["low"]["model"] == "tier-low"
+        assert client.post(path, {"models": {"codex": {"model": ""}}})[1]["routing"]["models"]["codex"] == {
+            "effort": "high",
+        }
+        assert client.post(path, {"models": {"codex": {"effort": ""}}})[1]["routing"]["models"] == {
+            "claude": {"effort": "high"},
+        }
+        assert client.post("/roles/orchestrator/routing", {"model_tier": "high"})[0] == 200
+    assert validate_files(org.root, []) == []
+    assert [(row["action"], row["target"]) for row in audit(org)] == [
+        ("set_role_routing", "role:reviewer"),
+        ("set_role_routing", "role:reviewer"),
+        ("set_role_routing", "role:reviewer"),
+        ("set_role_routing", "role:orchestrator"),
+    ]
+
+
+@pytest.mark.parametrize("body", [
+    {"allowed_cli": ["claude"]},
+    {"models": {"codex": {"model": "bad name\npreferred_cli: agy"}}},
+    {"models": {"agy": {"model": "gemini"}}},
+    {"models": {"codex": {"effort": "extreme"}}},
+])
+def test_role_routing_rejects_invalid_updates(org, body):
+    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    before = role_path.read_bytes()
+    with running(org) as client:
+        assert client.post("/roles/reviewer/routing", body)[0] == 400
+    assert role_path.read_bytes() == before
+    assert audit(org) == []
+
+
+def test_role_routing_reports_validation_errors_from_staged_copy(org, tmp_path):
+    other_role = org.root / "roles" / "orchestrator" / "role.yaml"
+    other_role.write_text("broken", encoding="utf-8")
+    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    registry_path = org.root / "roles" / "registry.yaml"
+    before = role_path.read_bytes(), registry_path.read_bytes()
+    with running(org) as client:
+        status, body, raw = client.post("/roles/reviewer/routing", {"model_tier": "high"})
+        assert status == 422
+        assert any(line.startswith("roles/orchestrator/role.yaml") for line in body["details"])
+        assert str(tmp_path).encode() not in raw and b"org-role-" not in raw
+    assert (role_path.read_bytes(), registry_path.read_bytes()) == before
+    assert audit(org) == []
+
+
+def test_role_routing_rolls_back_when_registry_write_fails(org, monkeypatch):
+    from agent_org.api.actions import atomic_write
+
+    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    registry_path = org.root / "roles" / "registry.yaml"
+    before = role_path.read_bytes(), registry_path.read_bytes()
+
+    def fail_registry(path, text):
+        if path == registry_path:
+            raise OSError("simulated registry write failure")
+        atomic_write(path, text)
+
+    monkeypatch.setattr("agent_org.api.actions.atomic_write", fail_registry)
+    with running(org) as client:
+        assert client.post("/roles/reviewer/routing", {"model_tier": "low"})[0] == 500
+    assert (role_path.read_bytes(), registry_path.read_bytes()) == before
     assert audit(org) == []
 
 
@@ -617,3 +748,52 @@ def test_read_only_api_server_has_no_writes(org):
     assert yaml.safe_load(
         (org.root / "runner" / "config.yaml").read_text(encoding="utf-8")
     )
+
+
+def test_chat_without_mcp_registers_project_from_outbox(org, tmp_path):
+    root = org.root
+    role_path = root / "roles" / "orchestrator" / "role.yaml"
+    role_path.write_text(
+        role_path.read_text(encoding="utf-8").replace("  allow: []", "  allow: [register_project]"),
+        encoding="utf-8",
+    )
+    (root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
+    (root / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex:\n"
+        "    tiers: {medium: {model: requested-model}}\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "home-prism"
+    target.mkdir()
+    git(target, "init", "-b", "main")
+    git(target, "-c", "user.name=Tests", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "initial")
+
+    class Agent(FakeAdapter):
+        provider = "codex"
+        capabilities = (FakeAdapter.capabilities - {Capability.MCP_STDIO}) | {Capability.AUTH_STATUS}
+
+        def version(self, *, config_dir=None):
+            return "codex 1.2.3"
+
+        def run_headless(self, request, *, tools=None):
+            assert not request.mcp_cmd
+            outbox = request.cwd / ".org-outbox"
+            outbox.mkdir()
+            (outbox / "project.json").write_text(json.dumps(
+                {"kind": "project", "project": {"id": "home-prism", "repo": str(target)}},
+            ), encoding="utf-8")
+            return RunResult(0, message="Registered.", session_id="s1", usage=Usage(1, 2, 3))
+
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register("codex", lambda: Agent([]))
+    with running(org, registry) as client:
+        status, body, _ = client.post("/chat", {"text": "register home-prism"})
+        assert status == 202
+        events = client.events(body["turn"])
+        assert events[-1] == ("done", {"status": "ok"})
+        reply = client.get("/chat")[1]["messages"][-1]
+        assert reply["text"] == "Registered.\n\n系統處理結果：\n- 已登記專案 home-prism。"
+        assert [project["id"] for project in client.get("/projects")[1]] == ["home-prism"]

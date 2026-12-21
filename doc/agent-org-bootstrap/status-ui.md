@@ -8,7 +8,7 @@
 
 - **只有一組讀取 API**：UI、`org status`、orchestrator 的工具都讀同一組 API，數據才不會各說各話。
 - **UI 不存自己的狀態**：它只是看板與 runtime 狀態的另一個檢視。
-- **UI 的寫入只限人工操作**：登入、登記專案、與 orchestrator 對話、核准職位、解除封鎖與調整 Runner 設定。
+- **UI 的寫入只限人工操作**：登入、登記專案、與 orchestrator 對話、核准職位、調整職位路由、解除封鎖與調整 Runner 設定。
 - **只監聽 localhost**；不顯示任何憑證、email 或組織名稱。
 
 ## 讀取 API（Runner 提供；可用 MCP 實作）
@@ -28,12 +28,12 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 頁面 | 內容 |
 |---|---|
 | 首次使用引導 | 顯示登入、專案及第一輪對話的完成狀態 |
-| 對話 | 與 orchestrator 對話、開新 session、停止目前這輪，以及查看對話所建立的卡片 |
+| 對話 | 與 orchestrator 對話、開新 session、停止目前這輪、查看建立的卡片。每則回覆顯示 CLI、模型、effort 與 profile，服務選單旁顯示下一輪的路由設定；有職位草稿時在輸入框上方列出並可直接核准 |
 | 專案 | 檢視或新增本機 Git 專案，顯示預設分支、自動檢查與合併設定 |
 | 看板 | 各狀態的卡片、職位、provider/模型、已執行時間與「未審查」標籤；頂部狀態列顯示獨立審查開關 |
 | 任務歷史 | 每張卡的時間軸與「未審查」標籤，索引可篩選未審查的卡片 |
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
-| 職位 | registry 與版本 |
+| 職位 | registry、版本、偏好 CLI 的模型與 effort。草稿與啟用職位可調整允許的 CLI、偏好與備援 CLI、預設等級，以及各 CLI 的模型與 effort |
 | 用量 | token 用量與快取命中率 |
 | 設定 | 並發上限、獨立審查開關、派工狀態（唯讀）與 UI 寫入的操作紀錄 |
 
@@ -60,9 +60,9 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/onboarding` | `{steps:[{id,done}]}`，順序為 `login`、`project`、`chat`。登入須為職位允許的 provider，對話須完成至少一輪。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
 | `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 要是本機 Git 工作目錄的絕對路徑，預設分支自動偵測。回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
-| `GET /api/chat?after=N` | `{busy,provider,messages}`。provider 尚未選定時為 `null`。每則為 `{turn,role,text,at,cards}`，`turn` 是訊息序號，`role` 為 `user` 或 `orchestrator`，`at` 為 Unix 秒。卡片為 `{id,title,state}`。未指定 `after` 時從頭回傳。 |
+| `GET /api/chat?after=N` | `{busy,provider,messages}`。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。未指定 `after` 時從頭回傳。 |
 | `POST /api/chat` | 接受 `{text,provider?}`，回傳 202 與 `{turn}`；已有一輪進行時回傳 409。省略 provider 時用職位路由。 |
-| `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。SSE 事件有 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |
+| `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |
 | `POST /api/chat/stop` | `{stopping:bool}`，旗標表示目前是否有一輪收到停止請求。 |
 | `POST /api/chat/new` | 保存交接摘要並回傳 `{new:true}`，下一輪開新 session。忙碌時回傳 409。 |
 
@@ -75,6 +75,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | 端點 | 動作 |
 |---|---|
 | `POST /roles/{id}/approve` | 職位 `draft → active`：同時改 `role.yaml` 與 `registry.yaml`（保留註解），寫入前在副本上跑與 `org validate` 相同的校驗，失敗就不寫入並回傳相對路徑的錯誤 |
+| `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由。可只提交要變更的欄位，覆寫欄位送空字串可清除。同步更新 registry 的鏡像欄位，保留註解與版本號，寫入前以同樣方式校驗。 |
 | `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
 | `POST /settings/concurrency` | 改 `runner/config.yaml` 的 `limits.max_concurrency`（1–32）。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
 | `POST /settings/review` | 獨立審查開關，同 `org review on|off` |

@@ -1,5 +1,5 @@
 id: orchestrator
-version: "3"
+version: "4"
 status: active
 title: "Task Orchestrator"
 capabilities:
@@ -22,6 +22,7 @@ tools:
     - search_history             # 開卡前按目標專案查相似卡片
     - search_lessons             # 開卡前按目標專案查可用的教訓
     - propose_role
+    - register_project          # 登記本機 repo 為專案（MCP 或 outbox）
   deny:
     - destructive_shell
     - write_roles               # 不得寫入 roles/**

@@ -217,6 +217,22 @@ def test_sqlite_settings_and_run_log(board, card):
     assert stored["model_tier"] == "medium"
 
 
+def test_board_migrates_effort_for_existing_runs(board, card):
+    run_id = board.claim(card["id"], lease_seconds=60)["run_id"]
+    turn, interactive_id = board.begin_chat("human:test", "hello")
+    with closing(sqlite3.connect(board.path)) as db, db:
+        db.execute("ALTER TABLE runs DROP COLUMN effort")
+        db.execute("ALTER TABLE interactive_runs DROP COLUMN effort")
+
+    migrated = Board(board.path)
+    assert migrated.runs_for_card(card["id"])[0]["effort"] is None
+    assert migrated.chat_turn("human:test", turn)["effort"] is None
+    migrated.record_run(run_id, RunLog(effort="low"))
+    migrated.chat_provider(interactive_id, "codex", profile="default", model="fixture", effort="high")
+    assert migrated.runs_for_card(card["id"])[0]["effort"] == "low"
+    assert migrated.chat_turn("human:test", turn)["effort"] == "high"
+
+
 def test_simultaneous_threads_claim_once(board, card):
     barrier = Barrier(8)
 

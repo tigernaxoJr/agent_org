@@ -28,6 +28,11 @@ from agent_org.state import Session
 
 _ROLE = "orchestrator"
 _ERROR = "The conversation turn could not be completed."
+_ROUTE_FIELDS = ("provider", "profile", "model", "effort")
+
+
+def _route_details(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row[key] for key in _ROUTE_FIELDS}
 
 
 class ChatBusy(ValueError):
@@ -73,9 +78,10 @@ class Chat:
                     busy = False
         return {
             "busy": busy,
-            "provider": rows[-1]["provider"] if rows and rows[-1]["provider"] != "unknown" else None,
+            "provider": _route_details(rows[-1]) if rows and rows[-1]["provider"] != "unknown" else None,
             "messages": [
                 {**{key: row[key] for key in ("turn", "role", "text", "at")},
+                 **(_route_details(row) if row["role"] == "orchestrator" else {}),
                  "cards": self.store.chat_cards(row["run_id"])
                  if row["role"] == "orchestrator" or row["status"] != "ok" else []}
                 for row in rows if row["turn"] > after
@@ -184,7 +190,13 @@ class Chat:
         )
         if route is None or route.session_key is None:
             raise ValueError("No provider is ready for the orchestrator.")
-        self.store.chat_provider(run_id, route.adapter.provider)
+        self.store.chat_provider(
+            run_id, route.adapter.provider, profile=route.profile,
+            model=route.model.name if route.model else None,
+            effort=route.model.effort if route.model else None,
+        )
+        with stream.ready:
+            stream.ready.notify_all()
         caps = route.capabilities
         key = route.session_key
         settings = role["session"]
@@ -247,9 +259,13 @@ class Chat:
             log = headless_log(route, role, result)
             if stopped or result.exit_code or result.error:
                 return ("stopped" if stopped else "error"), "", log, None
+            notes: list[str] = []
             if not use_mcp:
                 try:
-                    ingest(self.store, workdir, directory, role, run_id)
+                    notes = ingest(
+                        self.store, workdir, directory, role, run_id,
+                        root=self.root, config_path=self.config_path,
+                    )
                 except (OSError, ValueError):
                     return "error", "", replace(log, exit_code=1, error_kind="other"), None
             streamed = "".join(stream.parts)
@@ -257,7 +273,13 @@ class Chat:
                 if tail := result.message[len(streamed):]:
                     stream.add(tail)
                 streamed = result.message
-            return "ok", streamed or result.message or "", log, key.values()
+            reply = streamed or result.message or ""
+            if notes:
+                # The file channel is one-way, so the runner reports what it applied.
+                summary = "\n\n系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)
+                stream.add(summary)
+                reply += summary
+            return "ok", reply, log, key.values()
         finally:
             router.state.finish(key, run_id, update=update)
 
@@ -267,6 +289,7 @@ class Chat:
     def events(self, turn: int) -> Iterator[tuple[str, dict[str, Any]]]:
         stream = self.live.get(turn) or _Stream()
         offset = 0
+        sent_route = False
         sent_cards: set[str] = set()
         while row := self.turn(turn):
             if row["status"] == "running" and turn not in self.live:
@@ -280,6 +303,11 @@ class Chat:
                     continue
                 parts = stream.parts[offset:]
                 offset += len(parts)
+                if parts and row["provider"] == "unknown":
+                    row = self.turn(turn) or row
+            if not sent_route and row["provider"] != "unknown":
+                sent_route = True
+                yield "route", _route_details(row)
             for text in parts:
                 yield "delta", {"text": text}
             status = row["status"]

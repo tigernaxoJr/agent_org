@@ -55,6 +55,7 @@ class RunLog:
     modify_tokens: dict[str, int | None] | None = None
     first_edit_at: float | None = None
     phase_split_method: Literal["exact", "estimated", "unavailable"] | None = None
+    effort: str | None = None
 
 
 _PHASE_TOKEN_COLUMNS = ("explore_tokens", "modify_tokens")
@@ -103,6 +104,7 @@ class Board:
                 "runs",
                 {
                     "submission": "TEXT",
+                    "effort": "TEXT",
                     "base_head": "TEXT",
                     "error_kind": "TEXT",
                     "exploration_usage": "TEXT",
@@ -848,11 +850,15 @@ class Board:
         with self._write() as db:
             self._recover_chat(db, lane)
 
-    def chat_provider(self, run_id: str, provider: str) -> None:
+    def chat_provider(
+        self, run_id: str, provider: str, *, profile: str | None = None,
+        model: str | None = None, effort: str | None = None,
+    ) -> None:
         with self._write() as db:
             db.execute(
-                "UPDATE interactive_runs SET provider = ? WHERE run_id = ?",
-                (provider, run_id),
+                """UPDATE interactive_runs SET provider = ?, profile = ?, model = ?, effort = ?
+                   WHERE run_id = ?""",
+                (provider, profile, model, effort, run_id),
             )
 
     def finish_chat(
@@ -861,14 +867,17 @@ class Board:
     ) -> None:
         with self._write() as db:
             run = db.execute(
-                "SELECT provider, retrieval FROM interactive_runs WHERE run_id = ?", (run_id,)
+                """SELECT provider, profile, model, effort, retrieval FROM interactive_runs
+                   WHERE run_id = ?""", (run_id,)
             ).fetchone()
             if db.execute(
                 "SELECT stop_requested FROM chat_messages WHERE turn = ?", (turn,)
             ).fetchone()[0]:
                 status, session_key = "stopped", None
             fields = asdict(log)
-            fields["provider"] = log.provider or run["provider"]
+            for key in ("provider", "profile", "model", "effort"):
+                if fields[key] is None:
+                    fields[key] = run[key]
             fields["retrieval"] = (*json.loads(run["retrieval"] or "[]"), *log.retrieval)
             self._record_log(db, "interactive_runs", "finished_at", run_id, RunLog(**fields))
             db.execute(
@@ -886,7 +895,8 @@ class Board:
     def chat_rows(self, lane: str, after: int = 0) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
             return [dict(row) for row in db.execute(
-                """SELECT m.*, r.provider FROM chat_messages AS m JOIN interactive_runs AS r
+                """SELECT m.*, r.provider, r.profile, r.model, r.effort
+                   FROM chat_messages AS m JOIN interactive_runs AS r
                    ON m.run_id = r.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
                 (lane, after),
             )]
@@ -894,7 +904,8 @@ class Board:
     def chat_turn(self, lane: str, turn: int) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
-                """SELECT m.*, reply.text AS reply FROM chat_messages AS m
+                """SELECT m.*, reply.text AS reply, r.provider, r.profile, r.model, r.effort
+                   FROM chat_messages AS m JOIN interactive_runs AS r ON m.run_id = r.run_id
                    LEFT JOIN chat_messages AS reply ON reply.reply_to = m.turn
                    WHERE m.lane = ? AND m.turn = ? AND m.role = 'user'""",
                 (lane, turn),

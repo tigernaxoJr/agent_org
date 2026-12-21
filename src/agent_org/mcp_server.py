@@ -10,6 +10,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from agent_org import api
+from agent_org.api.projects import register_project as save_project
 from agent_org.board import Board, Card, State
 from agent_org.index import Filters, Kind, KnowledgeIndex
 from agent_org.roles_admin import propose_role as save_role_proposal
@@ -40,7 +41,8 @@ def mcp_command(
 
 
 def create_server(
-    store: Board, root: Path, role_id: str, run_id: str, card_id: str | None = None
+    store: Board, root: Path, role_id: str, run_id: str, card_id: str | None = None,
+    config_path: Path | None = None,
 ) -> FastMCP:
     _, role = api.role_package(root, role_id)
     allowed = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
@@ -78,6 +80,27 @@ def create_server(
         Status and version are assigned by the server.
         """
         return save_role_proposal(spec, root=root, runtime_root=store.path.parent, who=role_id)
+
+    def register_project(
+        id: str, repo: str, setup: str | None = None, test: str | None = None,
+        lint: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a local Git repository as a project so cards can target it.
+        id: lowercase letters, digits and hyphens. repo: absolute path to the repository root.
+        Leave setup, test and lint empty to detect them from the repository.
+        """
+        body: dict[str, Any] = {"id": id, "repo": repo}
+        body.update({key: value for key, value in (("setup", setup), ("test", test), ("lint", lint)) if value})
+        try:
+            project = save_project(
+                root, config_path or root / "runner" / "config.yaml", store.path.parent, body,
+                who=role_id,
+            )
+        except FileExistsError:
+            return {"ok": False, "error": "This project id already exists."}
+        except (OSError, TypeError, ValueError) as error:
+            return {"ok": False, "error": str(error)}
+        return {"ok": True, "project": project}
 
     def get_card(id: str | None = None, *, card_id: str | None = None) -> Card | None:
         """Get a card and its transition history within the assigned project."""
@@ -214,4 +237,6 @@ def create_server(
             server.add_tool(tool)
     if role_id == "orchestrator" and "propose_role" in allowed:
         server.add_tool(propose_role)
+    if role_id == "orchestrator" and "register_project" in allowed:
+        server.add_tool(register_project)
     return server

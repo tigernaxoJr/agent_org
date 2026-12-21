@@ -8,6 +8,7 @@ import { pageHead, section, tag } from "../lib/ui.js";
 
 const ACTION_LABEL = {
   approve_role: "核准職位",
+  set_role_routing: "調整職位路由",
   unblock_card: "解除封鎖",
   set_max_concurrency: "調整並發上限",
   set_review: "切換獨立審查",

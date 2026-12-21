@@ -38,6 +38,9 @@ def validate_role(role: object) -> None:
     for key in ("preferred_cli", "fallback_cli"):
         if routing[key] not in routing["allowed_cli"]:
             raise ValidationError(f"routing.{key} must appear in routing.allowed_cli")
+    for cli in routing.get("models", {}):
+        if cli not in routing["allowed_cli"]:
+            raise ValidationError(f"routing.models.{cli} must appear in routing.allowed_cli")
 
 
 _ROLE_FIELDS = ("id", "title", "capabilities", "version", "status")

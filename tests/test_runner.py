@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event
 from time import time
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -37,6 +38,7 @@ from agent_org.config import Limits, RunnerConfig
 from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
+from agent_org.runner.providers import Model, ProviderRouter
 from agent_org.runner.worktree import Worktree, git
 
 
@@ -694,6 +696,39 @@ def _provider_runner(
         fork_on_split=fork_on_split,
     )
     return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ({"model": "custom-model"}, Model("custom-model", "low", "custom")),
+        ({"effort": "high"}, Model("tier-low", "high", "tier")),
+    ],
+)
+def test_role_model_override_uses_card_tier_for_missing_fields(org_repo, card, override, expected):
+    root, _ = org_repo
+
+    class Agent(SessionProvider):
+        manifest: ClassVar = {"capabilities": {"effort": {"args": ["{effort}"]}}}
+
+    runner = _provider_runner(org_repo, Agent())
+    role = yaml.safe_load((root / "roles" / "backend-dev" / "role.yaml").read_text(encoding="utf-8"))
+    role["routing"]["models"] = {"codex": override}
+    _write_yaml(root / "runner" / "providers.yaml", {
+        "tiers": ["high", "medium", "low"],
+        "providers": {"codex": {
+            "quota_groups": {"tier": ["tier-*"], "custom": ["custom-*"]},
+            "tiers": {
+                "medium": {"model": "tier-medium", "effort": "medium"},
+                "low": {"model": "tier-low", "effort": "low"},
+            },
+        }},
+    })
+    router = ProviderRouter(root, runner.config, runner.router.registry)
+    router.refresh()
+    route, _ = router.select(role, {**card, "model_tier": "low"}, root)
+    assert route is not None
+    assert route.model == expected
 
 
 def test_lane_serializes_same_lane_and_runs_other_lanes_in_parallel(org_repo, card):

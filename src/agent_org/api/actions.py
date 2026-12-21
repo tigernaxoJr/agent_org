@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import yaml
+from jsonschema import ValidationError
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 from agent_org import api
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
-from agent_org.api.projects import add_project, public_project
+from agent_org.api.projects import ProjectBusy, public_project, register_project
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, load_projects, projects_file, read_yaml
 from agent_org.roles_admin import (
@@ -33,17 +35,20 @@ from agent_org.roles_admin import (
 )
 from agent_org.runner.chat import Chat, ChatBusy
 from agent_org.runner.providers import profile_directory
-from agent_org.runner.worktree import card_lock
 from agent_org.state import provider_records
-from agent_org.validation import validate_files
+from agent_org.validation import validate_files, validate_role
 
 WHO = "human-ui"
 MAX_CONCURRENCY = 32
 NOTE_LIMIT = 500
 _CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
 _TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
+_MODEL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
+_ROUTING_FIELDS = {"allowed_cli", "preferred_cli", "fallback_cli", "model_tier", "models"}
+_MIRRORS = ("model_tier", "preferred_cli")
 _ACTIONS = {
     "approve_role",
+    "set_role_routing",
     "propose_role",
     "unblock_card",
     "set_max_concurrency",
@@ -130,6 +135,114 @@ def _same_except(before: object, after: object, change: Callable[[Any], None]) -
     change(expected)
     if json.loads(json.dumps(after)) != expected:
         raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+
+
+def _yaml_key(mapping: MappingNode, name: str) -> yaml.Node:
+    for key, value in mapping.value:
+        if key.value == name:
+            return value
+    raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+
+
+def _yaml_mapping(node: yaml.Node | None) -> MappingNode:
+    if not isinstance(node, MappingNode) or node.flow_style:
+        raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+    return node
+
+
+def _edit_yaml_fields(
+    text: str, mapping: MappingNode, changes: dict[str, Any],
+) -> str:
+    """Replace field values on their own lines, retaining comments in block values."""
+    if not changes:
+        return text
+    lines = text.splitlines(keepends=True)
+    tokens = [
+        token for token in yaml.scan(text)
+        if token.start_mark.index < token.end_mark.index
+    ]
+    edited = dict(changes)
+    line_updates = {}
+    last_line = -1
+    for key, value in mapping.value:
+        start = key.start_mark.line
+        # Block nodes end at the next token. Only count tokens inside this value.
+        value_tokens = [
+            token for token in tokens
+            if value.start_mark.index <= token.start_mark.index < value.end_mark.index
+        ]
+        end = max((token.end_mark.line for token in value_tokens), default=start)
+        last_line = max(last_line, end)
+        if key.value not in edited:
+            continue
+        if (
+            not isinstance(key, ScalarNode) or start != key.end_mark.line
+            or value.start_mark.index < key.end_mark.index
+            or any(token.start_mark.line != token.end_mark.line for token in value_tokens)
+        ):
+            raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+        suffix_columns = {
+            token.end_mark.line: token.end_mark.column for token in value_tokens
+        }
+        line = lines[start]
+        colon = re.match(r"[ \t]*:", line[key.end_mark.column:])
+        if colon is None:
+            raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+        after_key = key.end_mark.column + colon.end()
+        current_end = suffix_columns.pop(start, after_key)
+        suffix = line[current_end:]
+        replacement = json.dumps(edited.pop(key.value), ensure_ascii=False)
+        line_updates[start] = f"{line[:after_key]} {replacement}{suffix}"
+        for index, column in suffix_columns.items():
+            comment = lines[index][column:]
+            line_updates[index] = (
+                " " * key.start_mark.column + comment.lstrip(" \t")
+                if comment.lstrip(" \t").startswith("#") else ""
+            )
+    for index, line in line_updates.items():
+        lines[index] = line
+    if edited:
+        indent = " " * mapping.value[0][0].start_mark.column
+        newline = "\r\n" if "\r\n" in text else "\n"
+        if not lines[last_line].endswith(("\r", "\n")):
+            lines[last_line] += newline
+        lines[last_line + 1:last_line + 1] = [
+            f"{indent}{key}: {json.dumps(value, ensure_ascii=False)}{newline}"
+            for key, value in edited.items()
+        ]
+    return "".join(lines)
+
+
+def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    if body.keys() - _ROUTING_FIELDS:
+        raise ActionError(400, "包含未知的路由設定欄位。")
+    routing = {**role["routing"], **{key: value for key, value in body.items() if key != "models"}}
+    if "models" in body:
+        patch = body["models"]
+        if not isinstance(patch, dict):
+            raise ActionError(400, "模型覆寫必須按 CLI 設定。")
+        models = dict(routing.get("models", {}))
+        for cli, override in patch.items():
+            if cli not in PROVIDERS or not isinstance(override, dict) or override.keys() - {"model", "effort"}:
+                raise ActionError(400, "CLI 模型覆寫格式不正確。")
+            if "model" in override and (
+                not isinstance(override["model"], str)
+                or (override["model"] and not _MODEL_NAME.fullmatch(override["model"]))
+            ):
+                raise ActionError(400, "模型名稱須為 1 至 100 個英數字或 . _ : / - 字元，並以英數字開頭。")
+            settings = {**models.get(cli, {}), **override} if override else {}
+            settings = {key: value for key, value in settings.items() if value != ""}
+            if settings:
+                models[cli] = settings
+            else:
+                models.pop(cli, None)
+        if models or "models" in routing:
+            routing["models"] = models
+    try:
+        validate_role({**role, "routing": routing})
+    except ValidationError as error:
+        raise ActionError(400, "路由設定無效。", [f"{error.json_path}: {error.message}"]) from error
+    return routing
 
 
 class Actions:
@@ -222,7 +335,9 @@ class Actions:
                     if isinstance(entry.get("time"), (int, float))
                     else None,
                     "who": entry.get("who")
-                    if (entry.get("who"), entry.get("action")) == ("orchestrator", "propose_role")
+                    if (entry.get("who"), entry.get("action")) in {
+                        ("orchestrator", "propose_role"), ("orchestrator", "add_project"),
+                    }
                     or entry.get("who") == WHO
                     else None,
                     "action": entry.get("action")
@@ -251,6 +366,8 @@ class Actions:
         with self.lock:
             if len(parts) == 3 and parts[0] == "roles" and parts[2] == "approve":
                 return self.approve_role(parts[1])
+            if len(parts) == 3 and parts[0] == "roles" and parts[2] == "routing":
+                return self.set_role_routing(parts[1], body)
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "unblock":
                 return self.unblock(parts[1], body.get("note"))
             if parts == ["settings", "concurrency"]:
@@ -268,21 +385,18 @@ class Actions:
     def _add_project(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self._config_matches():
             raise ActionError(409, "Project configuration is unavailable.")
-        runtime = self.store.path.parent
-        path = projects_file(self.root, self.config_path)
-        with card_lock(runtime / "projects", "configuration") as locked:
-            if not locked:
-                raise ActionError(409, "Project configuration is being updated.")
-            try:
-                project = add_project(path, self.root, runtime, body)
-            except FileExistsError as error:
-                raise ActionError(409, "This project id already exists.") from error
-            except ValueError as error:
-                raise ActionError(400, str(error)) from error
-            except (TypeError, yaml.YAMLError) as error:
-                raise ActionError(400, "Project configuration did not pass validation.") from error
-        self._audit("add_project", f"project:{project.id}")
-        return public_project(project)
+        try:
+            return register_project(
+                self.root, self.config_path, self.store.path.parent, body, who=WHO,
+            )
+        except ProjectBusy as error:
+            raise ActionError(409, "Project configuration is being updated.") from error
+        except FileExistsError as error:
+            raise ActionError(409, "This project id already exists.") from error
+        except ValueError as error:
+            raise ActionError(400, str(error)) from error
+        except (TypeError, yaml.YAMLError) as error:
+            raise ActionError(400, "Project configuration did not pass validation.") from error
 
     def _chat_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
         assert self.chat is not None
@@ -312,6 +426,58 @@ class Actions:
             if not acquired:
                 raise ActionError(409, "職位總表正在更新，請稍後重試。")
             return self._approve_role(role_id)
+
+    def set_role_routing(self, role_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not ROLE_ID.fullmatch(role_id):
+            raise ActionError(400, "職位 ID 格式不正確。")
+        with role_registry_lock(self.store.path.parent) as acquired:
+            if not acquired:
+                raise ActionError(409, "職位總表正在更新，請稍後重試。")
+            return self._set_role_routing(role_id, body)
+
+    def _set_role_routing(self, role_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        registry_path = self.root / "roles" / "registry.yaml"
+        registry_text = registry_path.read_bytes().decode("utf-8")
+        registry = yaml.safe_load(registry_text)
+        entries = registry["roles"]
+        index = next((i for i, entry in enumerate(entries) if entry.get("id") == role_id), None)
+        if index is None:
+            raise ActionError(404, "registry 裡沒有這個職位。")
+        entry = entries[index]
+        if entry.get("status") not in ("draft", "active"):
+            raise ActionError(409, "只有草稿與啟用的職位可以調整路由。")
+        try:
+            role_path, role = api.role_definition(self.root, entry)
+        except (OSError, KeyError, TypeError, ValueError, ValidationError, yaml.YAMLError) as error:
+            raise ActionError(409, "無法讀取有效的職位定義。") from error
+        routing = _routing_update(role, body)
+        changes = {key: value for key, value in routing.items() if role["routing"].get(key) != value}
+        mirrors = {key: routing[key] for key in _MIRRORS if entry.get(key) != routing[key]}
+        role_text = role_path.read_bytes().decode("utf-8")
+        registry_node = _yaml_key(_yaml_mapping(yaml.compose(registry_text)), "roles")
+        if not isinstance(registry_node, SequenceNode):
+            raise ActionError(409, "無法安全改寫 registry，請手動修改。")
+        new_role = _edit_yaml_fields(
+            role_text, _yaml_mapping(_yaml_key(_yaml_mapping(yaml.compose(role_text)), "routing")),
+            changes,
+        )
+        new_registry = _edit_yaml_fields(
+            registry_text, _yaml_mapping(registry_node.value[index]), mirrors,
+        )
+        try:
+            _same_except(role, yaml.safe_load(new_role), lambda value: value.update(routing=routing))
+            _same_except(
+                registry, yaml.safe_load(new_registry),
+                lambda value: value["roles"][index].update(mirrors),
+            )
+        except yaml.YAMLError as error:
+            raise ActionError(409, "無法安全改寫檔案，請手動修改。") from error
+        self._write_role_pair(
+            role_path, role_text, new_role, registry_path, new_registry,
+            "調整後的職位定義沒有通過 org validate，未寫入。",
+        )
+        self._audit("set_role_routing", f"role:{role_id}", version=entry.get("version"))
+        return {"ok": True, "role": role_id, "routing": routing}
 
     def _approve_role(self, role_id: str) -> dict[str, Any]:
         registry_path = self.root / "roles" / "registry.yaml"
@@ -354,8 +520,20 @@ class Actions:
 
         _same_except(registry, yaml.safe_load(new_registry), activate)
 
+        self._write_role_pair(
+            role_path, role_text, new_role, registry_path, new_registry,
+            "核准後的職位定義沒有通過 org validate，未寫入。",
+        )
+        self._audit("approve_role", f"role:{role_id}", version=entry.get("version"))
+        return {"ok": True, "role": role_id, "status": "active"}
+
+    def _write_role_pair(
+        self, role_path: Path, role_text: str, new_role: str, registry_path: Path,
+        new_registry: str, invalid: str,
+    ) -> None:
         relative = role_path.relative_to(self.root)
-        with tempfile.TemporaryDirectory(prefix="org-approve-") as scratch:
+        roles_root = self.root / "roles"
+        with tempfile.TemporaryDirectory(prefix="org-role-") as scratch:
             copy = Path(scratch)
             shutil.copytree(roles_root, copy / "roles")
             (copy / relative).write_text(new_role, encoding="utf-8")
@@ -365,17 +543,13 @@ class Actions:
             errors = validate_files(copy, [])
             details = [self._clean(error, copy) for error in errors]
         if details:
-            raise ActionError(
-                422, "核准後的職位定義沒有通過 org validate，未寫入。", details
-            )
+            raise ActionError(422, invalid, details)
         atomic_write(role_path, new_role)
         try:
             atomic_write(registry_path, new_registry)
         except BaseException:
             atomic_write(role_path, role_text)
             raise
-        self._audit("approve_role", f"role:{role_id}", version=entry.get("version"))
-        return {"ok": True, "role": role_id, "status": "active"}
 
     def _clean(self, error: str, base: Path) -> str:
         for prefix in (

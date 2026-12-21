@@ -71,6 +71,7 @@ def test_ui_serves_static_files_and_api(org, card):
             f"/api/card_history/{card['id']}",
             "/api/providers",
             "/api/roles",
+            "/api/roles/defaults",
             "/api/usage?group_by=date&since=2000-01-01",
         ):
             status, headers, body = fetch(conn, path)
@@ -82,6 +83,11 @@ def test_ui_serves_static_files_and_api(org, card):
         board = json.loads(body)
         assert board["counts"]["queued"] == 1
         assert board["cards"]["queued"][0]["title"] == "private title [redacted]"
+        _, _, body = fetch(conn, "/api/roles")
+        assert json.loads(body) == [{
+            "id": card["role_id"], "version": "1", "status": "active",
+            "model_tier": None, "preferred_cli": None,
+        }]
 
         for path, expected in (
             ("/api/card_history/unknown", 404),
