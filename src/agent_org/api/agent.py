@@ -1,0 +1,387 @@
+"""The versioned JSON API for agents and scripts outside Agent Org.
+
+A person issues a named access token. The board stores only its hash, so a card's
+executor, which may read the runtime directory, cannot find a usable one there.
+Approving roles, choosing models, signing in, issuing tokens and managing runtimes
+stay with a person and are not part of this API.
+"""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from typing import Any
+from urllib.parse import parse_qs, unquote
+
+from agent_org import api
+from agent_org.api.actions import ActionError, Actions
+from agent_org.api.tokens import token_hash
+from agent_org.board import Board, State
+from agent_org.runner.chat import Chat
+
+PREFIX = "/api/v1"
+MAX_BODY = 150_000
+MAX_WAIT = 60
+MAX_CARDS = 200
+_POLL_SECONDS = 0.5
+
+Schema = dict[str, Any]
+_TEXT: Schema = {"type": "string", "minLength": 1}
+_TEXTS: Schema = {"type": "array", "items": _TEXT}
+_WAIT: Schema = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT, "default": 0}
+
+
+@dataclass(frozen=True)
+class Call:
+    """One authenticated request."""
+
+    who: str
+    path: dict[str, str]
+    query: dict[str, str]
+    body: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Route:
+    method: str
+    path: str
+    summary: str
+    handler: str
+    description: str = ""
+    query: dict[str, Schema] = field(default_factory=dict)
+    body: dict[str, Schema] = field(default_factory=dict)
+    required: tuple[str, ...] = ()
+    status: int = 200
+
+    @property
+    def pattern(self) -> re.Pattern[str]:
+        return re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", self.path))
+
+
+ROUTES = (
+    Route(
+        "GET", "/status", "Dispatch state, card counts, running and blocked cards", "status",
+        "Start here. Lists the project and role ids that a new card may use, and the "
+        "provider capacity last observed.",
+    ),
+    Route(
+        "GET", "/cards", "List cards, newest first", "cards",
+        query={
+            "state": {"enum": list(api.STATES)},
+            "project": _TEXT,
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CARDS, "default": 50},
+        },
+    ),
+    Route(
+        "POST", "/cards", "Create a card and queue it", "create_card",
+        "One card is one deliverable for one role in one project. The Runner starts it, "
+        "checks the result against the card and merges it. Send your own id to make a "
+        "retry safe: a repeated id returns 409 and creates nothing.",
+        body={
+            "id": {**_TEXT, "description": "Letters, digits, - and _. Generated when omitted."},
+            "title": _TEXT,
+            "description": {**_TEXT, "description": "Everything the executor needs to know. It sees no other context."},
+            "acceptance": {**_TEXTS, "minItems": 1, "description": "Checkable conditions for done."},
+            "project": {**_TEXT, "description": "A project id from /status."},
+            "role_id": {**_TEXT, "description": "An active role id from /status."},
+            "paths": {**_TEXTS, "description": "Globs the card may change, such as src/billing/**. "
+                      "Omitted means the whole repository, which runs no other card of the project meanwhile."},
+            "labels": _TEXTS,
+            "related_cards": _TEXTS,
+            "model_tier": {"enum": ["high", "medium", "low"]},
+            "provider_pref": {"type": "array", "items": {"enum": ["codex", "claude", "agy"]}},
+            "lane_id": _TEXT,
+        },
+        required=("title", "description", "acceptance", "project", "role_id"),
+        status=201,
+    ),
+    Route(
+        "GET", "/cards/{id}", "One card with its result, history and runs", "card",
+        "`result` is what the executor submitted, `blocked_reason` says why a blocked card "
+        "needs attention and `merged_sha` is the commit on the project's default branch.",
+        query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the card to become done or blocked."}},
+    ),
+    Route(
+        "POST", "/cards/{id}/unblock", "Queue a blocked card again", "unblock",
+        body={"note": {"type": "string", "maxLength": 500, "description": "Instructions for the next attempt."}},
+    ),
+    Route(
+        "GET", "/messages", "The conversation with the orchestrator", "messages",
+        query={"after": {"type": "integer", "minimum": 0, "default": 0, "description": "Only turns after this one."}},
+    ),
+    Route(
+        "POST", "/messages", "Ask the orchestrator in plain language", "send_message",
+        "The orchestrator can break a request into cards. The person sees this message in the "
+        "same conversation, under your token's name. One turn runs at a time; 409 means wait.",
+        body={
+            "text": {**_TEXT, "maxLength": 12000},
+            "provider": {"enum": ["codex", "claude", "agy"], "description": "Chosen automatically when omitted."},
+        },
+        required=("text",),
+        status=202,
+    ),
+    Route(
+        "GET", "/messages/{turn}", "One turn: its status, the reply and the cards it created", "message",
+        query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the turn to finish."}},
+    ),
+    Route("POST", "/messages/stop", "Stop the turn that is running", "stop_message"),
+    Route("GET", "/projects", "Registered projects and their commands", "projects"),
+    Route(
+        "POST", "/projects", "Register a local Git repository", "add_project",
+        "setup, test and lint are detected from the repository when omitted.",
+        body={
+            "id": {**_TEXT, "description": "Lowercase letters, digits and hyphens."},
+            "repo": {**_TEXT, "description": "Absolute path to the repository root on this computer."},
+            "setup": {"type": "string"}, "test": {"type": "string"}, "lint": {"type": "string"},
+            "auto_merge": {"type": "boolean", "default": True},
+        },
+        required=("id", "repo"),
+        status=201,
+    ),
+    Route(
+        "POST", "/dispatch", "Pause or resume starting new cards", "dispatch",
+        "Cards that are already running finish either way.",
+        body={"enabled": {"type": "boolean"}},
+        required=("enabled",),
+    ),
+)
+
+
+def openapi(origin: str) -> dict[str, Any]:
+    """An OpenAPI description of ROUTES, so the document cannot fall behind the code."""
+    paths: dict[str, dict[str, Any]] = {}
+    for route in ROUTES:
+        operation: dict[str, Any] = {"operationId": route.handler, "summary": route.summary}
+        if route.description:
+            operation["description"] = route.description
+        parameters = [
+            {"name": name, "in": "path", "required": True, "schema": _TEXT}
+            for name in re.findall(r"\{(\w+)\}", route.path)
+        ] + [
+            {"name": name, "in": "query", "schema": schema} for name, schema in route.query.items()
+        ]
+        if parameters:
+            operation["parameters"] = parameters
+        if route.body:
+            operation["requestBody"] = {
+                "required": bool(route.required),
+                "content": {"application/json": {"schema": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": route.body, "required": list(route.required),
+                }}},
+            }
+        operation["responses"] = {
+            str(route.status): {"description": "OK"},
+            "default": {
+                "description": "The request was refused; `error` says why.",
+                "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["error"], "properties": {"error": {"type": "string"}},
+                }}},
+            },
+        }
+        paths.setdefault(route.path, {})[route.method.lower()] = operation
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Agent Org",
+            "version": "1",
+            "description": (
+                "Give work to a team of AI roles and follow it to a merged result. Create cards "
+                "directly when you know the work, or ask the orchestrator to plan it. Read a card "
+                "with ?wait=60 instead of polling quickly. Times are Unix seconds. A person "
+                "issues the token on the settings page; every write is logged under its name. "
+                "Role approval, sign-in and runtime management are only available to a person."
+            ),
+        },
+        "servers": [{"url": f"{origin}{PREFIX}"}],
+        "security": [{"token": []}],
+        "paths": paths,
+        "components": {"securitySchemes": {"token": {"type": "http", "scheme": "bearer"}}},
+    }
+
+
+class AgentApi:
+    def __init__(
+        self, store: Board, root: Path, actions: Actions, chat: Chat, closing: Event | None = None,
+    ) -> None:
+        self.store = store
+        self.root = root
+        self.actions = actions
+        self.chat = chat
+        self.closing = closing or Event()
+
+    def authenticate(self, header: str) -> str | None:
+        """The token's name, or None."""
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return None
+        return self.store.use_api_token(token_hash(token.strip()))
+
+    def handle(self, method: str, path: str, query: str, body: dict[str, Any], who: str) -> tuple[int, object]:
+        allowed = []
+        # Fixed paths come before those with a parameter, so /messages/stop is not a turn.
+        for route in sorted(ROUTES, key=lambda item: "{" in item.path):
+            match = route.pattern.fullmatch(path)
+            if match is None:
+                continue
+            if route.method != method:
+                allowed.append(route.method)
+                continue
+            if unknown := body.keys() - route.body.keys():
+                raise ActionError(400, f"不認得的欄位：{'、'.join(sorted(unknown))}。")
+            if missing := [name for name in route.required if name not in body]:
+                raise ActionError(400, f"缺少欄位：{'、'.join(missing)}。")
+            values = parse_qs(query, keep_blank_values=True, max_num_fields=8)
+            if unknown := values.keys() - route.query.keys():
+                raise ActionError(400, f"不認得的查詢參數：{'、'.join(sorted(unknown))}。")
+            call = Call(
+                f"agent:{who}",
+                {key: unquote(value) for key, value in match.groupdict().items()},
+                {key: value[-1] for key, value in values.items()},
+                body,
+            )
+            handler: Callable[[Call], object] = getattr(self, f"_{route.handler}")
+            return route.status, handler(call)
+        if allowed:
+            raise ActionError(405, f"這個路徑只接受 {'、'.join(sorted(allowed))}。")
+        raise ActionError(404, f"沒有這個路徑。請讀 {PREFIX}/openapi.json。")
+
+    # ---------- helpers ----------
+
+    @staticmethod
+    def _number(call: Call, name: str, default: int, minimum: int, maximum: int) -> int:
+        value = call.query.get(name, str(default))
+        if not value.isascii() or not value.isdecimal() or not minimum <= int(value) <= maximum:
+            raise ActionError(400, f"{name} 必須是 {minimum} 到 {maximum} 的整數。")
+        return int(value)
+
+    def _until(
+        self, call: Call, read: Callable[[], dict[str, Any]], settled: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
+        deadline = monotonic() + self._number(call, "wait", 0, 0, MAX_WAIT)
+        value = read()
+        while not settled(value) and (left := deadline - monotonic()) > 0:
+            if self.closing.wait(min(left, _POLL_SECONDS)):
+                break
+            value = read()
+        return value
+
+    def _blocked_reason(self, card_id: str) -> str | None:
+        return next(
+            (row["reason"] for row in reversed(self.store.history(card_id)) if row["to_state"] == "blocked"),
+            None,
+        )
+
+    @staticmethod
+    def _summary(card: dict[str, Any]) -> dict[str, Any]:
+        return {key: card.get(key) for key in (
+            "id", "title", "state", "project", "role_id", "labels", "retry_count",
+            "waiting_capacity", "capacity_reset_at", "dispatch_hold",
+        )}
+
+    # ---------- handlers ----------
+
+    def _status(self, call: Call) -> dict[str, Any]:
+        blocked = self.store.recent_cards(state="blocked", limit=20)
+        return {
+            "dispatch_enabled": not self.store.is_stopped(),
+            "review_enabled": self.store.review_enabled(),
+            "counts": self.store.card_counts(),
+            "running": api.active_runs(self.store),
+            "blocked": [
+                {**self._summary(card), "blocked_reason": self._blocked_reason(card["id"])} for card in blocked
+            ],
+            "projects": [project["id"] for project in self.actions.projects()],
+            "roles": [
+                {"id": role["id"], "title": role.get("title"), "capabilities": role.get("capabilities", [])}
+                for role in api.roles(self.root) if role.get("status") == "active"
+            ],
+            "capacity": api.capacity_summary(self.store.path.parent, root=self.root),
+        }
+
+    def _cards(self, call: Call) -> dict[str, Any]:
+        state: State | None = next((item for item in api.STATES if item == call.query.get("state")), None)
+        if "state" in call.query and state is None:
+            raise ActionError(400, f"state 必須是 {'、'.join(api.STATES)}。")
+        cards = self.store.recent_cards(
+            state=state, project=call.query.get("project"),
+            limit=self._number(call, "limit", 50, 1, MAX_CARDS),
+        )
+        return {"cards": [self._summary(card) for card in cards]}
+
+    def _create_card(self, call: Call) -> object:
+        return self.actions.handle("/cards", call.body, who=call.who)
+
+    def _card(self, call: Call) -> dict[str, Any]:
+        card_id = call.path["id"]
+
+        def read() -> dict[str, Any]:
+            card = self.store.get(card_id)
+            if card is None:
+                raise ActionError(404, "找不到這張卡。")
+            return card
+
+        card = self._until(call, read, lambda value: value["state"] in ("done", "blocked"))
+        history = api.card_history(self.store, card_id)
+        runs = history["runs"]
+        return {
+            **self._summary(card),
+            **{key: card.get(key) for key in ("description", "acceptance", "scope", "context", "rejections")},
+            "blocked_reason": self._blocked_reason(card_id) if card["state"] == "blocked" else None,
+            "merged_sha": history["card"]["merged_sha"],
+            "result": next((run["submission"] for run in reversed(runs) if run["submission"]), None),
+            "history": [
+                {key: row[key] for key in ("occurred_at", "from_state", "to_state", "reason")}
+                for row in history["transitions"]
+            ],
+            "runs": [
+                {
+                    **{key: run[key] for key in (
+                        "run_id", "phase", "role_id", "provider", "model", "claimed_at", "recorded_at",
+                        "exit_code", "error_kind", "cached_input_tokens", "uncached_input_tokens", "output_tokens",
+                    )},
+                    "log_directory": run["artifact_path"],
+                }
+                for run in runs
+            ],
+        }
+
+    def _unblock(self, call: Call) -> object:
+        return self.actions.handle(f"/cards/{call.path['id']}/unblock", call.body, who=call.who)
+
+    def _messages(self, call: Call) -> object:
+        history = self.chat.history(self._number(call, "after", 0, 0, 2**63 - 1))
+        return {"busy": history["busy"], "messages": history["messages"]}
+
+    def _send_message(self, call: Call) -> object:
+        return self.actions.handle("/chat", call.body, who=call.who)
+
+    def _message(self, call: Call) -> dict[str, Any]:
+        value = call.path["turn"]
+        turn = int(value) if value.isascii() and value.isdecimal() and len(value) < 19 else -1
+
+        def read() -> dict[str, Any]:
+            row = self.chat.turn(turn)
+            if row is None:
+                raise ActionError(404, "找不到這則訊息。")
+            return row
+
+        row = self._until(call, read, lambda current: current["status"] != "running")
+        return {
+            "turn": turn, "status": row["status"], "reply": row["reply"],
+            "cards": self.store.chat_cards(row["run_id"]),
+        }
+
+    def _stop_message(self, call: Call) -> object:
+        return self.actions.handle("/chat/stop", {}, who=call.who)
+
+    def _projects(self, call: Call) -> dict[str, Any]:
+        return {"projects": self.actions.projects()}
+
+    def _add_project(self, call: Call) -> object:
+        return self.actions.handle("/projects", call.body, who=call.who)
+
+    def _dispatch(self, call: Call) -> object:
+        return self.actions.handle("/dispatch", call.body, who=call.who)

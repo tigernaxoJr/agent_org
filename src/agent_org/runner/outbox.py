@@ -33,33 +33,43 @@ def ingest(
     root: Path | None = None,
     config_path: Path | None = None,
 ) -> list[str]:
-    """Apply the run's outbox and return one plain-text note per role or project request."""
+    """Apply the run's outbox and return one plain-text note per outcome worth reporting.
+
+    An invalid file fails a card's run, which can try again. A conversation gets a note
+    instead, because its reply is already on the screen.
+    """
     access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+    notes: list[str] = []
     cards: list[Card] = []
     projects: list[dict[str, Any]] = []
     roles: list[dict[str, Any]] = []
     submission = None
-    for _, message in read_outbox(workdir):
+    for path, message in read_outbox(workdir, None if card_id else notes):
         if message["kind"] == "card" and "write_task_card" in access:
             cards.append(message["card"])
         elif message["kind"] == "result" and card_id and "submit_result" in access:
             if submission is not None or not message["summary"].strip():
                 raise ValueError("The outbox must contain at most one nonempty result")
             submission = {
-                "outcome": None,
+                "outcome": message.get("outcome"),
                 "summary": message["summary"],
                 "artifacts": message.get("artifacts", []),
             }
+            if reason := message.get("blocked_reason", "").strip():
+                submission["blocked_reason"] = reason
+            elif submission["outcome"] == "blocked":
+                raise ValueError("A blocked result needs a blocked_reason")
         elif message["kind"] == "project" and root and "register_project" in access:
             projects.append(message["project"])
         elif message["kind"] == "role" and root and "propose_role" in access:
             roles.append(message["spec"])
-        else:
+        elif card_id:
             raise PermissionError(
                 "Outbox message is outside the role's tool permissions"
             )
+        else:
+            notes.append(f"檔案 {path.name} 沒有處理：這個職位不能使用 {message['kind']}。")
     archive(workdir, directory / "outbox")
-    notes = []
     runtime = store.path.parent
     if root is not None:
         config = config_path or root / "runner" / "config.yaml"
@@ -79,6 +89,14 @@ def ingest(
                 notes.append(f"已建立職位草稿 {outcome['role']} v{outcome['version']}，待核准。")
             else:
                 notes.append(f"職位草稿 {name} 未通過驗證：{'; '.join(outcome.get('errors', []))[:500]}")
-    if cards or submission is not None:
-        store.submit_outbox(run_id, cards, card_id=card_id, submission=submission)
+    if cards:
+        results = store.create_cards(cards, run_id=run_id, card_id=card_id)
+        for card, created in zip(cards, results, strict=True):
+            if "error" in created:
+                title = str(card.get("title") or card.get("id") or "未命名")[:120]
+                notes.append(f"卡片「{title}」沒有開成：{created['error']}")
+    if card_id and submission is not None:
+        if notes:
+            submission["summary"] += "\n\n系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)
+        store.submit_result(card_id, run_id, submission)
     return notes

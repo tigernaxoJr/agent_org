@@ -3,8 +3,10 @@
 import os
 import re
 import tempfile
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from time import time_ns
 from typing import cast
 
 import yaml
@@ -12,8 +14,25 @@ import yaml
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_yaml_cache: dict[str, tuple[tuple[int, int], object]] = {}
+
+
 def read_yaml(path: Path) -> object:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    """Parse a file, or return a copy of the last result while the file is unchanged."""
+    key = os.path.abspath(path)
+    info = path.stat()
+    stamp = (info.st_mtime_ns, info.st_size)
+    cached = _yaml_cache.get(key)
+    if cached is not None and cached[0] == stamp:
+        return deepcopy(cached[1])
+    value: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_LOADER)
+    # A second write within one clock tick would keep the same stamp, so wait for the file to settle.
+    if time_ns() - info.st_mtime_ns > 1_000_000_000:
+        if len(_yaml_cache) >= 256:
+            _yaml_cache.clear()
+        _yaml_cache[key] = (stamp, deepcopy(value))
+    return value
 
 
 def _mapping(value: object, label: str) -> dict[str, object]:
@@ -72,7 +91,10 @@ def _project_command(values: dict[str, object], key: str) -> str:
 
 
 def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Project]:
-    data = _mapping(read_yaml(path), str(path))
+    value = read_yaml(path)
+    if value is None:  # An empty file registers nothing.
+        return {}
+    data = _mapping(value, str(path))
     entries = data.get("projects")
     if not isinstance(entries, list):
         raise TypeError("projects must be a list")

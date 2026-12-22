@@ -123,3 +123,37 @@ def test_index_cli(board, card, tmp_path, monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["index_version"] == 1
     assert [hit["id"] for hit in result["results"]] == [card["id"]]
+
+
+def test_search_finds_separate_words_and_parts_of_chinese_sentences(board, card, tmp_path):
+    index = KnowledgeIndex(tmp_path)
+
+    def finish(number, title, description):
+        created = board.create_card({
+            **card, "id": number, "title": title, "description": description, "acceptance": [],
+        })
+        board.block(created["id"], reason="-")
+
+    finish("T-0201", "登入逾時後要重新導向", "使用者停在空白頁，session cookie 已經過期。")
+    finish("T-0202", "付款重試要沿用冪等鍵", "Retry the payment without a second debit.")
+    finish("T-0203", "匯出報表", "CSV 檔案的欄位順序錯誤。")
+    index.rebuild(board)
+
+    def ids(query, **options):
+        return [hit["id"] for hit in index.search(query, kind="card", **options)[1]]
+
+    for query, expected in (
+        ("登入逾時的處理方式", "T-0201"),
+        ("登入 逾時", "T-0201"),
+        ("cookie expired session", "T-0201"),
+        ("重試付款時怎麼避免重複扣款？沿用冪等鍵", "T-0202"),
+        ("payment retry debit", "T-0202"),
+        ("報表／欄位", "T-0203"),
+        ("CSV: 'missing' OR \"columns\" *", "T-0203"),
+        ("T-0203", "T-0203"),
+    ):
+        assert ids(query)[:1] == [expected], query
+    assert ids("payment retry session") == ["T-0202", "T-0201"]
+    assert ids("payment retry session", k=1) == ["T-0202"]
+    assert ids("完全無關") == ids("kubernetes helm") == []
+    assert ids("很長的查詢" * 2000) == []

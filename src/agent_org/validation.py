@@ -26,6 +26,47 @@ def validate_card(card: object) -> None:
     _validator("task").validate(card)
 
 
+_RESULT_FIELDS = ("review_skipped", "retry_count", "rejections", "outcome", "lesson")
+
+
+@cache
+def tool_schemas() -> tuple[dict[str, Any], dict[str, Any]]:
+    """The schemas of a new card and of a lesson, without references, for a tool description."""
+    schema = cast(dict[str, Any], _validator("task").schema)
+
+    def inline(value: Any) -> Any:
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if reference := value.get("$ref"):
+            rest = {key: item for key, item in value.items() if key != "$ref"}
+            return inline({**schema["$defs"][reference.rsplit("/", 1)[-1]], **rest})
+        return {key: inline(item) for key, item in value.items()}
+
+    properties = {key: inline(value) for key, value in schema["properties"].items() if key not in _RESULT_FIELDS}
+    # Not every client accepts this pattern; the board checks the id anyway.
+    del properties["id"]["pattern"]
+    card = {
+        "type": "object", "properties": properties, "required": schema["required"], "additionalProperties": False,
+    }
+    return card, inline(schema["$defs"]["lesson"])
+
+
+def valid_card_id(card_id: object) -> bool:
+    validator = _validator("task")
+    schema = cast(dict[str, Any], validator.schema)
+    return validator.evolve(schema=schema["properties"]["id"]).is_valid(card_id)
+
+
+def card_error(error: ValidationError) -> str:
+    """Name the field of a card that is wrong, for a person or a model to correct."""
+    if list(error.absolute_path) == ["id"]:
+        return "ID 只能用英文、數字、- 和 _，並以英文或數字開頭"
+    field = error.json_path.removeprefix("$").removeprefix(".")
+    return f"{field}：{error.message[:300]}" if field else error.message[:300]
+
+
 def validate_lesson(lesson: object) -> None:
     validator = _validator("task")
     schema = cast(dict[str, Any], validator.schema)

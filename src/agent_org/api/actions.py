@@ -1,21 +1,25 @@
-"""Human write actions for the local web UI.
+"""Write actions for the local web UI and, for a subset, the agent API.
 
-Only things a person should do anyway: approve a draft role, requeue a blocked card,
-change the concurrency limit, switch independent review, and start a provider login.
-Every successful write is appended to ``<runtime>/audit.jsonl``.
+``handle`` serves the UI, where a person acts. ``agent_org.api.agent`` chooses which of
+these an outside agent may also call. Every successful write is appended to
+``<runtime>/audit.jsonl`` under the name of whoever made it.
 """
 
 import json
+import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import yaml
 from jsonschema import ValidationError
@@ -24,7 +28,13 @@ from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from agent_org import api
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, default_registry
-from agent_org.api.projects import ProjectBusy, public_project, register_project
+from agent_org.api.projects import (
+    ProjectBusy,
+    pasted_path,
+    public_project,
+    register_project,
+)
+from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, load_projects, projects_file, read_yaml
 from agent_org.roles_admin import (
@@ -33,14 +43,29 @@ from agent_org.roles_admin import (
     atomic_write,
     role_registry_lock,
 )
-from agent_org.runner.chat import Chat, ChatBusy
+from agent_org.runner.chat import Chat, ChatBusy, ChatRefused
 from agent_org.runner.providers import profile_directory
+from agent_org.runtime_admin import (
+    RuntimeAction,
+    RuntimeOperation,
+    RuntimeRefused,
+    failure_text,
+)
 from agent_org.state import provider_records
-from agent_org.validation import validate_files, validate_role
+from agent_org.validation import (
+    card_error,
+    validate_card,
+    validate_files,
+    validate_role,
+)
 
+LOG = logging.getLogger(__name__)
 WHO = "human-ui"
 MAX_CONCURRENCY = 32
 NOTE_LIMIT = 500
+# Fields of a new card that go into it unchanged. The rest are derived in create_card.
+_CARD_FIELDS = ("id", "title", "description", "acceptance", "project", "role_id", "model_tier", "provider_pref", "lane_id")
+_AGENT = re.compile(r"agent:[a-z0-9][a-z0-9-]{0,31}")
 _CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
 _TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _MODEL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
@@ -58,6 +83,13 @@ _ACTIONS = {
     "chat_send",
     "chat_stop",
     "chat_new",
+    "create_card",
+    "set_dispatch",
+    "token_create",
+    "token_revoke",
+    "runtime_create",
+    "runtime_switch",
+    "runtime_delete",
 }
 _ABSOLUTE = re.compile(r"(?:\b[A-Z]:[/\\]|(?<![\w/])/)[^\s\"'<>]*", re.IGNORECASE)
 
@@ -78,14 +110,13 @@ class ActionError(Exception):
 def _console_launcher(command: list[str], cwd: Path) -> bool:
     if os.name != "nt":
         return False
-    line = subprocess.list2cmdline(command)
+    # list2cmdline quotes only spaces, but cmd.exe also acts on & and ( in a path.
+    line = " ".join('"' + re.sub(r"(\\+)$", r"\1\1", argument) + '"' for argument in command)
+    # Passing any standard stream would keep the keyboard of the new window from the CLI.
     subprocess.Popen(
         f'cmd.exe /s /c "{line} & echo. & pause"',
         cwd=cwd,
         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-        stdin=subprocess.DEVNULL,
-        stdout=None,
-        stderr=None,
     )
     return True
 
@@ -140,7 +171,7 @@ def _same_except(before: object, after: object, change: Callable[[Any], None]) -
 def _yaml_key(mapping: MappingNode, name: str) -> yaml.Node:
     for key, value in mapping.value:
         if key.value == name:
-            return value
+            return cast(yaml.Node, value)
     raise ActionError(409, "無法安全改寫檔案，請手動修改。")
 
 
@@ -245,6 +276,13 @@ def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
     return routing
 
 
+@dataclass
+class RuntimeControl:
+    pending: tuple[str, RuntimeOperation] | None = None
+    result: dict[str, str | bool] | None = None
+    previous: Path | None = None
+
+
 class Actions:
     def __init__(
         self,
@@ -253,6 +291,7 @@ class Actions:
         config_path: Path | None = None,
         launcher: Launcher | None = None,
         chat: Chat | None = None,
+        runtime: RuntimeControl | None = None,
     ) -> None:
         self.store = store
         self.root = root.resolve()
@@ -261,14 +300,22 @@ class Actions:
         ).resolve()
         self.launcher = launcher or _console_launcher
         self.chat = chat
+        self.runtime = runtime
         self.lock = threading.Lock()
+        self.who = WHO  # Set for each write while holding the lock.
+        self.closing = False
+
+    def close(self) -> None:
+        """Refuse new writes; returns once a write that already started is done."""
+        with self.lock:
+            self.closing = True
 
     @property
     def audit_path(self) -> Path:
         return self.store.path.parent / "audit.jsonl"
 
     def _audit(self, action: str, target: str, **detail: object) -> None:
-        append_audit(self.store.path.parent, WHO, action, target, **detail)
+        append_audit(self.store.path.parent, self.who, action, target, **detail)
 
     def _config_matches(self) -> bool:
         try:
@@ -290,9 +337,7 @@ class Actions:
         completed = (
             any(item["provider"] in allowed and item["auth_status"] == "ok" for item in profiles),
             bool(self.projects()),
-            bool(self.chat and any(
-                row["status"] == "ok" for row in self.store.chat_rows(self.chat.lane)
-            )),
+            bool(self.chat and self.store.chat_finished(self.chat.lane)),
         )
         return {"steps": [
             {"id": step, "done": done}
@@ -310,6 +355,14 @@ class Actions:
             "config_writable": writable,
             "review_enabled": self.store.review_enabled(),
             "stopped": self.store.is_stopped(),
+            "tokens": self.store.api_tokens(),
+            "runtime": {
+                "current": str(self.store.path.parent) if self.runtime else None,
+                "previous": str(self.runtime.previous) if self.runtime and self.runtime.previous else None,
+                "available": writable and self.runtime is not None,
+                "pending": bool(self.runtime and self.runtime.pending),
+                "result": self.runtime.result if self.runtime else None,
+            },
         }
 
     def audit(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -339,6 +392,7 @@ class Actions:
                         ("orchestrator", "propose_role"), ("orchestrator", "add_project"),
                     }
                     or entry.get("who") == WHO
+                    or (isinstance(entry.get("who"), str) and _AGENT.fullmatch(entry["who"]))
                     else None,
                     "action": entry.get("action")
                     if entry.get("action") in _ACTIONS
@@ -361,19 +415,36 @@ class Actions:
 
     # ---------- writes ----------
 
-    def handle(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    def handle(self, path: str, body: dict[str, Any], *, who: str = WHO) -> dict[str, Any]:
         parts = path.strip("/").split("/")
         with self.lock:
+            self.who = who
+            if self.runtime and self.runtime.pending:
+                raise ActionError(409, "正在處理 runtime，請等候重新連線。")
+            if self.closing and parts != ["chat", "stop"]:  # Stopping a turn lets it close sooner.
+                raise ActionError(409, "Agent Org 正在關閉，不再接受新的操作。請等它重新啟動後再試。")
+            if parts == ["settings", "runtime"]:
+                return self._queue_runtime(body)
             if len(parts) == 3 and parts[0] == "roles" and parts[2] == "approve":
                 return self.approve_role(parts[1])
             if len(parts) == 3 and parts[0] == "roles" and parts[2] == "routing":
                 return self.set_role_routing(parts[1], body)
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "unblock":
                 return self.unblock(parts[1], body.get("note"))
+            if len(parts) == 3 and parts[0] == "cards" and parts[2] == "resolve":
+                return self.resolve(parts[1])
             if parts == ["settings", "concurrency"]:
                 return self.set_concurrency(body.get("max_concurrency"))
             if parts == ["settings", "review"]:
                 return self.set_review(body.get("enabled"))
+            if parts == ["dispatch"]:
+                return self.set_dispatch(body.get("enabled"))
+            if parts == ["cards"]:
+                return self.create_card(body)
+            if parts == ["tokens"]:
+                return self.create_token(body.get("name"))
+            if len(parts) == 3 and parts[0] == "tokens" and parts[2] == "revoke":
+                return self.revoke_token(parts[1])
             if parts == ["login"]:
                 return self.login(body.get("provider"), body.get("profile", "default"))
             if parts == ["projects"]:
@@ -382,27 +453,58 @@ class Actions:
                 return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")
 
+    def _queue_runtime(self, body: dict[str, Any]) -> dict[str, str]:
+        if self.runtime is None or not self._config_matches():
+            raise ActionError(409, "目前無法從網頁管理這個 runtime。")
+        action, value = body.get("action"), body.get("path")
+        if (
+            action not in ("create", "switch", "delete")
+            or not isinstance(value, str)
+            or not value.strip()
+            or "\0" in value
+        ):
+            raise ActionError(400, "請提供 runtime 路徑與有效的操作。")
+        if action == "delete" and body.get("confirm") != value:
+            raise ActionError(400, "請先確認要永久刪除的 runtime 路徑。")
+        if self.chat and self.chat.history(limit=1)["busy"]:
+            raise ActionError(409, "請先等待目前的對話完成，或在對話頁停止它。")
+        operation = RuntimeOperation(
+            self.root, self.config_path, self.store.path.parent,
+            cast(RuntimeAction, action), Path(pasted_path(value)),
+        )
+        try:
+            operation.target()
+        except RuntimeRefused as error:
+            raise ActionError(400, str(error)) from error
+        except (TypeError, ValueError, OSError, yaml.YAMLError) as error:
+            LOG.exception("Could not check the runtime path")
+            raise ActionError(400, failure_text(error)) from error
+        identifier = uuid4().hex
+        self.runtime.pending = (identifier, operation)
+        return {"operation": identifier}
+
     def _add_project(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self._config_matches():
-            raise ActionError(409, "Project configuration is unavailable.")
+            raise ActionError(409, "無法寫入專案設定。")
         try:
             return register_project(
-                self.root, self.config_path, self.store.path.parent, body, who=WHO,
+                self.root, self.config_path, self.store.path.parent, body, who=self.who,
             )
         except ProjectBusy as error:
-            raise ActionError(409, "Project configuration is being updated.") from error
+            raise ActionError(409, "專案設定正在更新，請稍後再試。") from error
         except FileExistsError as error:
-            raise ActionError(409, "This project id already exists.") from error
+            raise ActionError(409, "這個專案 ID 已被使用。") from error
         except ValueError as error:
             raise ActionError(400, str(error)) from error
-        except (TypeError, yaml.YAMLError) as error:
-            raise ActionError(400, "Project configuration did not pass validation.") from error
 
     def _chat_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
         assert self.chat is not None
         try:
             if parts == ["chat"]:
-                turn = self.chat.submit(body.get("text"), body.get("provider"))
+                turn = self.chat.submit(
+                    body.get("text"), body.get("provider"),
+                    author=None if self.who == WHO else self.who.removeprefix("agent:"),
+                )
                 self._audit("chat_send", f"chat:{turn}")
                 return {"turn": turn}
             if parts == ["chat", "stop"]:
@@ -413,11 +515,12 @@ class Actions:
                 self.chat.new()
                 self._audit("chat_new", "chat:new")
                 return {"new": True}
-        except ChatBusy as error:
-            raise ActionError(409, str(error)) from error
-        except ValueError as error:
-            raise ActionError(400, "Invalid conversation request.") from error
-        raise ActionError(404, "Unknown conversation action.")
+        except ChatRefused as error:
+            raise ActionError(409 if isinstance(error, ChatBusy) else 400, str(error)) from error
+        except (ValueError, ValidationError, yaml.YAMLError) as error:
+            LOG.exception("Could not start the conversation")
+            raise ActionError(409, "調度助理的職位設定不正確，請先用 org validate 檢查 roles 資料夾。") from error
+        raise ActionError(404, "沒有這個操作。")
 
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
@@ -583,6 +686,19 @@ class Actions:
         )
         return {"ok": True, "card": card_id, "state": card["state"]}
 
+    def resolve(self, card_id: str) -> dict[str, Any]:
+        """Finish a card that asked a person for something."""
+        if not _CARD_ID.fullmatch(card_id):
+            raise ActionError(400, "卡片 ID 格式不正確。")
+        try:
+            card = self.store.resolve_card(card_id, by=self.who)
+        except KeyError as error:
+            raise ActionError(404, "找不到這張卡。") from error
+        except InvalidTransition as error:
+            raise ActionError(409, "只有等待處理的「請人處理」與「職位申請」卡可以標為已處理。") from error
+        self._audit("resolve", f"card:{card_id}")
+        return {"ok": True, "card": card_id, "state": card["state"]}
+
     def set_concurrency(self, value: object) -> dict[str, Any]:
         if (
             isinstance(value, bool)
@@ -624,6 +740,57 @@ class Actions:
         self.store.set_review_enabled(enabled)
         self._audit("set_review", "board:review", before=before, after=enabled)
         return {"ok": True, "review_enabled": enabled}
+
+    def set_dispatch(self, enabled: object) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise ActionError(400, "enabled 必須是 true 或 false。")
+        before = not self.store.is_stopped()
+        self.store.set_stopped(not enabled)
+        self._audit("set_dispatch", "board:dispatch", before=before, after=enabled)
+        return {"ok": True, "dispatch_enabled": enabled}
+
+    def create_card(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Create a task from the fields a caller has to decide; the rest get defaults."""
+        card: dict[str, Any] = {
+            "kind": "task",
+            "labels": body.get("labels", []),
+            "scope": {"paths": body.get("paths", [])},
+            "context": {"related_cards": body.get("related_cards", []), "lessons": []},
+            **{name: body[name] for name in _CARD_FIELDS if name in body},
+        }
+        try:
+            validate_card(card)
+        except ValidationError as error:
+            detail = card_error(error).replace("scope.paths", "paths")
+            raise ActionError(400, f"卡片內容不正確：{detail}") from error
+        projects = [project["id"] for project in self.projects()]
+        if card["project"] not in projects:
+            raise ActionError(400, f"沒有這個專案。已登記：{'、'.join(projects) or '無，請先登記專案'}。")
+        active = [role["id"] for role in api.roles(self.root) if role.get("status") == "active"]
+        if card["role_id"] not in active:
+            raise ActionError(400, f"沒有這個啟用中的職位。可用：{'、'.join(active) or '無'}。")
+        try:
+            created = self.store.create_card(card)
+        except sqlite3.IntegrityError as error:
+            raise ActionError(409, f"卡片 {card['id']} 已經存在。") from error
+        self._audit("create_card", f"card:{created['id']}")
+        return {"id": created["id"], "state": created["state"]}
+
+    def create_token(self, name: object) -> dict[str, Any]:
+        try:
+            token = issue_token(self.store, name)
+        except FileExistsError as error:
+            raise ActionError(409, str(error)) from error
+        except ValueError as error:
+            raise ActionError(400, str(error)) from error
+        self._audit("token_create", f"token:{name}")
+        return {"name": name, "token": token}
+
+    def revoke_token(self, name: str) -> dict[str, Any]:
+        if not self.store.revoke_api_token(name):
+            raise ActionError(404, "找不到這個權杖，可能已經撤銷。")
+        self._audit("token_revoke", f"token:{name}")
+        return {"ok": True}
 
     def login(self, provider: object, profile: object) -> dict[str, Any]:
         if not isinstance(provider, str) or provider not in PROVIDERS:

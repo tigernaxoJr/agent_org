@@ -32,10 +32,6 @@ def get_card(store: Board, card_id: str) -> Card | None:
     return store.get(card_id)
 
 
-def list_cards(store: Board, state: State | None = None) -> list[Card]:
-    return store.list(state=state)
-
-
 def active_runs(store: Board, *, now: float | None = None) -> list[dict[str, Any]]:
     now = time() if now is None else now
     return [
@@ -53,19 +49,21 @@ def active_runs(store: Board, *, now: float | None = None) -> list[dict[str, Any
                     "phase",
                 )
             },
+            "started_at": row["claimed_at"],
             "elapsed_seconds": max(0.0, now - row["claimed_at"]),
         }
         for row in store.active_runs()
     ]
 
 
-def board(store: Board) -> dict[str, Any]:
+def board(store: Board, *, done_limit: int | None = 50) -> dict[str, Any]:
+    """Every unfinished card and the last finished ones. counts covers all cards."""
     groups: dict[State, list[Card]] = {state: [] for state in STATES}
-    for card in list_cards(store):
+    for card in store.board_cards(done_limit=done_limit):
         groups[card["state"]].append(card)
     return {
         "cards": groups,
-        "counts": {state: len(cards) for state, cards in groups.items()},
+        "counts": store.card_counts(),
         "active_runs": active_runs(store),
         "stopped": store.is_stopped(),
         "review_enabled": store.review_enabled(),
@@ -111,28 +109,30 @@ def role_definition(root: Path, entry: dict[str, Any]) -> tuple[Path, dict[str, 
 
 
 _MODEL_CACHE_SECONDS = 600
+_EMPTY_CACHE_SECONDS = 60  # A missing or failing CLI is asked again sooner.
 _model_cache: dict[str, tuple[float, tuple[ModelOption, ...]]] = {}
-_model_cache_lock = Lock()
+_model_locks = {provider: Lock() for provider in PROVIDERS}
 _DEFAULT_EFFORTS = ("low", "medium", "high")
 
 
 def _listed_models(
     registry: AdapterRegistry, provider: str, refresh: bool,
 ) -> tuple[ModelOption, ...]:
-    now = time()
-    with _model_cache_lock:
-        cached = _model_cache.get(provider)
-        if cached and not refresh and now - cached[0] < _MODEL_CACHE_SECONDS:
-            return cached[1]
-    listing = getattr(registry.get(provider), "list_models", None)
-    try:
-        options = tuple(listing()) if listing else ()
-    except (OSError, ValueError, TypeError):
-        options = ()
-    if options:
-        with _model_cache_lock:
-            _model_cache[provider] = (now, options)
-    return options
+    asked = time()
+    with _model_locks[provider]:
+        listed, known = _model_cache.get(provider, (0.0, ()))
+        fresh = time() - listed < (_MODEL_CACHE_SECONDS if known else _EMPTY_CACHE_SECONDS)
+        # A refresh also accepts what another request fetched while this one waited.
+        if fresh and (not refresh or listed >= asked):
+            return known
+        listing = getattr(registry.get(provider), "list_models", None)
+        try:
+            options = tuple(listing()) if listing else ()
+        except (OSError, ValueError, TypeError):
+            options = ()
+        if options or not (fresh and known):
+            _model_cache[provider] = (time(), options)
+        return options
 
 
 def model_options(
@@ -150,13 +150,18 @@ def model_options(
     for cli in PROVIDERS:
         effort = supports_effort(registry.get(cli))
         rows: dict[str, dict[str, Any]] = {}
+        # Once a CLI lists efforts for some models, a model without any does not take one.
+        unknown = () if any(option.efforts for option in listed[cli]) else _DEFAULT_EFFORTS
         for option in listed[cli]:
             rows[option.name] = {
                 "model": option.name, "label": option.label,
-                "efforts": list(option.efforts or (_DEFAULT_EFFORTS if effort else ())),
+                "efforts": list(option.efforts or (unknown if effort else ())),
                 "default_effort": option.default_effort,
             }
-        extra = [model.name for model in catalog.get(cli, {}).values()] + observed.get(cli, [])
+        # Runs report the full name of an alias that is already listed.
+        aliased = {option.resolved for option in listed[cli]}
+        extra = [model.name for model in catalog.get(cli, {}).values()]
+        extra += [name for name in observed.get(cli, []) if name not in aliased]
         for name in extra:
             rows.setdefault(name, {
                 "model": name, "label": None,
@@ -170,8 +175,8 @@ def model_options(
     return result
 
 
-def role_defaults(root: Path) -> dict[str, Any]:
-    registry = default_registry()
+def role_defaults(root: Path, registry: AdapterRegistry | None = None) -> dict[str, Any]:
+    registry = registry or default_registry()
     models = load_models(root / "runner" / "providers.yaml")
     return {
         cli: {
@@ -185,8 +190,8 @@ def role_defaults(root: Path) -> dict[str, Any]:
     }
 
 
-def role_routing(root: Path) -> list[dict[str, Any]]:
-    registry = default_registry()
+def role_routing(root: Path, registry: AdapterRegistry | None = None) -> list[dict[str, Any]]:
+    registry = registry or default_registry()
     effort = {cli: supports_effort(registry.get(cli)) for cli in PROVIDERS}
     models, groups = load_model_catalog(root / "runner" / "providers.yaml")
     result = []

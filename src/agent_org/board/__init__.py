@@ -4,16 +4,26 @@ import builtins
 import json
 import math
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Container, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
+from itertools import count
 from pathlib import Path
+from threading import Lock
 from time import monotonic, sleep, time
 from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
+from jsonschema import ValidationError
+
 from agent_org.config import Limits, RunnerConfig
-from agent_org.validation import validate_card, validate_lesson
+from agent_org.validation import (
+    card_error,
+    valid_card_id,
+    validate_card,
+    validate_lesson,
+)
 
 type State = Literal["queued", "claimed", "in_review", "done", "blocked"]
 type Card = dict[str, Any]
@@ -60,6 +70,9 @@ class RunLog:
 
 _PHASE_TOKEN_COLUMNS = ("explore_tokens", "modify_tokens")
 _USAGE_JSON_COLUMNS = ("exploration_usage", "modification_usage", *_PHASE_TOKEN_COLUMNS)
+_TOKENS = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
+             + COALESCE(output_tokens, 0)"""
+_UNFINISHED = "('queued', 'claimed', 'in_review', 'blocked')"
 
 
 class Board:
@@ -81,6 +94,8 @@ class Board:
         self.path = path.resolve()
         self.max_retries = max_retries
         self.review_default = review_default
+        self._watcher: tuple[str, sqlite3.Connection] | None = None
+        self._watcher_lock = Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             self._enable_wal(db)
@@ -96,7 +111,11 @@ class Board:
                 }
                 | {
                     "dispatch_hold": "TEXT",
+                    # Tokens used before a person last unblocked the card. They no longer count.
+                    "budget_base": "INTEGER NOT NULL DEFAULT 0",
                     "review_skipped": "INTEGER NOT NULL DEFAULT 0 CHECK (review_skipped IN (0, 1))",
+                    # Where the card's commits are. NULL means org/<id>, or that it never ran.
+                    "branch": "TEXT",
                 },
             )
             self._ensure_columns(
@@ -118,6 +137,9 @@ class Board:
                     "review_of": "TEXT REFERENCES runs(run_id)",
                     "review_input": "TEXT",
                     "review_result": "TEXT",
+                    "merge_progress": "TEXT",
+                    "merged_sha": "TEXT",
+                    "merge_error": "TEXT",
                 },
             )
             self._ensure_columns(
@@ -125,6 +147,9 @@ class Board:
                 "board_settings",
                 {"review_enabled": "INTEGER CHECK (review_enabled IN (0, 1))"},
             )
+            # Who sent the message when it was not the person: the name of an API token.
+            # error explains to the person why a turn failed.
+            self._ensure_columns(db, "chat_messages", {"author": "TEXT", "error": "TEXT"})
             db.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor
                    ON runs (review_of) WHERE review_of IS NOT NULL AND recorded_at IS NULL"""
@@ -201,6 +226,8 @@ class Board:
         )
         if row["state"] in ("done", "blocked"):
             body["outcome"] = row["state"]
+        if row["branch"]:
+            body["branch"] = row["branch"]
         return body
 
     @staticmethod
@@ -224,12 +251,90 @@ class Board:
             (card_id, run_id, before, after, now, reason, lesson),
         )
 
-    def create_card(self, card: Card, *, interactive_run: str | None = None) -> Card:
+    def create_card(
+        self, card: Card, *, run_id: str | None = None, card_id: str | None = None
+    ) -> Card:
+        """Queue a card, numbering it when it has no id.
+
+        run_id is the run that opens it and card_id the card which that run executes.
+        """
         with self._write() as db:
-            created = self._create_card(db, card)
-            if interactive_run:
-                self._link_chat_card(db, interactive_run, created["id"])
+            project = self._card_author(db, run_id, card_id)
+            created = self._create_card(db, card, project)
+            if run_id is not None and card_id is None:
+                self._link_chat_card(db, run_id, created["id"])
             return created
+
+    def create_cards(
+        self, cards: Sequence[Card], *, run_id: str | None = None, card_id: str | None = None
+    ) -> builtins.list[dict[str, str]]:
+        """Queue a batch in which ids only name the cards to each other.
+
+        An id that is missing, malformed or taken becomes the next number, and references
+        within the batch follow it. An invalid card does not stop the others. Returns
+        {"id": ...} or {"error": ...} for each card, in order.
+        """
+        with self._write() as db:
+            project = self._card_author(db, run_id, card_id)
+            results: builtins.list[dict[str, str]] = []
+            created: builtins.list[Card] = []
+            names: dict[str, str | None] = {}
+            for card in cards:
+                name = card.get("id")
+                fields = {key: value for key, value in card.items() if key != "id"}
+                actual: str | None = None
+                try:
+                    self._check_new_card(fields, project)
+                except ValidationError as error:
+                    results.append({"error": card_error(error)})
+                except ValueError as error:
+                    results.append({"error": str(error)})
+                else:
+                    taken = {row["id"] for row in results if "id" in row}
+                    if valid_card_id(name) and name not in taken and not db.execute(
+                        "SELECT 1 FROM cards WHERE id = ?", (name,)
+                    ).fetchone():
+                        actual = str(name)
+                    else:
+                        actual = self._next_card_id(db, taken)
+                    results.append({"id": actual})
+                    created.append({**fields, "id": actual})
+                if isinstance(name, str):
+                    names.setdefault(name, actual)
+            for card in created:
+                related = [names.get(ref, ref) for ref in card["context"]["related_cards"]]
+                card["context"] = {
+                    **card["context"], "related_cards": [ref for ref in related if ref is not None],
+                }
+                self._create_card(db, card, project)
+                if run_id is not None and card_id is None:
+                    self._link_chat_card(db, run_id, card["id"])
+            return results
+
+    def _card_author(
+        self, db: sqlite3.Connection, run_id: str | None, card_id: str | None
+    ) -> str | None:
+        """Check that a run may still open cards. Return the project it is limited to."""
+        if card_id is not None:
+            row = self._require_run(db, card_id, "claimed", run_id, time())
+            return cast(str, json.loads(row["body"])["project"])
+        if run_id is not None and not db.execute(
+            "SELECT 1 FROM interactive_runs WHERE run_id = ? AND finished_at IS NULL", (run_id,)
+        ).fetchone():
+            raise PermissionError("Cards can only be opened by an active run")
+        return None
+
+    @staticmethod
+    def _next_card_id(db: sqlite3.Connection, taken: Container[str] = ()) -> str:
+        # Longer numbers are left out because they would overflow SQLite's integers.
+        last = db.execute(
+            """SELECT COALESCE(MAX(CAST(substr(id, 3) AS INTEGER)), 0) FROM cards
+               WHERE id GLOB 'T-[0-9]*' AND substr(id, 3) NOT GLOB '*[^0-9]*'
+                 AND length(id) <= 17"""
+        ).fetchone()[0]
+        return next(
+            card_id for number in count(last + 1) if (card_id := f"T-{number:04d}") not in taken
+        )
 
     @staticmethod
     def _link_chat_card(db: sqlite3.Connection, run_id: str, card_id: str) -> None:
@@ -240,7 +345,8 @@ class Board:
             (run_id, card_id, run_id),
         )
 
-    def _create_card(self, db: sqlite3.Connection, card: Card) -> Card:
+    @staticmethod
+    def _check_new_card(card: Card, project: str | None = None) -> None:
         validate_card(card)
         if (
             card.get("retry_count")
@@ -251,48 +357,23 @@ class Board:
             raise ValueError(
                 "New cards cannot include prior outcomes, rejections or review flags"
             )
+        if project is not None and card["project"] != project:
+            raise ValueError(f"這次執行只能在專案 {project} 開卡")
+
+    def _create_card(
+        self, db: sqlite3.Connection, card: Card, project: str | None = None
+    ) -> Card:
+        self._check_new_card(card, project)
+        card_id = card["id"] if "id" in card else self._next_card_id(db)
         body = json.dumps(
-            {**card, "retry_count": 0, "rejections": []}, ensure_ascii=False
+            {**card, "id": card_id, "retry_count": 0, "rejections": []}, ensure_ascii=False
         )
         row = db.execute(
             "INSERT INTO cards (id, body, state) VALUES (?, ?, 'queued') RETURNING *",
-            (card["id"], body),
+            (card_id, body),
         ).fetchall()[0]
-        self._transition(db, card["id"], None, None, "queued", time())
+        self._transition(db, card_id, None, None, "queued", time())
         return self._card(row)
-
-    def submit_outbox(
-        self,
-        run_id: str,
-        cards: builtins.list[Card],
-        *,
-        card_id: str | None = None,
-        submission: dict[str, Any] | None = None,
-    ) -> None:
-        with self._write() as db:
-            if card_id is not None:
-                self._require_run(db, card_id, "claimed", run_id, time())
-            elif (
-                submission is not None
-                or not db.execute(
-                    "SELECT 1 FROM interactive_runs WHERE run_id = ? AND finished_at IS NULL",
-                    (run_id,),
-                ).fetchone()
-            ):
-                raise PermissionError("Outbox requires an active run")
-            if submission is not None:
-                db.execute(
-                    "UPDATE runs SET submission = ? WHERE run_id = ?",
-                    (json.dumps(submission, ensure_ascii=False), run_id),
-                )
-            for card in cards:
-                if db.execute(
-                    "SELECT 1 FROM cards WHERE id = ?", (card["id"],)
-                ).fetchone():
-                    raise ValueError(f"Duplicate outbox card: {card['id']}")
-                self._create_card(db, card)
-                if card_id is None:
-                    self._link_chat_card(db, run_id, card["id"])
 
     def get(self, card_id: str) -> Card | None:
         with self._connect() as db:
@@ -300,14 +381,100 @@ class Board:
             return self._card(row) if row is not None else None
 
     def list(self, *, state: State | None = None) -> list[Card]:
+        """Cards in the order they were created."""
         with self._connect() as db:
             if state is None:
-                rows = db.execute("SELECT * FROM cards ORDER BY id")
+                rows = db.execute("SELECT * FROM cards ORDER BY rowid")
             else:
                 rows = db.execute(
-                    "SELECT * FROM cards WHERE state = ? ORDER BY id", (state,)
+                    "SELECT * FROM cards WHERE state = ? ORDER BY rowid", (state,)
                 )
             return [self._card(row) for row in rows]
+
+    def recent_cards(
+        self, *, state: State | None = None, project: str | None = None, limit: int = 50,
+    ) -> builtins.list[Card]:
+        """Cards newest first, without reading the whole board."""
+        where: builtins.list[str] = []
+        params: builtins.list[object] = []
+        if state is not None:
+            where.append("state = ?")
+            params.append(state)
+        if project is not None:
+            where.append("json_extract(body, '$.project') = ?")
+            params.append(project)
+        condition = f"WHERE {' AND '.join(where)}" if where else ""
+        with self._connect() as db:
+            rows = db.execute(
+                f"SELECT * FROM cards {condition} ORDER BY rowid DESC LIMIT ?", (*params, limit)
+            )
+            return [self._card(row) for row in rows]
+
+    def board_cards(self, *, done_limit: int | None = 50) -> builtins.list[Card]:
+        """What the board shows of each card, without reading the bodies.
+
+        Unfinished cards come in creation order, then the last finished ones, newest last.
+        """
+        fields = """id, title, kind, state, run_id, lease_expires_at, waiting_capacity,
+            capacity_reset_at, dispatch_hold, review_skipped,
+            json_extract(body, '$.project') AS project, json_extract(body, '$.role_id') AS role_id,
+            json_extract(body, '$.model_tier') AS model_tier,
+            json_extract(body, '$.retry_count') AS retry_count,
+            json_array_length(body, '$.rejections') AS rejection_count,
+            json_type(body, '$.lesson') IS NOT NULL AS has_lesson"""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                f"SELECT {fields} FROM cards WHERE state IN {_UNFINISHED} ORDER BY rowid"
+            ).fetchall()
+            rows += db.execute(
+                f"""SELECT {fields} FROM cards JOIN (
+                        SELECT card_id, MAX(id) AS finished FROM transitions
+                        WHERE to_state = 'done' GROUP BY card_id ORDER BY finished DESC LIMIT ?
+                    ) ON card_id = id
+                    WHERE state = 'done' ORDER BY finished""",
+                (-1 if done_limit is None else done_limit,),
+            ).fetchall()
+        return [
+            {
+                **dict(row),
+                **{key: bool(row[key]) for key in ("waiting_capacity", "review_skipped", "has_lesson")},
+                "outcome": row["state"] if row["state"] in ("done", "blocked") else None,
+            }
+            for row in rows
+        ]
+
+    def card_summaries(
+        self, *, state: State | None = None, project: str | None = None, limit: int = 50
+    ) -> tuple[int, builtins.list[dict[str, Any]]]:
+        """Count the matching cards and describe the first ones in one line each.
+
+        Without a state, finished cards are left out. Queued cards come last.
+        """
+        where = f"state IN {_UNFINISHED}" if state is None else "state = :state"
+        if project is not None:
+            where += " AND json_extract(body, '$.project') = :project"
+        params = {"state": state, "project": project, "limit": limit}
+        with self._connect() as db:
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT COUNT(*) FROM cards WHERE {where}", params).fetchone()[0]
+            return total, [dict(row) for row in db.execute(
+                f"""SELECT id, title, state, json_extract(body, '$.project') AS project,
+                           json_extract(body, '$.role_id') AS role_id,
+                           CASE WHEN state = 'blocked' THEN (
+                                    SELECT substr(reason, 1, 300) FROM transitions
+                                    WHERE card_id = cards.id AND to_state = 'blocked'
+                                    ORDER BY transitions.id DESC LIMIT 1)
+                                WHEN dispatch_hold IS NOT NULL THEN dispatch_hold
+                                WHEN waiting_capacity THEN 'waiting_capacity' END AS reason
+                    FROM cards WHERE {where} ORDER BY state = 'queued', rowid DESC LIMIT :limit""",
+                params,
+            )]
+
+    def card_counts(self) -> dict[str, int]:
+        with self._connect() as db:
+            counts = dict(db.execute("SELECT state, COUNT(*) FROM cards GROUP BY state").fetchall())
+        return {state: counts.get(state, 0) for state in ("queued", "claimed", "in_review", "done", "blocked")}
 
     def claim(
         self,
@@ -343,7 +510,9 @@ class Board:
                 return None
             budget: int | None = None
             if limits is not None:
-                budget = self._dispatch_budget(db, card_id, limits, now)
+                budget = self._apply_budget(
+                    db, card_id, limits, self._card_spent(db, card_id), self._day_spent(db, now), now
+                )
                 if budget <= 0:
                     return None
                 if (
@@ -396,34 +565,48 @@ class Board:
             return card
 
     @staticmethod
-    def _dispatch_budget(
-        db: sqlite3.Connection, card_id: str, limits: Limits, now: float
-    ) -> int:
-        tokens = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
-                    + COALESCE(output_tokens, 0)"""
-        card_spent = db.execute(
-            f"SELECT COALESCE(SUM({tokens}), 0) FROM runs WHERE card_id = ?", (card_id,)
-        ).fetchone()[0]
-        day_spent = db.execute(
+    def _card_spent(db: sqlite3.Connection, card_id: str) -> int:
+        """Tokens that a card used since a person last unblocked it."""
+        return cast(int, db.execute(
+            f"""SELECT COALESCE((SELECT SUM({_TOKENS}) FROM runs WHERE card_id = :id), 0)
+                     - COALESCE((SELECT budget_base FROM cards WHERE id = :id), 0)""",
+            {"id": card_id},
+        ).fetchone()[0])
+
+    @staticmethod
+    def _day_spent(db: sqlite3.Connection, now: float) -> int:
+        """Tokens of all runs that ended since midnight in the local time zone."""
+        midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+        return cast(int, db.execute(
             f"""SELECT COALESCE(SUM(spent), 0) FROM (
-                SELECT {tokens} AS spent FROM runs WHERE recorded_at >= ?
-                UNION ALL SELECT {tokens} FROM interactive_runs WHERE finished_at >= ?
+                SELECT {_TOKENS} AS spent FROM runs WHERE recorded_at >= :since
+                UNION ALL SELECT {_TOKENS} FROM interactive_runs WHERE finished_at >= :since
             )""",
-            (now // 86400 * 86400,) * 2,
-        ).fetchone()[0]
+            {"since": midnight.timestamp()},
+        ).fetchone()[0])
+
+    def _apply_budget(
+        self, db: sqlite3.Connection, card_id: str, limits: Limits,
+        card_spent: int, day_spent: int, now: float,
+    ) -> int:
+        """Block or hold a queued card without budget. Return the tokens it may still use."""
         card_left = limits.tokens_per_card - card_spent
         day_left = limits.tokens_per_day - day_spent
-        reason = None
-        if card_left <= 0:
-            reason = "card_token_budget"
-        elif day_left <= 0:
-            reason = "daily_token_budget"
-        db.execute(
-            "UPDATE cards SET dispatch_hold = ? WHERE id = ? AND state = 'queued'"
-            " AND dispatch_hold IS NOT ?",
-            (reason, card_id, reason),
-        )
-        return int(min(card_left, day_left))
+        row = db.execute(
+            "SELECT * FROM cards WHERE id = ? AND state = 'queued'", (card_id,)
+        ).fetchone()
+        if row is not None and card_left <= 0:
+            # Only a person can give the card more, so it must not wait in the queue.
+            self._move(
+                db, row, "blocked", now, hold="card_token_budget",
+                reason=f"這張卡已用 {card_spent:,} 個 token，達到單卡上限 {limits.tokens_per_card:,}。"
+                       "解除封鎖後會再給一份相同的額度。",
+            )
+        elif row is not None:
+            hold = "daily_token_budget" if day_left <= 0 else None
+            if row["dispatch_hold"] != hold:
+                db.execute("UPDATE cards SET dispatch_hold = ? WHERE id = ?", (hold, card_id))
+        return min(card_left, day_left)
 
     @contextmanager
     def watch(self) -> Iterator[sqlite3.Connection]:
@@ -431,13 +614,38 @@ class Board:
         with self._connect() as db:
             yield db
 
+    def version(self) -> str:
+        """A marker that changes with every commit to the board, for cheap change checks.
+
+        It only compares with markers from the same Board object.
+        """
+        with self._watcher_lock:
+            if self._watcher is None:
+                db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+                self._watcher = uuid4().hex[:8], db
+            prefix, db = self._watcher
+            return f"{prefix}-{db.execute('PRAGMA data_version').fetchone()[0]}"
+
+    def close(self) -> None:
+        """Release the file that version() keeps open. Windows cannot delete it before that."""
+        with self._watcher_lock:
+            if self._watcher is not None:
+                self._watcher[1].close()
+                self._watcher = None
+
     def refresh_budget_holds(self, limits: Limits) -> None:
         with self._write() as db:
+            held = db.execute(
+                f"""SELECT id, COALESCE((SELECT SUM({_TOKENS}) FROM runs WHERE card_id = cards.id), 0)
+                           - budget_base AS spent
+                    FROM cards WHERE state = 'queued' AND dispatch_hold IS NOT NULL"""
+            ).fetchall()
+            if not held:
+                return
             now = time()
-            for row in db.execute(
-                "SELECT id FROM cards WHERE state = 'queued' AND dispatch_hold IS NOT NULL"
-            ).fetchall():
-                self._dispatch_budget(db, row["id"], limits, now)
+            day_spent = self._day_spent(db, now)
+            for row in held:
+                self._apply_budget(db, row["id"], limits, row["spent"], day_spent, now)
 
     @staticmethod
     def _require(
@@ -459,7 +667,7 @@ class Board:
         db: sqlite3.Connection,
         card_id: str,
         state: State,
-        run_id: str,
+        run_id: str | None,
         now: float,
     ) -> sqlite3.Row:
         row = self._require(db, card_id, state)
@@ -481,26 +689,31 @@ class Board:
         body: str | None = None,
         waiting: bool = False,
         reset_at: float | None = None,
+        hold: str | None = None,
+        run_id: str | None = None,
     ) -> Card:
+        run_id = run_id or row["run_id"]
         updated = db.execute(
             """
             UPDATE cards SET state = ?, run_id = ?, lease_expires_at = NULL,
-                body = COALESCE(?, body), waiting_capacity = ?, capacity_reset_at = ?
+                body = COALESCE(?, body), waiting_capacity = ?, capacity_reset_at = ?,
+                dispatch_hold = ?
             WHERE id = ? RETURNING *
             """,
             (
                 state,
-                row["run_id"] if state == "in_review" else None,
+                run_id if state == "in_review" else None,
                 body,
                 waiting,
                 reset_at,
+                hold,
                 row["id"],
             ),
         ).fetchall()[0]
         self._transition(
             db,
             row["id"],
-            row["run_id"],
+            run_id,
             row["state"],
             state,
             now,
@@ -628,19 +841,40 @@ class Board:
             ).fetchall()
             return self._card(rows[0])
 
-    def reclaim_expired_leases(self) -> builtins.list[str]:
+    def renew_lease(self, card_id: str, run_id: str, until: float) -> bool:
+        """Extend the lease of a run that still holds its card. Never shortens it."""
+        if not math.isfinite(until):
+            raise ValueError("until must be finite")
         with self._write() as db:
-            now = time()
-            expired = db.execute(
-                """
-                SELECT * FROM cards WHERE state = 'claimed' AND lease_expires_at <= ?
-                ORDER BY lease_expires_at, id
-                """,
-                (now,),
-            ).fetchall()
-            for row in expired:
-                self._move(db, row, "queued", now, reason="lease_expired")
-            return [row["id"] for row in expired]
+            return bool(db.execute(
+                """UPDATE cards SET lease_expires_at = MAX(lease_expires_at, ?)
+                   WHERE id = ? AND run_id = ? AND state = 'claimed'""",
+                (until, card_id, run_id),
+            ).rowcount)
+
+    def reclaim(self, card_id: str, run_id: str, *, reason: str = "lease_expired") -> bool:
+        """Move on a card whose run nobody executes any more, whatever its lease says.
+
+        The caller holds the card lock, which proves that the run has ended. A successful
+        result that was recorded before goes to review. Otherwise the card is queued again.
+        """
+        with self._write() as db:
+            row = db.execute(
+                "SELECT * FROM cards WHERE id = ? AND run_id = ? AND state = 'claimed'",
+                (card_id, run_id),
+            ).fetchone()
+            if row is None:
+                return False
+            finished = db.execute(
+                """SELECT 1 FROM runs WHERE run_id = ? AND recorded_at IS NOT NULL
+                   AND exit_code = 0 AND error_kind IS NULL""",
+                (run_id,),
+            ).fetchone()
+            if finished:
+                self._move(db, row, "in_review", time())
+            else:
+                self._move(db, row, "queued", time(), reason=reason)
+            return True
 
     def block(self, card_id: str, *, reason: str) -> Card:
         if not reason.strip():
@@ -651,10 +885,27 @@ class Board:
             return self._move(db, row, "blocked", now, reason=reason)
 
     def unblock(self, card_id: str) -> Card:
+        return self.unblock_by_human(card_id)
+
+    def resolve_card(self, card_id: str, *, by: str) -> Card:
+        """Finish a card that asks a person for something, which the Runner never runs."""
         with self._write() as db:
-            now = time()
-            row = self._require(db, card_id, "blocked")
-            return self._move(db, row, "queued", now)
+            row = self._require_request(db, card_id, "queued", "blocked")
+            return self._move(db, row, "done", time(), reason=f"resolved by {by}")
+
+    def reopen_card(self, card_id: str, *, reason: str) -> Card:
+        """Ask again after a resolved request, instead of opening a second card."""
+        with self._write() as db:
+            row = self._require_request(db, card_id, "done")
+            return self._move(db, row, "queued", time(), reason=reason)
+
+    def _require_request(
+        self, db: sqlite3.Connection, card_id: str, *states: State
+    ) -> sqlite3.Row:
+        row = self._require(db, card_id, *states)
+        if row["kind"] == "task":
+            raise InvalidTransition(f"{card_id} is a task; only its checks can finish it")
+        return row
 
     def set_stopped(self, stopped: bool = True) -> None:
         with self._write() as db:
@@ -699,7 +950,9 @@ class Board:
                    WHERE review_of = ? AND recorded_at IS NULL""",
                 (now, executor_run),
             )
-            budget = self._dispatch_budget(db, card_id, limits, now)
+            budget = self._apply_budget(
+                db, card_id, limits, self._card_spent(db, card_id), self._day_spent(db, now), now
+            )
             if budget <= 0:
                 return None
             run_id = uuid4().hex
@@ -781,6 +1034,12 @@ class Board:
         for skill in log.skills:
             self._append_skill(db, table, run_id, skill)
 
+    def set_branch(self, card_id: str, run_id: str, branch: str) -> None:
+        """Remember the branch before it is created, so that a restart finds it again."""
+        with self._write() as db:
+            self._require_run(db, card_id, "claimed", run_id, time())
+            db.execute("UPDATE cards SET branch = ? WHERE id = ?", (branch, card_id))
+
     def prepare_run(self, card_id: str, run_id: str, base_head: str) -> None:
         with self._write() as db:
             self._require_run(db, card_id, "claimed", run_id, time())
@@ -815,7 +1074,39 @@ class Board:
                 (time(), exit_code, run_id),
             )
 
-    def begin_chat(self, lane: str, text: str) -> tuple[int, str]:
+    def add_api_token(self, name: str, digest: str) -> bool:
+        """Store a token's hash, or return False if the name is taken."""
+        with self._write() as db:
+            return bool(db.execute(
+                "INSERT OR IGNORE INTO api_tokens (name, hash, created_at) VALUES (?, ?, ?)",
+                (name, digest, time()),
+            ).rowcount)
+
+    def api_tokens(self) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT name, created_at, last_used_at FROM api_tokens ORDER BY created_at, name"
+            )]
+
+    def revoke_api_token(self, name: str) -> bool:
+        with self._write() as db:
+            return bool(db.execute("DELETE FROM api_tokens WHERE name = ?", (name,)).rowcount)
+
+    def use_api_token(self, digest: str) -> str | None:
+        """The name of the token with this hash, noting its use at most once a minute."""
+        now = time()
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT name, last_used_at FROM api_tokens WHERE hash = ?", (digest,)
+            ).fetchone()
+        if row is None:
+            return None
+        if row["last_used_at"] is None or now - row["last_used_at"] >= 60:
+            with self._write() as db:
+                db.execute("UPDATE api_tokens SET last_used_at = ? WHERE hash = ?", (now, digest))
+        return cast(str, row["name"])
+
+    def begin_chat(self, lane: str, text: str, author: str | None = None) -> tuple[int, str]:
         """Start a turn while holding the OS lock for this lane."""
         with self._write() as db:
             self._recover_chat(db, lane)
@@ -827,9 +1118,9 @@ class Board:
                 (run_id, now),
             )
             turn = db.execute(
-                """INSERT INTO chat_messages (lane, role, text, at, run_id, status)
-                   VALUES (?, 'user', ?, ?, ?, 'running') RETURNING turn""",
-                (lane, text, now, run_id),
+                """INSERT INTO chat_messages (lane, role, text, at, run_id, status, author)
+                   VALUES (?, 'user', ?, ?, ?, 'running', ?) RETURNING turn""",
+                (lane, text, now, run_id, author),
             ).fetchone()[0]
             return turn, run_id
 
@@ -863,8 +1154,9 @@ class Board:
 
     def finish_chat(
         self, lane: str, turn: int, run_id: str, status: str, text: str,
-        log: RunLog, session_key: tuple[str, ...] | None,
+        log: RunLog, session_key: tuple[str, ...] | None, error: str | None = None,
     ) -> None:
+        """End a turn. The reply to an unfinished turn carries the turn's status."""
         with self._write() as db:
             run = db.execute(
                 """SELECT provider, profile, model, effort, retrieval FROM interactive_runs
@@ -873,7 +1165,7 @@ class Board:
             if db.execute(
                 "SELECT stop_requested FROM chat_messages WHERE turn = ?", (turn,)
             ).fetchone()[0]:
-                status, session_key = "stopped", None
+                status, session_key, error = "stopped", None, None
             fields = asdict(log)
             for key in ("provider", "profile", "model", "effort"):
                 if fields[key] is None:
@@ -881,25 +1173,61 @@ class Board:
             fields["retrieval"] = (*json.loads(run["retrieval"] or "[]"), *log.retrieval)
             self._record_log(db, "interactive_runs", "finished_at", run_id, RunLog(**fields))
             db.execute(
-                "UPDATE chat_messages SET status = ?, session_key = ? WHERE turn = ?",
-                (status, json.dumps(session_key) if session_key else None, turn),
+                "UPDATE chat_messages SET status = ?, session_key = ?, error = ? WHERE turn = ?",
+                (status, json.dumps(session_key) if session_key else None, error, turn),
             )
-            if status == "ok":
+            if text or status == "ok":
                 db.execute(
-                    """INSERT INTO chat_messages (lane, role, text, at, run_id, reply_to)
-                       VALUES (?, 'orchestrator', ?, ?, ?, ?)""",
-                    (lane, text, time(), run_id, turn),
+                    """INSERT INTO chat_messages (lane, role, text, at, run_id, reply_to, status)
+                       VALUES (?, 'orchestrator', ?, ?, ?, ?, ?)""",
+                    (lane, text, time(), run_id, turn, None if status == "ok" else status),
                 )
+            if status == "ok":
                 db.execute("DELETE FROM chat_handoffs WHERE lane = ?", (lane,))
 
-    def chat_rows(self, lane: str, after: int = 0) -> builtins.list[dict[str, Any]]:
+    def chat_rows(
+        self, lane: str, after: int = 0, limit: int | None = None
+    ) -> builtins.list[dict[str, Any]]:
+        """Messages after a turn, oldest first, each with the cards that its run opened.
+
+        limit keeps the most recent rounds, where a round is one message and its reply.
+        """
         with self._connect() as db:
-            return [dict(row) for row in db.execute(
-                """SELECT m.*, r.provider, r.profile, r.model, r.effort
-                   FROM chat_messages AS m JOIN interactive_runs AS r
-                   ON m.run_id = r.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
+            db.execute("BEGIN")
+            if limit is not None:
+                oldest = db.execute(
+                    """SELECT turn FROM chat_messages WHERE lane = ? AND turn > ? AND role = 'user'
+                       ORDER BY turn DESC LIMIT 1 OFFSET ?""",
+                    (lane, after, limit - 1),
+                ).fetchone()
+                if oldest is not None:
+                    after = oldest["turn"] - 1
+            cards: dict[str, builtins.list[dict[str, Any]]] = {}
+            for row in db.execute(
+                """SELECT l.run_id, c.id, substr(c.title, 1, 120) AS title, c.state
+                   FROM chat_cards AS l JOIN cards AS c ON c.id = l.card_id
+                   WHERE l.run_id IN (SELECT run_id FROM chat_messages WHERE lane = ? AND turn > ?)
+                   ORDER BY l.rowid""",
                 (lane, after),
-            )]
+            ):
+                card = dict(row)
+                cards.setdefault(card.pop("run_id"), []).append(card)
+            return [
+                {**dict(row), "cards": cards.get(row["run_id"], [])}
+                for row in db.execute(
+                    """SELECT m.*, r.provider, r.profile, r.model, r.effort
+                       FROM chat_messages AS m JOIN interactive_runs AS r
+                       ON m.run_id = r.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
+                    (lane, after),
+                )
+            ]
+
+    def chat_finished(self, lane: str) -> bool:
+        """Whether any turn in this lane has succeeded."""
+        with self._connect() as db:
+            return db.execute(
+                "SELECT 1 FROM chat_messages WHERE lane = ? AND status = 'ok' LIMIT 1", (lane,)
+            ).fetchone() is not None
 
     def chat_turn(self, lane: str, turn: int) -> dict[str, Any] | None:
         with self._connect() as db:
@@ -1029,6 +1357,7 @@ class Board:
                          SELECT 1 FROM runs AS reviews
                          WHERE reviews.review_of = cards.run_id AND reviews.recorded_at IS NULL
                        ))
+                   WHERE cards.state IN ('claimed', 'in_review')
                    ORDER BY claimed_at, runs.run_id"""
             )
             return [self._run(row) for row in rows]
@@ -1122,9 +1451,6 @@ class Board:
     ) -> None:
         with self._write() as db:
             self._require_run(db, card_id, "in_review", run_id, time())
-            self._ensure_columns(db, "runs", {
-                "merge_progress": "TEXT", "merged_sha": "TEXT", "merge_error": "TEXT",
-            })
             db.execute(
                 "UPDATE runs SET merge_progress = ?, merge_error = ? WHERE run_id = ?",
                 (json.dumps(progress) if progress is not None else None, error, run_id),
@@ -1181,8 +1507,30 @@ class Board:
             )
 
     def unblock_by_human(self, card_id: str, *, note: str | None = None) -> Card:
-        """Requeue a blocked card for a person, keeping retry_count and recording the note."""
+        """Requeue a blocked card for a person, keeping retry_count and recording the note.
+
+        The tokens used so far stop counting, so the card gets a full budget again. If only
+        the merge failed, the card returns to review with its finished run instead.
+        """
         with self._write() as db:
             now = time()
             row = self._require(db, card_id, "blocked")
+            db.execute(
+                f"""UPDATE cards SET budget_base = COALESCE(
+                        (SELECT SUM({_TOKENS}) FROM runs WHERE card_id = cards.id), 0)
+                    WHERE id = ?""",
+                (card_id,),
+            )
+            # A rejection has a lesson and needs the executor again.
+            unmerged = db.execute(
+                """SELECT runs.run_id FROM transitions JOIN runs USING (run_id)
+                   WHERE transitions.id = (SELECT MAX(id) FROM transitions WHERE card_id = ?)
+                     AND from_state = 'in_review' AND transitions.lesson IS NULL
+                     AND runs.merge_error IS NOT NULL""",
+                (card_id,),
+            ).fetchone()
+            if unmerged:
+                return self._move(
+                    db, row, "in_review", now, reason=note or None, run_id=unmerged["run_id"]
+                )
             return self._move(db, row, "queued", now, reason=note or None)

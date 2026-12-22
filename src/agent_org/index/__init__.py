@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterator
@@ -16,6 +17,9 @@ from typing import Any, Literal
 from agent_org.board import Board
 
 Kind = Literal["card", "lesson", "handoff"]
+_CHINESE = re.compile(r"[\u3400-\u9fff]")
+_WORDS = re.compile(r"[\u3400-\u9fff]+|[^\W\u3400-\u9fff]+")
+_MAX_TERMS = 64
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -77,6 +81,23 @@ def _overlap(first: str, second: str) -> bool:
         or (a.endswith("/**") and a[:-3] == b)
         or (b.endswith("/**") and b[:-3] == a)
     )
+
+
+def _terms(query: str) -> tuple[list[str], list[str]]:
+    """Split a query into terms for the trigram index, and shorter ones it cannot find.
+
+    Chinese has no spaces between words, so longer runs become overlapping parts of three.
+    """
+    found = [query, *query.split()]
+    for word in _WORDS.findall(query):
+        found += (
+            [word[i : i + 3] for i in range(len(word) - 2)]
+            if _CHINESE.match(word) and len(word) > 3 else [word]
+        )
+    terms = list(dict.fromkeys(term.casefold() for term in found))
+    long = [term for term in terms if len(term) >= 3][:_MAX_TERMS]
+    short = [term for term in terms if len(term) == 2][:_MAX_TERMS]
+    return long, short if long or short else [query]
 
 
 def _summary(text: str) -> str:
@@ -276,20 +297,20 @@ class KnowledgeIndex:
             raise ValueError("k must be between 1 and 100")
         with self._connect() as db:
             version = self._version(db)
-            query = query.strip()
+            query = query.replace("\0", " ").strip()
             if not query:
                 return version, []
-            table = "documents AS d"
-            order = "d.created_at DESC, d.id, d.kind"
-            if len(query) >= 3:
-                table += " JOIN terms ON terms.rowid = d.rowid"
-                clauses = ["terms MATCH ?"]
-                args: list[Any] = ['"' + query.replace('"', '""') + '"']
-                order = "bm25(terms), " + order
-            else:
-                escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-                clauses = ["d.body LIKE ? ESCAPE '!'"]
-                args = [f"%{escaped}%"]
+            long, short = _terms(query)
+            args: list[Any] = []
+            matched = "SELECT NULL AS id, NULL AS score"
+            if long:
+                matched = "SELECT rowid AS id, bm25(terms) AS score FROM terms WHERE terms MATCH ?"
+                args.append(" OR ".join('"' + term.replace('"', '""') + '"' for term in long))
+            partial = " + ".join(["(d.body LIKE ? ESCAPE '!')"] * len(short)) or "0"
+            for term in short:
+                escaped = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                args.append(f"%{escaped}%")
+            clauses = ["(score IS NOT NULL OR partial > 0)"]
             for column, value in (
                 ("kind", kind),
                 ("project", filters.project),
@@ -313,8 +334,11 @@ class KnowledgeIndex:
                     )
                     args.append(json.dumps(values))
             hits = db.execute(
-                f"SELECT d.id, d.summary FROM {table} WHERE {' AND '.join(clauses)} "
-                f"ORDER BY {order} LIMIT ?",
+                f"WITH matched AS MATERIALIZED ({matched}) "
+                f"SELECT id, summary FROM (SELECT d.*, score, {partial} AS partial "
+                "FROM documents AS d LEFT JOIN matched ON matched.id = d.rowid) AS d "
+                f"WHERE {' AND '.join(clauses)} ORDER BY score IS NULL, score, partial DESC, "
+                "d.created_at DESC, d.id, d.kind LIMIT ?",
                 (*args, k),
             )
             return version, [dict(row) for row in hits]

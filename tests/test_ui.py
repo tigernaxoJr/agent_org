@@ -4,11 +4,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
+from socket import create_connection
 from threading import Thread
 
 import pytest
 import yaml
 
+from agent_org.api.http import _public_text
 from agent_org.board import Board
 from agent_org.cli import main
 from agent_org.ui import STATIC, server, static_file
@@ -65,6 +67,9 @@ def test_ui_serves_static_files_and_api(org, card):
             assert status == 200, asset
         status, headers, _ = fetch(conn, "/app.js")
         assert headers["Content-Type"].startswith("text/javascript")
+        status, headers, _ = fetch(conn, "/fonts/plex-sans-400.woff2")
+        assert (status, headers["Content-Type"]) == (200, "font/woff2")
+        assert "font-src 'self'" in headers["Content-Security-Policy"]
 
         for path in (
             "/api/board",
@@ -104,6 +109,15 @@ def test_ui_serves_static_files_and_api(org, card):
         assert fetch(conn, "/api/board", Host="evil.example")[0] == 403
 
 
+def test_ui_accepts_the_connections_of_several_tabs(org):
+    store, root = org
+    with server(store, root, 0) as http:
+        # Nothing accepts yet, so every connection has to fit in the listen backlog.
+        waiting = [create_connection(("127.0.0.1", http.server_port), timeout=5) for _ in range(40)]
+        for sock in waiting:
+            sock.close()
+
+
 def test_static_file_mapping_stays_inside_static_dir():
     assert static_file(STATIC, "/") == (STATIC / "index.html").resolve()
     assert static_file(STATIC, "/pages/board.js") is not None
@@ -121,6 +135,13 @@ def test_static_modules_import_existing_files():
         assert "innerHTML" not in text, script
 
 
+def test_stylesheets_only_use_local_files():
+    # The CSP blocks other origins, so a wrong path would fail silently in the browser.
+    for sheet in (STATIC / "css").glob("*.css"):
+        for target in re.findall(r"url\(\"?([^)\"]+)\"?\)", sheet.read_text(encoding="utf-8")):
+            assert (sheet.parent / target).resolve().is_file(), (sheet, target)
+
+
 def test_ui_command_rejects_bad_port(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("agent_org.config._temp_roots", set)
     (tmp_path / "runner").mkdir()
@@ -132,3 +153,27 @@ def test_ui_command_rejects_bad_port(tmp_path, capsys, monkeypatch):
     )
     assert main(["ui", "--root", str(tmp_path), "--port", "70000"]) == 1
     assert "port must be between" in capsys.readouterr().err
+
+
+def test_reads_from_another_site_are_refused(org, monkeypatch):
+    store, root = org
+    # The page and the API share the adapters of the server instead of loading them per request.
+    monkeypatch.setattr("agent_org.api.default_registry", lambda: pytest.fail("loaded the adapters again"))
+    with running(store, root) as conn:
+        for site, status in (("cross-site", 403), ("same-site", 403), ("same-origin", 200), ("none", 200)):
+            for path in ("/api/board", "/api/roles", "/api/roles/defaults"):
+                assert fetch(conn, path, **{"Sec-Fetch-Site": site})[0] == status, (site, path)
+        assert fetch(conn, "/", **{"Sec-Fetch-Site": "cross-site"})[0] == 200
+        assert fetch(conn, "/api/v1/openapi.json", **{"Sec-Fetch-Site": "cross-site"})[0] == 200
+
+
+@pytest.mark.parametrize(("text", "public"), [
+    (r"see C:\Users\Mary Ann\notes\a.txt now", "see [redacted] now"),
+    ("see C:/Users/Mary Ann/notes/a.txt now", "see [redacted] now"),
+    (r"open \\server\team share\plan.md please", "open [redacted] please"),
+    ("cat /srv/data/a /root/.x and /home/mary/b", "cat [redacted] [redacted] and [redacted]"),
+    ("C:/work/app.py and src/x.py", "[redacted] and src/x.py"),
+    ("https://example.org/srv/ and a/home/b stay", "https://example.org/srv/ and a/home/b stay"),
+])
+def test_public_text_hides_local_paths(text, public):
+    assert _public_text(text) == public

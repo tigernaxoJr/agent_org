@@ -57,6 +57,10 @@
 └── worktrees/                   # 目標 repo 的 worktree（寫入類任務）
 ```
 
+另有 `audit.jsonl` 和各種鎖用的小目錄（`locks/`、`chat/`、`merge/`、`projects/`、`role-admin/`）。使用中的鎖檔 `.<runtime 名稱>.lock` 放在 runtime 旁邊，因此上層目錄要能寫入；刪除 runtime 後它會留下，可以重複使用。
+
+刪除 runtime 時只接受上列項目，有其他內容就拒絕；在 runtime 裡新增檔案或目錄時，要一併加進 `runtime_admin.py` 的清單。worktree 先由程式刪檔案，再用 `git worktree prune` 移除登記，因為 Git for Windows 會連 junction 指向的內容一起刪掉。
+
 ## 文件慣例
 
 - `doc/<名稱>/<名稱>.md` 是主檔，只放概要、原則與索引；細節放在同資料夾的其他檔案，由主檔連結。

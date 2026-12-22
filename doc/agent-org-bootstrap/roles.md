@@ -71,6 +71,7 @@ tools:
   allow:
     - read_repo
     - write_task_card
+    - list_cards                # 看板現況（retrieval.md）
     - get_skill                 # 取 skill 全文（見上方 Skill 載入）
     - get_capacity              # 額度摘要（providers.md）
     - search_history            # 檢索工具（retrieval.md）

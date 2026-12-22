@@ -2,27 +2,13 @@ import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { empty, h, icon } from "../lib/dom.js";
 import { publicText } from "../lib/public-text.js";
-import { pageHead, section } from "../lib/ui.js";
+import { mono, pageHead, section, tag } from "../lib/ui.js";
 
-const ERRORS = new Map([
-  ["Project configuration is unavailable.", "無法寫入專案設定。"],
-  ["Project configuration is being updated.", "專案設定正在更新，請稍後再試。"],
-  ["This project id already exists.", "這個專案 ID 已被使用。"],
-  ["Project id must contain lowercase letters, numbers or hyphens.", "專案 ID 須使用小寫英文字母、數字或連字號。"],
-  ["Provide an absolute path to a local Git repository.", "請輸入本機 Git 儲存庫的絕對路徑。"],
-  ["Choose the root of a Git working tree.", "請選擇 Git 工作目錄的根資料夾。"],
-  ["Choose an accessible local Git working tree.", "請選擇可存取的本機 Git 工作目錄。"],
-  ["The Git repository needs a local default branch with a commit.", "Git 儲存庫的本機預設分支須至少有一筆提交。"],
-  ["The project and runtime directories must be separate.", "專案與執行資料須放在不同的目錄，且彼此不能包含。"],
-  ["Project configuration did not pass validation.", "專案設定未通過驗證。"],
-  ["The project configuration could not be updated safely.", "無法安全更新專案設定。"],
-  ["Unknown project field.", "專案表單含有未知欄位。"],
-]);
-
-function field(name, label, props = {}) {
+function field(name, label, props = {}, hint = null, hintId = null) {
   return h("label", { class: "field" },
     h("span", { class: "field-label" }, label),
     h("input", { class: "form-input", name, type: "text", ...props }),
+    hint ? h("span", { class: "form-hint", id: hintId }, hint) : null,
   );
 }
 
@@ -30,20 +16,22 @@ export function projectForm(onAdded) {
   const error = h("div");
   const submit = button("登記專案", { tone: "primary", iconName: "plus" });
   submit.type = "submit";
+  const commands = h("details", { class: "project-commands" },
+    h("summary", null, icon("chevron", 14), "自訂指令（選填，留空會自動偵測）"),
+    h("div", null,
+      field("setup", "安裝依賴", { spellcheck: "false", placeholder: "例如 uv sync" }),
+      field("test", "測試", { spellcheck: "false", placeholder: "例如 uv run pytest" }),
+      field("lint", "靜態檢查", { spellcheck: "false", placeholder: "例如 uv run ruff check" })),
+  );
   const fields = h("fieldset", { class: "form-fields" },
-    field("repo", "本機 Git 儲存庫的絕對路徑", {
-      required: true, "aria-describedby": "repo-hint", autocomplete: "off", spellcheck: "false",
-    }),
-    h("p", { class: "form-hint", id: "repo-hint" }, "輸入 Git 工作目錄的根資料夾，系統會偵測預設分支。"),
+    field("repo", "本機 Git 儲存庫的完整路徑", {
+      required: true, "aria-describedby": "repo-hint", autocomplete: "off", spellcheck: "false", placeholder: "C:\\work\\my-project",
+    }, "Git 工作目錄的根資料夾。預設分支會自動偵測。", "repo-hint"),
     field("id", "專案 ID", {
       required: true, maxlength: 64, pattern: "[a-z0-9][a-z0-9\\-]{0,63}", placeholder: "my-project",
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
     }),
-    h("div", { class: "project-commands" },
-      field("setup", "安裝依賴指令（留空自動偵測）", { spellcheck: "false" }),
-      field("test", "測試指令（留空自動偵測）", { spellcheck: "false" }),
-      field("lint", "靜態檢查指令（留空自動偵測）", { spellcheck: "false" }),
-    ),
+    commands,
     h("label", { class: "project-toggle" },
       h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true }),
       "驗收通過後自動合併",
@@ -67,13 +55,14 @@ export function projectForm(onAdded) {
     try {
       const project = await post("/projects", body);
       form.reset();
+      commands.open = false;
       onAdded(project);
       toast("專案已登記");
       requestRefresh();
     } catch (failure) {
+      if (["setup", "test", "lint"].some((name) => body[name])) commands.open = true;
       error.replaceChildren(errorBlock({
-        message: ERRORS.get(failure.message) ??
-          (/\p{Script=Han}/u.test(failure.message) ? publicText(failure.message) : "登記失敗，請檢查欄位後再試。"),
+        message: publicText(failure.message),
         details: failure.details?.map(publicText),
       }));
     } finally {
@@ -85,7 +74,7 @@ export function projectForm(onAdded) {
 }
 
 export function projectList() {
-  const root = h("div", { class: "panel project-list" });
+  const root = h("div", { class: "project-list" });
   let json;
   return {
     root,
@@ -93,20 +82,17 @@ export function projectList() {
       const next = JSON.stringify(projects);
       if (json === next) return;
       json = next;
-      root.replaceChildren(projects.length ?
-        h("ul", null, projects.map((project) =>
-          h("li", null,
-            icon("projects", 18),
-            h("div", { class: "project-name" },
+      root.replaceChildren(projects.length
+        ? h("ul", null, projects.map((project) => h("li", null,
+            h("div", { class: "project-head" },
               h("strong", null, publicText(project.id)),
-              h("span", null, publicText(project.repo_display)),
-            ),
-            h("span", { class: "project-branch" }, "預設分支 ", h("code", null, publicText(project.default_branch))),
-            h("span", { class: "project-commands-summary" },
-              [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
-                .map(([label, command]) => h("span", null, `${label} `, h("code", null, command ? publicText(command) : "無")))),
-          ),
-        )) : empty("projects", "尚未登記專案"));
+              h("span", { class: "muted small" }, publicText(project.repo_display), "，分支 ", mono(publicText(project.default_branch))),
+              project.repo_exists === false ? tag("找不到目錄", "bad", "登記的儲存庫目錄不存在，派到這個專案的卡會失敗") : null,
+              project.auto_merge ? null : tag("不自動合併", "muted", "驗收通過後要自己合併分支")),
+            h("dl", { class: "project-checks" }, [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
+              .map(([label, command]) => h("div", null, h("dt", null, label), h("dd", null, command ? h("code", null, publicText(command)) : h("span", { class: "muted" }, "未設定"))))),
+          )))
+        : empty("projects", "還沒有登記專案", "登記後，調度助理才能把工作派到這個儲存庫。"));
     },
   };
 }
@@ -122,11 +108,10 @@ export default {
       list.update(projects);
     });
     view.append(
-      pageHead("專案", "管理調度助理可以使用的本機 Git 專案。",
-        h("a", { class: "btn btn-quiet", href: "#/chat?setup=1" }, icon("check", 14), "首次使用引導")),
+      pageHead("專案", null, h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
       h("div", { class: "page-body projects-layout" },
-        section("已登記專案", null, list.root),
-        section("新增專案", null, h("div", { class: "panel pad" }, form)),
+        section("已登記", null, list.root),
+        section("登記新專案", null, form),
       ),
     );
     return (data) => {

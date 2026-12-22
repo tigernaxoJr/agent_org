@@ -21,7 +21,16 @@ Agent Org 是以看板協調 AI 職位執行任務並驗收成果的協作系統
 - **看進度**：看板頁看誰在做什麼，點卡片看完整歷史；帳號頁看各家額度。
 - **成果**：卡片通過檢查後，Runner 自動合併到專案的預設分支（可在登記專案時關閉）。
 - **卡住時**：轉成 `blocked` 的卡片會顯示原因，在 UI 寫下指示後放回排隊。
-- **結束**：在終端機按 Ctrl+C，進行中的卡片收尾後才會關閉。
+- **結束**：在終端機按 Ctrl+C，進行中的卡片收尾後才會關閉。不想等就再按一次，進行中的卡片會放回排隊，下次啟動重新執行。
+
+## 讓其他 agent 使用 Agent Org
+
+Claude Code、Codex 或你自己的腳本可以透過 HTTP API 開卡、看進度、處理封鎖的卡片：
+
+1. 在網頁的「設定 → 外部 agent」按「建立權杖」，取一個名字。
+2. 把畫面上那段文字貼給你的 agent，它會自己讀 API 說明。
+
+核准職位、登入與執行資料仍然只有你能操作。權杖可以隨時撤銷，只交給你信任的 agent。規則見 [外部 agent 的 API](doc/agent-org-bootstrap/api.md)。
 
 ## 啟動不起來？請你的 agent 幫忙
 
@@ -38,10 +47,12 @@ Agent Org 是以看板協調 AI 職位執行任務並驗收成果的協作系統
 | 指令 | 用途 |
 |---|---|
 | `uv run org start` | 啟動 Runner 與網頁介面 |
+| `start.cmd --dev`／`sh start.sh --dev` | 開發模式：改了原始碼會自動重新啟動並更新網頁 |
 | `uv run org login codex` | 登入指定 CLI，亦可選 claude 或 agy |
 | `uv run org status` | 查看狀態 |
 | `uv run org stop` / `uv run org resume-dispatch` | 暫停／恢復派工 |
 | `uv run org chat --provider codex` | 在終端機與 orchestrator 對話 |
+| `uv run org token create <名稱>` | 建立外部 agent 的存取權杖，另有 `list`、`revoke` |
 | `uv run org ui` / `uv run org runner` | 分別啟動網頁介面或 Runner |
 
 ## 文件
@@ -49,4 +60,5 @@ Agent Org 是以看板協調 AI 職位執行任務並驗收成果的協作系統
 - [搭建指南](doc/setup/setup.md)
 - [系統主規格](doc/agent-org-bootstrap/agent-org-bootstrap.md)
 - [狀態介面](doc/agent-org-bootstrap/status-ui.md)
+- [外部 agent 的 API](doc/agent-org-bootstrap/api.md)
 - 開發者請看 [AGENTS.md](AGENTS.md)。

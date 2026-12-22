@@ -1,8 +1,11 @@
-// 狀態 UI 的外殼：路由、導覽、主題、輪詢與每秒更新的時間文字。
+// 進入點：路由、輪詢、離線狀態，以及每秒更新的時間文字。
 
-import { ApiError } from "./lib/api.js";
+import { ApiError, forgetInflight, get } from "./lib/api.js";
 import { empty, h, icon, installTooltip } from "./lib/dom.js";
-import { relative, shortDuration, timeOfDay } from "./lib/format.js";
+import { relative, roughDuration, shortDuration, timeOfDay } from "./lib/format.js";
+import { createPalette } from "./lib/palette.js";
+import { createShell } from "./lib/shell.js";
+import { skeleton } from "./lib/ui.js";
 import accounts from "./pages/accounts.js";
 import board from "./pages/board.js";
 import chat from "./pages/chat.js";
@@ -14,32 +17,26 @@ import usage from "./pages/usage.js";
 
 const POLL_MS = 5000;
 const PAGES = { chat, projects, board, history, accounts, roles, usage, settings };
-const NAV = [
-  ["chat", "對話", "chat"],
-  ["board", "看板", "board"],
-  ["history", "任務歷史", "history"],
-  ["projects", "專案", "projects"],
-  ["accounts", "帳號與額度", "accounts"],
-  ["roles", "職位", "roles"],
-  ["usage", "用量", "usage"],
-  ["settings", "設定", "settings"],
-];
 
 const view = document.getElementById("view");
-const nav = document.getElementById("nav");
-const sync = document.getElementById("sync");
 const offline = document.getElementById("offline");
-const main = document.getElementById("main");
+const openPalette = createPalette(() => shell.data.board);
+const shell = createShell({ openPalette });
 
 let current = null; // { key, route, page, update, lastJson }
-let timer = null;
 let lastSync = null;
 let sequence = 0;
 
-export function parseRoute(hash = location.hash) {
+function parseRoute(hash = location.hash) {
   const raw = hash.replace(/^#\/?/, "");
   const [path, query = ""] = raw.split("?");
-  const [name, ...rest] = path.split("/").map(decodeURIComponent);
+  let parts;
+  try {
+    parts = path.split("/").map(decodeURIComponent);
+  } catch {
+    parts = []; // 網址編碼不完整時回到首頁。
+  }
+  const [name, ...rest] = parts;
   return {
     name: Object.hasOwn(PAGES, name) ? name : "chat",
     param: rest.join("/") || null,
@@ -47,77 +44,73 @@ export function parseRoute(hash = location.hash) {
   };
 }
 
-export function navigate(hash) {
-  if (location.hash !== hash) location.hash = hash;
-}
-
-function renderNav(route) {
-  nav.replaceChildren(
-    ...NAV.map(([name, text, iconName]) =>
-      h(
-        "a",
-        {
-          class: "nav-link",
-          href: `#/${name}`,
-          "aria-current": route.name === name ? "page" : null,
-        },
-        icon(iconName, 17),
-        h("span", null, text),
-      ),
-    ),
-  );
-}
-
 function routeKey(route) {
   return `${route.name}/${route.param ?? ""}?${route.query.toString()}`;
 }
 
-async function refresh({ remount = false } = {}) {
+function open(route, key) {
+  const page = PAGES[route.name];
+  current?.update.dispose?.();
+  shell.setRoute(route);
+  document.title = `${page.title(route)} · Agent Org`;
+  view.replaceChildren();
+  const target = { key, route, page, update: page.mount(view, { ...route, from: current?.route }), lastJson: null, waiting: null };
+  current = target;
+  window.scrollTo(0, 0);
+  // 本機讀取通常很快，超過 200ms 才顯示佔位，避免閃爍。
+  setTimeout(() => {
+    if (current === target && target.lastJson == null) view.append((target.waiting = skeleton()));
+  }, 200);
+}
+
+function setOffline(message) {
+  offline.hidden = !message;
+  if (message) offline.replaceChildren(h("div", null, icon("alert", 16), h("span", null, message)));
+}
+
+async function refreshShell() {
+  const [boardData, rolesData, providersData] = await Promise.all(["/board", "/roles", "/providers"].map((path) => get(path).catch(() => null)));
+  shell.update({ board: boardData, roles: rolesData, providers: providersData });
+}
+
+async function refresh() {
   const route = parseRoute();
   const key = routeKey(route);
-  if (remount || !current || current.key !== key) {
+  if (!current || current.key !== key) {
     const sameView = current && current.route.name === route.name && current.route.param === route.param;
-    const page = PAGES[route.name];
-    if (!sameView || !current.update) {
-      current?.update.dispose?.();
-      renderNav(route);
-      document.title = `${page.title(route)} · Agent Org`;
-      view.replaceChildren();
-      current = { key, route, page, update: page.mount(view, route), lastJson: null };
-      main.scrollTo?.(0, 0);
-      window.scrollTo(0, 0);
-    } else {
+    if (sameView && current.update.route) {
       current = { ...current, key, route, lastJson: null };
-      current.update.route?.(route);
-    }
+      current.update.route(route);
+    } else open(route, key);
   }
   const mine = ++sequence;
   const target = current;
+  refreshShell();
   try {
     const data = await target.page.load(target.route);
     if (mine !== sequence || target !== current) return;
     const json = JSON.stringify(data);
     if (json !== target.lastJson || target.page.updateOnPoll) {
       target.lastJson = json;
+      target.waiting?.remove();
       target.update(data);
     }
     lastSync = new Date();
-    offline.hidden = true;
+    setOffline(null);
   } catch (error) {
     if (mine !== sequence || target !== current) return;
+    target.waiting?.remove();
     if (error instanceof ApiError && error.status === 404 && target.update.notFound) {
       target.lastJson = null;
       target.update.notFound();
       lastSync = new Date();
-      offline.hidden = true;
+      setOffline(null);
     } else {
-      offline.hidden = false;
-      offline.replaceChildren(
-        icon("alert", 16),
-        h("span", null, error instanceof ApiError && error.status === 0 ? "無法連線到 Runner 的讀取 API，畫面停在最後一次成功的資料。" : "讀取失敗，稍後會自動重試。"),
-      );
-      if (target.lastJson == null && !view.querySelector(".page-body > *")) {
-        view.replaceChildren(empty("alert", "目前讀不到資料", "確認 `org ui` 仍在執行，稍後會自動重試。"));
+      const lost = error instanceof ApiError && error.status === 0;
+      setOffline(lost ? "無法連線到 Agent Org，畫面停在最後一次讀到的資料" : "讀取失敗，稍後會自動重試");
+      if (target.lastJson == null) {
+        target.update.dispose?.();
+        view.replaceChildren(empty("alert", "目前讀不到資料", "請確認 Agent Org 仍在執行。恢復後會自動更新。"));
         current = null;
       }
     }
@@ -127,68 +120,26 @@ async function refresh({ remount = false } = {}) {
 
 function tick() {
   const now = Date.now() / 1000;
-  for (const el of document.querySelectorAll("[data-started]")) {
-    el.textContent = shortDuration(now - Number(el.dataset.started));
-  }
-  for (const el of document.querySelectorAll("[data-rel]")) {
-    el.textContent = relative(Number(el.dataset.rel), now);
-  }
-  sync.replaceChildren(
-    h("span", { class: offline.hidden ? "sync-dot" : "sync-dot is-off" }),
-    h("span", null, lastSync ? `更新於 ${timeOfDay(lastSync)}` : "連線中…"),
-    h("span", { class: "sync-every" }, `每 ${POLL_MS / 1000} 秒`),
-  );
+  const set = (el, text) => el.textContent !== text && (el.textContent = text);
+  for (const el of document.querySelectorAll("[data-started]")) set(el, (el.dataset.unit === "minute" ? roughDuration : shortDuration)(now - Number(el.dataset.started)));
+  for (const el of document.querySelectorAll("[data-rel]")) set(el, relative(Number(el.dataset.rel), now));
+  if (!offline.hidden) shell.setSync("off", lastSync ? `停在 ${timeOfDay(lastSync)}` : "未連線");
+  else shell.setSync(lastSync ? "ok" : "wait", lastSync ? `${timeOfDay(lastSync)} 更新` : "連線中…");
 }
 
-function schedule() {
-  clearInterval(timer);
-  timer = setInterval(() => {
-    if (!document.hidden) refresh();
-  }, POLL_MS);
-}
-
-function setupTheme() {
-  const root = document.documentElement;
-  const holder = document.getElementById("theme");
-  const options = [
-    ["auto", "跟隨系統", "auto"],
-    ["light", "淺色", "sun"],
-    ["dark", "深色", "moon"],
-  ];
-  const apply = (value) => {
-    if (value === "auto") root.removeAttribute("data-theme");
-    else root.dataset.theme = value;
-    try {
-      localStorage.setItem("agent-org-theme", value);
-    } catch {
-      // 無法保存偏好時只影響這次瀏覽。
-    }
-    for (const button of holder.querySelectorAll("button")) {
-      button.setAttribute("aria-pressed", String(button.dataset.value === value));
-    }
-  };
-  holder.replaceChildren(
-    ...options.map(([value, text, iconName]) =>
-      h("button", { type: "button", class: "theme-btn", "data-value": value, "data-tip": text, "aria-label": text, onclick: () => apply(value) }, icon(iconName, 15)),
-    ),
-  );
-  let saved = "auto";
-  try {
-    saved = localStorage.getItem("agent-org-theme") || "auto";
-  } catch {
-    // 忽略
-  }
-  apply(saved);
-}
-
-setupTheme();
 installTooltip(document.getElementById("tooltip"));
-window.addEventListener("hashchange", () => refresh());
+window.addEventListener("hashchange", refresh);
 // 寫入操作成功後立即重讀，不等下一次輪詢。
-window.addEventListener("org:refresh", () => refresh());
+window.addEventListener("org:refresh", () => {
+  forgetInflight();
+  refresh();
+});
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
 setInterval(tick, 1000);
-schedule();
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, POLL_MS);
 refresh();
+document.documentElement.dataset.ready = "true";

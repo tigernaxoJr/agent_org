@@ -39,6 +39,16 @@ export function cls(...names) {
   return names.filter(Boolean).join(" ");
 }
 
+// 重畫後把鍵盤焦點還給同一個元素（依 data-key），輪詢才不會打斷鍵盤操作。
+export function swap(container, ...nodes) {
+  const active = document.activeElement;
+  const key = container.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
+  container.replaceChildren(...nodes.flat(Infinity).filter((node) => node != null && node !== false));
+  if (key && !container.contains(document.activeElement)) {
+    container.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
 const ICONS = {
   chat: "M4 5h16v11H9l-5 4zM8 9h8M8 12h5",
   projects: "M3 6h7l2 2h9v11H3z",
@@ -47,8 +57,8 @@ const ICONS = {
   stop: "M6 6h12v12H6z",
   board: "M3 4h4v16H3zM10 4h4v10h-4zM17 4h4v6h-4z",
   history: "M12 7v5l3 2M3.5 12a8.5 8.5 0 1 0 2.5-6M3 4v4h4",
-  accounts: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5",
-  roles: "M4 6h16M4 12h16M4 18h10",
+  accounts: "M4 16a8 8 0 1 1 16 0M12 16l4-5M4 20h16",
+  roles: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20c.6-3.6 3-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.9c2 .7 3.2 2.4 3.5 5.1",
   usage: "M4 20V10M10 20V4M16 20v-7M21 20H3",
   sun: "M12 4V2M12 22v-2M4 12H2M22 12h-2M5.6 5.6 4.2 4.2M19.8 19.8l-1.4-1.4M5.6 18.4l-1.4 1.4M19.8 4.2l-1.4 1.4M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
   moon: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z",
@@ -63,6 +73,13 @@ const ICONS = {
   copy: "M9 9h10v10H9zM5 15V5h10",
   unlock: "M7 11V8a5 5 0 0 1 9.6-2M5 11h14v10H5zM12 15v2",
   login: "M14 4h5v16h-5M10 8l4 4-4 4M14 12H4",
+  search: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5 20 20",
+  close: "M6 6l12 12M18 6 6 18",
+  more: "M4 7h16M4 12h16M4 17h16",
+  down: "M12 5v14m-6-6 6 6 6-6",
+  chevron: "M9 6l6 6-6 6",
+  panel: "M4 5h16v14H4zM15 5v14",
+  undo: "M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6v1",
 };
 
 export function icon(name, size = 16) {
@@ -75,7 +92,7 @@ export function icon(name, size = 16) {
       viewBox: "0 0 24 24",
       fill: "none",
       stroke: "currentColor",
-      "stroke-width": 1.7,
+      "stroke-width": 1.6,
       "stroke-linecap": "round",
       "stroke-linejoin": "round",
       "aria-hidden": "true",
@@ -88,7 +105,7 @@ export function empty(iconName, title, hint) {
   return h(
     "div",
     { class: "empty" },
-    h("div", { class: "empty-icon" }, icon(iconName, 22)),
+    icon(iconName, 26),
     h("div", { class: "empty-title" }, title),
     hint ? h("div", { class: "empty-hint" }, hint) : null,
   );
@@ -97,7 +114,7 @@ export function empty(iconName, title, hint) {
 // 共用的懸停提示：data-tip 屬性的文字會顯示在游標附近。
 export function installTooltip(tip) {
   const show = (target, x, y) => {
-    tip.textContent = target.dataset.tip;
+    if (tip.textContent !== target.dataset.tip) tip.textContent = target.dataset.tip;
     tip.hidden = false;
     const { width, height } = tip.getBoundingClientRect();
     const left = Math.min(window.innerWidth - width - 8, Math.max(8, x - width / 2));
@@ -106,13 +123,14 @@ export function installTooltip(tip) {
     tip.style.setProperty("top", `${top}px`);
   };
   document.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
     const target = event.target instanceof Element ? event.target.closest("[data-tip]") : null;
     if (target) show(target, event.clientX, event.clientY);
     else tip.hidden = true;
   });
   document.addEventListener("focusin", (event) => {
     const target = event.target instanceof Element ? event.target.closest("[data-tip]") : null;
-    if (!target) return;
+    if (!target || !event.target.matches(":focus-visible")) return;
     const rect = target.getBoundingClientRect();
     show(target, rect.left + rect.width / 2, rect.top);
   });

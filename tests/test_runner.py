@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 from time import time
 from typing import ClassVar
 
@@ -39,6 +39,7 @@ from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
 from agent_org.runner.providers import Model, ProviderRouter
+from agent_org.runner.verification import review_result, verify_scope
 from agent_org.runner.worktree import Worktree, git
 
 
@@ -208,6 +209,7 @@ def _runner(
     # Provider slots are explicitly controlled so live adapters are never launched in tests.
     registry.register("codex", lambda: FakeAdapter([]))
     registry.register("claude", lambda: FakeAdapter([]))
+    registry.register("agy", lambda: FakeAdapter([]))
     registry.get("codex").capabilities = frozenset()
     registry.get("claude").capabilities = frozenset()
     return Runner(root, root / "runner" / "config.yaml", config, registry)
@@ -364,49 +366,34 @@ def test_merge_fast_forwards_latest_main_and_logs_sha(
     assert history["card"]["merged_sha"] == head
 
 
-def test_cleanup_retries_after_git_unregisters_worktree(org_repo, card, monkeypatch, caplog):
+def test_cleanup_retries_after_deletion_stops_halfway(org_repo, card, monkeypatch, caplog):
     root, target = org_repo
     runner = _merge_runner(org_repo, CommitAdapter(passing=True))
     worktree = runner.config.runtime_root / "worktrees" / card["id"]
     branch = f"org/{card['id']}"
     attempts = []
-
-    def partial_remove(repo, *args, check=True):
-        if args[:2] == ("worktree", "remove"):
-            moved = worktree.with_name("temporarily-moved")
-            worktree.rename(moved)
-            git(target, "worktree", "prune", "--expire", "now")
-            moved.rename(worktree)
-            (worktree / ".venv").mkdir()
-            cache = worktree / ".venv" / "cache"
-            cache.write_text("leftover", encoding="utf-8")
-            cache.chmod(stat.S_IREAD)
-            return subprocess.CompletedProcess(args, 1, "", "Directory not empty")
-        return git(repo, *args, check=check)
-
     rmtree = worktree_module.shutil.rmtree
 
     def temporarily_locked(path, **kwargs):
         if path == worktree:
             attempts.append(path)
             if len(attempts) == 1:
+                (worktree / "source.txt").unlink()
                 raise PermissionError("File is still open")
         rmtree(path, **kwargs)
 
-    monkeypatch.setattr(worktree_module, "git", partial_remove)
     monkeypatch.setattr(worktree_module.shutil, "rmtree", temporarily_locked)
     runner.store.create_card(card)
     runner.run_once()
     assert runner.store.get(card["id"])["state"] == "done"
     assert "Worktree cleanup will be retried" in caplog.text
     assert worktree.exists()
-    listing = git(target, "worktree", "list", "--porcelain")
-    assert worktree.as_posix() not in listing.stdout
     assert git(target, "branch", "--list", branch).stdout
 
     runner.run_once()
     assert attempts == [worktree, worktree]
     assert not worktree.exists()
+    assert worktree.as_posix() not in git(target, "worktree", "list", "--porcelain").stdout
     assert not git(target, "branch", "--list", branch).stdout
     status, history = _response(runner.store, root, f"/card_history/{card['id']}")
     assert status == 200
@@ -519,6 +506,23 @@ def test_parallel_execution_serializes_project_merges(org_repo, card):
     assert set(git(target, "log", "-2", "--format=%H").stdout.splitlines()) == merged
 
 
+def test_merge_needs_no_git_identity_of_the_user(org_repo, card, monkeypatch, tmp_path):
+    _, target = org_repo
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-config"))
+
+    def work(cwd, attempt):
+        (cwd / "source.txt").write_text("done\n", encoding="utf-8")
+        _commit(target, {"upstream.txt": "new"})
+        git(target, "config", "--unset", "user.name")
+        git(target, "config", "--unset", "user.email")
+        git(target, "config", "user.useConfigOnly", "true")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done")
+    assert (target / "source.txt").read_text(encoding="utf-8") == "done\n"
+
+
 @pytest.mark.parametrize("conflict", [True, False])
 def test_rebase_conflict_or_recheck_failure_rejects(org_repo, card, conflict):
     _, target = org_repo
@@ -548,7 +552,7 @@ def test_rebase_conflict_or_recheck_failure_rejects(org_repo, card, conflict):
     rejected = runner.store.get(card["id"])
     assert rejected["state"] == "queued" and rejected["retry_count"] == 1
     assert (
-        "Rebase conflict in: source.txt" if conflict else "upstream broke test"
+        "衝突：source.txt" if conflict else "upstream broke test"
     ) in rejected["rejections"][0]
     assert git(target, "rev-parse", "HEAD").stdout == adapter.upstream
     assert git(target, "rev-parse", f"org/{card['id']}").stdout == adapter.original
@@ -568,7 +572,7 @@ def test_merge_blocks_if_target_checkout_is_unavailable(org_repo, card, dirty):
     blocked = runner.store.get(card["id"])
     assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
     reason = runner.store.history(card["id"])[-1]["reason"]
-    assert ("uncommitted changes" if dirty else "default branch") in reason
+    assert ("未提交的變更：untracked.txt" if dirty else "不在預設分支 main") in reason
     assert runner.store.runs_for_card(card["id"])[0]["merge_error"] == reason
     assert git(target, "branch", "--list", f"org/{card['id']}").stdout
 
@@ -601,10 +605,10 @@ def test_merge_retries_if_target_advances_during_checks(org_repo, card, monkeypa
 
     def advancing(*args, after_rebase=False):
         result = checks(*args, after_rebase=after_rebase)
-        if after_rebase:
-            (target / "extra.txt").write_text("new base", encoding="utf-8")
-            git(target, "add", "extra.txt")
-            git(target, "commit", "-m", "Advance during merge checks")
+        name = "again.txt" if after_rebase else "extra.txt"
+        (target / name).write_text("new base", encoding="utf-8")
+        git(target, "add", name)
+        git(target, "commit", "-m", "Advance during checks")
         return result
 
     with monkeypatch.context() as patch:
@@ -865,6 +869,16 @@ def test_child_lane_does_not_fork_again_after_a_role_version_change(org_repo, ca
     ]
 
 
+class _InlineThread:
+    """Finish the provider check before the first dispatch pass."""
+
+    def __init__(self, *, target, **_):
+        self.start = target
+
+    def is_alive(self):
+        return False
+
+
 def test_runner_reloads_concurrency_in_active_loop(org_repo, card, monkeypatch, caplog):
     started, second, release = Event(), Event(), Event()
     runner = _runner(org_repo, FakeAdapter([]))
@@ -877,8 +891,10 @@ def test_runner_reloads_concurrency_in_active_loop(org_repo, card, monkeypatch, 
         assert release.wait(10)
 
     rounds = iter((1, 2, 3))
+    monkeypatch.setattr(runner.router, "refresh", lambda **_: None)
+    monkeypatch.setattr("agent_org.runner.dispatch.Thread", _InlineThread)
 
-    def poll(_seconds):
+    def poll():
         match next(rounds):
             case 1:
                 assert started.wait(5) and not second.is_set()
@@ -891,7 +907,7 @@ def test_runner_reloads_concurrency_in_active_loop(org_repo, card, monkeypatch, 
                 raise KeyboardInterrupt
 
     monkeypatch.setattr(runner, "_process_safely", process)
-    monkeypatch.setattr("agent_org.runner.dispatch.sleep", poll)
+    monkeypatch.setattr(runner, "_pause", poll)
     try:
         with pytest.raises(KeyboardInterrupt):
             runner.run()
@@ -1012,6 +1028,7 @@ def test_unscoped_provider_requires_opt_in_and_imports_outbox(org_repo, card):
                 json.dumps(
                     {
                         "kind": "result",
+                        "outcome": "done",
                         "summary": "Executor assessment",
                         "artifacts": ["source.txt"],
                     }
@@ -1042,10 +1059,22 @@ def test_unscoped_provider_requires_opt_in_and_imports_outbox(org_repo, card):
     runner.run_once()
     assert runner.store.get(card["id"])["outcome"] == "done"
     assert runner.store.get(card["id"] + "-child")["state"] == "queued"
-    assert (
-        runner.store.runs_for_card(card["id"])[0]["submission"]["summary"]
-        == "Executor assessment"
-    )
+    submission = runner.store.runs_for_card(card["id"])[0]["submission"]
+    assert (submission["outcome"], submission["summary"]) == ("done", "Executor assessment")
+
+
+def test_task_too_long_for_the_cli_is_blocked_without_rejection(org_repo, card):
+    class TooLong(SessionProvider):
+        run_headless = FakeAdapter.run_headless
+
+    adapter = TooLong(RunResult(1, error=RunError.TOO_LONG, stderr="內容比命令列上限多。"))
+    runner = _provider_runner(org_repo, adapter)
+    runner.store.create_card(card)
+    runner.run_once()
+    blocked = runner.store.get(card["id"])
+    assert (blocked["state"], blocked["retry_count"]) == ("blocked", 0)
+    assert runner.store.history(card["id"])[-1]["reason"] == "內容比命令列上限多。"
+    assert "Target instructions." in adapter.requests[0].shortenable[0]
 
 
 def test_quota_denial_goes_to_waiting_capacity_without_rejection(org_repo, card):
@@ -1077,7 +1106,7 @@ def _stdio(runner, role, card=None):
         "from agent_org.mcp_server import create_server; "
         "store=Board(Path(sys.argv[1])); card=sys.argv[4] or None; "
         "run=store.get(card)['run_id'] if card else store.start_interactive(sys.argv[3], 'test'); "
-        "create_server(store, Path(sys.argv[2]), sys.argv[3], run, card).run(transport='stdio')"
+        "create_server(store, Path(sys.argv[2]), sys.argv[3], run, card).serve()"
     )
     return StdioServerParameters(
         command=sys.executable,
@@ -1183,26 +1212,22 @@ def test_stdio_retrieval_enforces_project_and_preserves_run_log(org_repo, card, 
             async def call(tool, arguments):
                 result = await session.call_tool(tool, arguments)
                 assert not result.isError, result.content
-                return result.structuredContent
+                return json.loads(result.content[0].text)
 
             args = {"query": "payment", "k": 10}
-            cards = (await call("search_history", args))["result"]
+            cards = await call("search_history", args)
             assert len(cards) == 1 and cards[0]["id"] == "T-0124"
             assert set(cards[0]) == {"id", "summary"}
             other_args = {**args, "filters": {"project": "other"}}
-            assert (await call("search_history", other_args))["result"] == []
-            lessons = (await call("search_lessons", {**args, "paths": ["source.txt"]}))[
-                "result"
-            ]
+            assert await call("search_history", other_args) == []
+            lessons = await call("search_lessons", {**args, "paths": ["source.txt"]})
             assert len(lessons) == 1 and lessons[0]["summary"] == lesson["summary"]
             visible = await call("get_card", {"id": "T-0124"})
-            visible = visible.get("result", visible)
             assert (
                 visible["id"] == "T-0124"
                 and visible["history"][-1]["to_state"] == "done"
             )
-            hidden = await call("get_card", {"id": "T-0125"})
-            assert hidden is None or hidden == {"result": None}
+            assert await call("get_card", {"id": "T-0125"}) is None
             return lessons[0]["id"]
 
     class RetrievalAdapter(CommitAdapter):
@@ -1244,8 +1269,8 @@ def test_stdio_retrieval_enforces_project_and_preserves_run_log(org_repo, card, 
                 "search_lessons", {"query": "payment", "project": "other"}
             )
             assert not result.isError
-            assert len(result.structuredContent["result"]) == 1
-            return result.structuredContent["result"][0]["id"]
+            assert len(json.loads(result.content[0].text)) == 1
+            return json.loads(result.content[0].text)[0]["id"]
 
     interactive_hit = asyncio.run(orchestrator_retrieves())
     with closing(sqlite3.connect(runner.store.path)) as db:
@@ -1385,7 +1410,7 @@ def test_no_new_commit_is_rejected(org_repo, card):
     runner = _runner(org_repo, FakeAdapter([RunResult(0)]))
     runner.store.create_card(card)
     runner.run_once()
-    assert "Expected a new commit" in runner.store.get(card["id"])["rejections"][0]
+    assert "沒有新的提交" in runner.store.get(card["id"])["rejections"][0]
 
 
 def _role_verification(root, verify):
@@ -1568,7 +1593,7 @@ def test_review_without_remaining_card_budget_blocks_without_retry(org_repo, car
     final = runner.store.get(card["id"])
     assert final["state"] == "blocked" and final["retry_count"] == 0
     assert len(adapter.requests) == len(runner.store.runs_for_card(card["id"])) == 1
-    assert "token budget" in runner.store.history(card["id"])[-1]["reason"]
+    assert "token 額度" in runner.store.history(card["id"])[-1]["reason"]
 
 
 @pytest.mark.parametrize("report", [{"count": 1}, {"count": 0}, {"count": "invalid"}])
@@ -1614,7 +1639,7 @@ def test_custom_checks_validate_json_and_run_script(org_repo, card, report):
     else:
         assert final["state"] == "queued" and final["retry_count"] == 1
         assert (
-            "wrong count" if report["count"] == 0 else "JSON Schema rule type"
+            "wrong count" if report["count"] == 0 else "JSON Schema 的 type 規則"
         ) in final["rejections"][0]
 
 
@@ -1626,7 +1651,7 @@ def test_change_outside_scope_fails_before_independent_review(org_repo, card):
     runner.run_once()
     final = runner.store.get(card["id"])
     assert final["state"] == "queued"
-    assert final["rejections"] == ["Change outside card scope: source.txt"]
+    assert "範圍以外的檔案：source.txt" in final["rejections"][0]
     assert len(adapter.requests) == 1
 
 
@@ -1690,6 +1715,28 @@ def test_stop_status_resume_and_chat(org_repo, card, monkeypatch, capsys):
     assert "Reply." in capsys.readouterr().out
 
 
+def test_executors_learn_that_the_runner_commits_for_a_protected_git_directory(org_repo, card):
+    executor = CommitAdapter(passing=True)
+    prompts, run = [], executor.run_headless
+    executor.run_headless = lambda request, **kwargs: (prompts.append(request.prompt), run(request, **kwargs))[1]
+    runner = _runner(org_repo, executor)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert "the Runner commits them" in prompts[0]
+    assert "the Runner commits them" not in task_prompt("", card, read_only=True)
+
+
+def test_missing_role_file_blocks_the_card_without_running_it(org_repo, card):
+    root, _ = org_repo
+    runner, executor = _work_runner(org_repo, lambda cwd, attempt: None)
+    (api.role_package(root, card["role_id"])[0] / "soul.md").unlink()
+    created = runner.store.create_card(card)
+    runner.run_once()
+    final = runner.store.get(created["id"])
+    assert final["state"] == "blocked" and not executor.attempts
+    assert "soul.md" in runner.store.history(created["id"])[-1]["reason"]
+
+
 def test_role_version_prefix_stable_across_cards(org_repo, card):
     root, _ = org_repo
     role_dir, role = api.role_package(root, "backend-dev")
@@ -1713,7 +1760,7 @@ def test_role_version_prefix_stable_across_cards(org_repo, card):
     assert json.dumps(card["title"]) in first_task
     assert "Save this lesson" not in second and "T-0042" not in second
     assert (
-        json.loads(other_task[len(second) :].split("\n\n", 1)[1])["context"] == context
+        json.loads(other_task.partition("and rejections)\n\n")[2])["context"] == context
     )
 
 
@@ -1734,3 +1781,852 @@ def test_executor_handoff_when_provider_or_profile_changes():
     assert executor_handoff(runs, route("claude", "work")) == "latest"
     assert executor_handoff(runs, route("codex", "default")) == "latest"
     assert executor_handoff([], route("claude", "work")) is None
+
+
+class WorkAdapter(FakeAdapter):
+    """An executor that runs work(cwd, attempt), which may return a RunResult."""
+
+    def __init__(self, work):
+        super().__init__([])
+        self.work, self.attempts = work, 0
+
+    def run_headless(self, request, *, tools=None):
+        self.attempts += 1
+        result = self.work(request.cwd, self.attempts)
+        return result or RunResult(0, "OK", usage=Usage(1, 10, 5), model="fixture-model")
+
+
+def _work_runner(org_repo, work, *, max_retries=3, max_concurrency=1, **project):
+    """A Runner with real git and automatic merges, whose checks pass unless given."""
+    adapter = WorkAdapter(work)
+    runner = _runner(org_repo, adapter, max_retries=max_retries, max_concurrency=max_concurrency)
+    current = runner.projects["billing-service"]
+    runner.projects[current.id] = replace(
+        current, **{"auto_merge": True, "test": "", "lint": "", **project}
+    )
+    return runner, adapter
+
+
+def _commit(repo, files, message="Fixture change", *flags):
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text, encoding="utf-8", newline="\n")
+    git(repo, "add", *flags, *files)
+    git(repo, "commit", "-m", message)
+
+
+def _run_until(runner, card_id, state, *, passes=5):
+    for _ in range(passes):
+        runner.run_once()
+        if runner.store.get(card_id)["state"] == state:
+            break
+    current = runner.store.get(card_id)
+    assert current["state"] == state, runner.store.history(card_id)[-1]["reason"]
+    return current
+
+
+def _last_reason(runner, card_id):
+    return runner.store.history(card_id)[-1]["reason"]
+
+
+def test_merge_keeps_ignored_files_and_continues_after_unblocking(org_repo, card):
+    _, target = org_repo
+    _commit(target, {".gitignore": ".env\n"})
+    (target / ".env").write_text("mine", encoding="utf-8")
+    runner, adapter = _work_runner(
+        org_repo, lambda cwd, _: _commit(cwd, {".env": "theirs"}, "Add settings", "--force")
+    )
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    _run_until(runner, card["id"], "blocked", passes=1)
+    assert ".env" in _last_reason(runner, card["id"])
+    assert (target / ".env").read_text(encoding="utf-8") == "mine"
+
+    (target / ".env").rename(target.parent / "env-backup")
+    unblocked = runner.store.unblock_by_human(card["id"], note="Moved it away")
+    assert unblocked["state"] == "in_review"
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / ".env").read_text(encoding="utf-8") == "theirs"
+    assert adapter.attempts == 1
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_directory_with_its_own_repository_is_rejected(org_repo, card, committed):
+    _, target = org_repo
+
+    def work(cwd, attempt):
+        if attempt == 1:
+            nested = cwd / "api"
+            nested.mkdir()
+            git(nested, "init")
+            git(nested, "config", "user.email", "fixture@example.test")
+            git(nested, "config", "user.name", "Fixture")
+            _commit(nested, {"app.py": "work"})
+            if committed:
+                git(cwd, "add", "api")
+                git(cwd, "commit", "-m", "Add api")
+        else:
+            worktree_module.shutil.rmtree(cwd / "api" / ".git", onexc=worktree_module._retry_readonly)
+            if committed:
+                git(cwd, "rm", "--cached", "api")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    runner.run_once()
+    rejected = runner.store.get(card["id"])
+    assert rejected["state"] == "queued" and "刪除 api/.git" in rejected["rejections"][0]
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "api" / "app.py").read_text(encoding="utf-8") == "work"
+
+
+def test_half_created_worktree_is_rebuilt(org_repo, card, monkeypatch):
+    _, target = org_repo
+    _commit(target, {f"file{number}.txt": "keep" for number in range(3)})
+    run_git, interrupted = worktree_module.git, []
+
+    def killed_once(repo, *args, **options):
+        result = run_git(repo, *args, **options)
+        if args[:2] == ("worktree", "add") and not interrupted:
+            path = runner.config.runtime_root / "worktrees" / card["id"]
+            admin = target / ".git" / "worktrees" / card["id"]
+            interrupted.append(path)
+            (admin / "locked").write_text("initializing", encoding="utf-8")
+            (admin / "index").rename(admin / "index.lock")
+            (path / "file2.txt").unlink()
+            raise subprocess.TimeoutExpired(args, 30)
+        return result
+
+    monkeypatch.setattr(worktree_module, "git", killed_once)
+    runner, adapter = _work_runner(
+        org_repo, lambda cwd, _: (cwd / "source.txt").write_text("changed", encoding="utf-8") and None
+    )
+    runner.store.create_card(card)
+    runner.run_once()
+    assert interrupted and adapter.attempts == 0
+    _run_until(runner, card["id"], "done", passes=1)
+    changed = git(target, "show", "--format=", "--name-status", "HEAD").stdout.split()
+    assert changed == ["M", "source.txt"]
+
+
+def test_deleted_worktree_directory_is_created_again(org_repo, card):
+    runner, _ = _work_runner(
+        org_repo, lambda cwd, attempt: _commit(cwd, {"source.txt": f"attempt {attempt}"}),
+        test=_python_command("assert open('source.txt').read() == 'attempt 2'"),
+    )
+    runner.store.create_card(card)
+    runner.run_once()
+    path = runner.config.runtime_root / "worktrees" / card["id"]
+    worktree_module.shutil.rmtree(path, onexc=worktree_module._retry_readonly)
+    _run_until(runner, card["id"], "done", passes=1)
+
+
+def test_unfinished_work_is_committed_before_blocking(org_repo, card):
+    _, target = org_repo
+
+    def work(cwd, _):
+        (cwd / "source.txt").write_text("half done", encoding="utf-8")
+        (cwd / "new 檔.txt").write_text("also", encoding="utf-8")
+        return RunResult(1, stderr="Timed out")
+
+    runner, _ = _work_runner(org_repo, work, max_retries=0)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "blocked", passes=1)
+    assert not (runner.config.runtime_root / "worktrees" / card["id"]).exists()
+    branch = f"org/{card['id']}"
+    assert git(target, "show", f"{branch}:source.txt").stdout == "half done"
+    assert git(target, "show", f"{branch}:new 檔.txt").stdout == "also"
+    assert git(target, "log", "-1", "--format=%s", branch).stdout.startswith("WIP T-0123")
+
+
+def test_worktree_stays_if_its_work_cannot_be_saved(org_repo, card, caplog):
+    def work(cwd, _):
+        git(cwd, "init", "api")
+        (cwd / "api" / "app.py").write_text("work", encoding="utf-8")
+        return RunResult(1, stderr="Timed out")
+
+    runner, _ = _work_runner(org_repo, work, max_retries=0)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "blocked", passes=1)
+    runner.run_once()
+    assert (runner.config.runtime_root / "worktrees" / card["id"] / "api" / "app.py").exists()
+    assert caplog.text.count("Worktree cleanup will be retried") == 1
+
+
+def test_cleanup_does_not_delete_through_links(org_repo, card, tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "keep.txt").write_text("mine", encoding="utf-8")
+
+    def work(cwd, _):
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(shared), str(cwd / "node_modules"))
+        else:
+            (cwd / "node_modules").symlink_to(shared, target_is_directory=True)
+        _commit(cwd, {"source.txt": "changed"})
+
+    _, target = org_repo
+    _commit(target, {".gitignore": "node_modules\n"})
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert not (runner.config.runtime_root / "worktrees" / card["id"]).exists()
+    assert (shared / "keep.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_blocked_result_goes_to_a_person_without_merging(org_repo, card):
+    _, target = org_repo
+    before = git(target, "rev-parse", "HEAD").stdout
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "half done"})
+        runner.store.submit_result(card["id"], runner.store.get(card["id"])["run_id"], {
+            "outcome": "blocked", "summary": "Stopped", "blocked_reason": "缺少測試帳號", "artifacts": [],
+        })
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    blocked = _run_until(runner, card["id"], "blocked", passes=1)
+    assert _last_reason(runner, card["id"]) == "缺少測試帳號" and blocked["retry_count"] == 0
+    assert git(target, "rev-parse", "HEAD").stdout == before and adapter.attempts == 1
+    assert runner.store.unblock(card["id"])["state"] == "queued"
+
+
+def test_unexpected_merge_error_blocks_and_unblocking_only_merges(org_repo, card, monkeypatch):
+    _, target = org_repo
+    runner, adapter = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+    runner.store.create_card(card)
+    with monkeypatch.context() as patch:
+        def failing(*_):
+            raise PermissionError("source.txt is in use")
+
+        patch.setattr("agent_org.runner.dispatch.target_head", failing)
+        _run_until(runner, card["id"], "blocked", passes=1)
+    assert "source.txt is in use" in _last_reason(runner, card["id"])
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+    assert adapter.attempts == 1
+
+
+def test_merge_recovers_if_the_worktree_disappeared(org_repo, card, monkeypatch):
+    _, target = org_repo
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        _commit(target, {"upstream.txt": "new"})
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    with monkeypatch.context() as patch:
+        def killed(worktree, *_):
+            worktree.cleanup()
+            raise sqlite3.OperationalError("The process ended here")
+
+        patch.setattr("agent_org.runner.dispatch.rebase", killed)
+        runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "in_review"
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+    assert adapter.attempts == 1
+
+
+def test_review_that_keeps_failing_is_blocked(org_repo, card, monkeypatch):
+    runner, _ = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+
+    def broken(*_, **__):
+        raise RuntimeError("Unexpected state")
+
+    monkeypatch.setattr(runner, "_automatic_checks", broken)
+    runner.store.create_card(card)
+    for state in ("in_review", "in_review", "blocked"):
+        runner.run_once()
+        assert runner.store.get(card["id"])["state"] == state
+    assert "Unexpected state" in _last_reason(runner, card["id"])
+
+
+def test_result_survives_unwritable_logs(org_repo, card):
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        run_id = runner.store.get(card["id"])["run_id"]
+        (runner.config.runtime_root / "runs" / run_id / "stdout.log").mkdir(parents=True)
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert adapter.attempts == 1
+    assert runner.store.runs_for_card(card["id"])[0]["output_tokens"] == 5
+
+
+def test_runner_error_after_the_executor_counts_as_a_rejection(org_repo, card, monkeypatch):
+    runner, _ = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+    record, failures = runner.store.record_run, iter([ValueError("Unusable token count")])
+
+    def broken_once(*args, **options):
+        if error := next(failures, None):
+            raise error
+        record(*args, **options)
+
+    monkeypatch.setattr(runner.store, "record_run", broken_once)
+    runner.store.create_card(card)
+    runner.run_once()
+    rejected = runner.store.get(card["id"])
+    assert rejected["state"] == "queued" and rejected["retry_count"] == 1
+    assert "Unusable token count" in rejected["rejections"][0]
+
+
+def _run_in_thread(runner, monkeypatch):
+    """Run the real loop. Returns a function that stops it and waits for its end."""
+    monkeypatch.setattr("agent_org.runner.dispatch.POLL_SECONDS", 0.02)
+    shutdown = Event()
+    thread = Thread(target=runner.run, args=(shutdown,), daemon=True)
+    thread.start()
+
+    def stop():
+        shutdown.set()
+        thread.join(10)
+        assert not thread.is_alive()
+
+    return stop
+
+
+def _wait_for(condition, seconds=10):
+    deadline = time() + seconds
+    while not condition():
+        assert time() < deadline
+        Event().wait(0.01)
+
+
+def test_loop_survives_failing_maintenance_and_reads(org_repo, card, monkeypatch, caplog):
+    runner, _ = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+
+    def locked(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(runner.store, "refresh_budget_holds", locked)
+    read, failures = runner._cards, iter([1, 2])
+    monkeypatch.setattr(
+        runner, "_cards", lambda **options: locked() if next(failures, None) else read(**options)
+    )
+    runner.store.create_card(card)
+    stop = _run_in_thread(runner, monkeypatch)
+    try:
+        _wait_for(lambda: runner.store.get(card["id"])["state"] == "done")
+    finally:
+        stop()
+    assert caplog.text.count("Dispatch pass failed") == 1
+
+
+def test_provider_check_that_hangs_holds_up_neither_dispatch_nor_closing(org_repo, card, monkeypatch):
+    runner, _ = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+    runner.router.refresh()
+    release = Event()
+    monkeypatch.setattr(runner.router, "refresh", lambda **_: release.wait(30))
+    monkeypatch.setattr("agent_org.runner.dispatch.SWEEP_SECONDS", 0.1)
+    runner.store.create_card(card)
+    stop = _run_in_thread(runner, monkeypatch)
+    try:
+        _wait_for(lambda: runner.store.get(card["id"])["state"] == "done")
+    finally:
+        stop()
+        release.set()
+
+
+def test_waiting_cards_do_not_hold_up_others(org_repo, card, monkeypatch):
+    release, other = Event(), Event()
+
+    def work(cwd, _):
+        if cwd.name == "T-0009":
+            other.set()
+            _commit(cwd, {"src/new.txt": "work"})
+            return
+        assert release.wait(10)
+        _commit(cwd, {f"docs/{cwd.name}.txt": "work"})
+
+    runner, _ = _work_runner(org_repo, work, max_concurrency=2)
+    process, looked_at = runner._process, []
+    monkeypatch.setattr(runner, "_process", lambda id: looked_at.append(id) or process(id))
+    for id in ("T-0001", "T-0002", "T-0003"):
+        runner.store.create_card({**card, "id": id, "scope": {"paths": ["docs"]}})
+    runner.store.create_card({**card, "id": "T-0009", "scope": {"paths": ["src"]}})
+    stop = _run_in_thread(runner, monkeypatch)
+    try:
+        assert other.wait(10)
+        _wait_for(lambda: runner.store.get("T-0009")["state"] != "claimed")
+        assert looked_at.count("T-0002") <= 2 and looked_at.count("T-0003") <= 2
+    finally:
+        release.set()
+        stop()
+
+
+def test_abandoned_card_restarts_at_once_but_a_running_one_stays(org_repo, card):
+    runner, adapter = _work_runner(
+        org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}), max_concurrency=2
+    )
+    other = runner.store.create_card({**card, "id": "T-0124", "scope": {"paths": ["docs"]}})
+    runner.store.create_card(card)
+    state = runner.router.state
+    for row in (card, other):
+        claim = runner.store.claim(row["id"], lease_seconds=7200)
+        assert state.acquire_paths(
+            card["project"], row["id"], claim["run_id"], row["scope"]["paths"], time() + 7200
+        )
+    with worktree_module.card_lock(runner.config.runtime_root, other["id"]) as locked:
+        assert locked
+        runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done" and adapter.attempts == 1
+    assert runner.store.get(other["id"])["state"] == "claimed"
+    assert state.paths_busy(card["project"], ["docs"])
+
+
+def test_running_card_outlives_its_lease(org_repo, card):
+    def work(cwd, _):
+        # As if the computer had slept for hours.
+        with closing(sqlite3.connect(runner.store.path)) as db, db:
+            db.execute("UPDATE cards SET lease_expires_at = 1 WHERE state = 'claimed'")
+        with closing(sqlite3.connect(runner.router.state.path)) as db, db:
+            db.execute("UPDATE path_locks SET lease_expires_at = 1")
+        with ThreadPoolExecutor() as pool:
+            pool.submit(runner._maintenance).result()
+        assert runner.router.state.paths_busy(card["project"], card["scope"]["paths"])
+        with closing(sqlite3.connect(runner.store.path)) as db, db:
+            db.execute("UPDATE cards SET lease_expires_at = 1 WHERE state = 'claimed'")
+        _commit(cwd, {"source.txt": "changed"})
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert adapter.attempts == 1
+
+
+@pytest.mark.parametrize("how", ["edit", "rebase"])
+def test_conflict_can_be_resolved_on_the_next_attempt(org_repo, card, how):
+    _, target = org_repo
+
+    def work(cwd, attempt):
+        source = cwd / "source.txt"
+        if attempt == 1:
+            _commit(cwd, {"source.txt": "mine\n"})
+            _commit(target, {"source.txt": "upstream\n"})
+            return
+        assert "<<<<<<< " in source.read_text(encoding="utf-8")
+        if how == "edit" and attempt == 3:
+            source.write_text("upstream\nmine\n", encoding="utf-8", newline="\n")
+            _commit(target, {"more.txt": "later change"})
+        elif how == "rebase":
+            git(cwd, "reset", "--hard", "refs/heads/main")
+            _commit(cwd, {"source.txt": "upstream\nmine\n"})
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    finished = _run_until(runner, card["id"], "done")
+    assert "衝突：source.txt" in finished["rejections"][0]
+    if how == "edit":
+        # The second attempt left the markers.
+        assert "衝突標記：source.txt" in finished["rejections"][1]
+    assert adapter.attempts == (3 if how == "edit" else 2)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "upstream\nmine\n"
+
+
+def test_setup_runs_again_on_a_new_base_and_its_output_is_not_merged(org_repo, card):
+    _, target = org_repo
+    _commit(target, {"deps.txt": "a"})
+
+    def work(cwd, _):
+        assert (cwd / "installed.lock").read_text(encoding="utf-8") == "a"
+        _commit(cwd, {"source.txt": "changed"})
+        _commit(target, {"deps.txt": "a b"})
+
+    runner, _ = _work_runner(
+        org_repo, work,
+        setup=_python_command("open('installed.lock', 'w').write(open('deps.txt').read())"),
+        test=_python_command(
+            "assert open('installed.lock').read() == open('deps.txt').read(); "
+            "open('coverage.xml', 'w').write('x')"
+        ),
+    )
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert sorted(git(target, "ls-files").stdout.split()) == ["AGENTS.md", "deps.txt", "source.txt"]
+
+
+def test_check_that_changes_the_cards_own_file_is_rejected(org_repo, card):
+    def work(cwd, attempt):
+        if attempt == 1:
+            (cwd / "source.txt").write_text("changed", encoding="utf-8")
+
+    runner, _ = _work_runner(
+        org_repo, work,
+        lint=_python_command("open('source.txt', 'w').write('formatted')"),
+    )
+    runner.store.create_card(card)
+    runner.run_once()
+    assert "檢查指令改動了這張卡提交的檔案：source.txt" in runner.store.get(card["id"])["rejections"][0]
+    _run_until(runner, card["id"], "done", passes=1)
+
+
+def test_file_outside_scope_can_be_removed_again(org_repo, card):
+    def work(cwd, attempt):
+        if attempt == 1:
+            _commit(cwd, {"source.txt": "changed", "notes.tmp": "oops"})
+        else:
+            git(cwd, "rm", "notes.tmp")
+            git(cwd, "commit", "-m", "Remove notes")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    runner.run_once()
+    assert "notes.tmp" in runner.store.get(card["id"])["rejections"][0]
+    _run_until(runner, card["id"], "done", passes=1)
+
+
+def test_scope_may_contain_directories_named_like_patterns():
+    page = "app/users/[id]/page.tsx"
+    verify_scope([page], [page])
+    verify_scope([page], ["app/users/[id]/**"])
+    with pytest.raises(ValueError, match="範圍以外"):
+        verify_scope(["app/users/[name]/page.tsx"], [page])
+
+
+def test_commits_on_another_branch_are_taken_over(org_repo, card):
+    _, target = org_repo
+
+    def work(cwd, _):
+        git(cwd, "switch", "-c", "feature/x")
+        _commit(cwd, {"source.txt": "changed"})
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+
+
+def test_unrelated_commits_are_rejected_and_the_next_attempt_starts(org_repo, card):
+    def work(cwd, attempt):
+        if attempt == 1:
+            _commit(cwd, {"source.txt": "first"})
+        elif attempt == 2:
+            git(cwd, "checkout", "--detach", "refs/heads/main")
+            _commit(cwd, {"source.txt": "second"})
+        else:
+            assert git(cwd, "symbolic-ref", "--short", "HEAD").stdout.strip() == f"org/{card['id']}"
+            _commit(cwd, {"source.txt": "last"})
+
+    runner, adapter = _work_runner(
+        org_repo, work, test=_python_command("assert open('source.txt').read() == 'last'")
+    )
+    runner.store.create_card(card)
+    finished = _run_until(runner, card["id"], "done")
+    assert "不在卡片分支" in finished["rejections"][1] and adapter.attempts == 3
+
+
+def test_ignored_artifact_is_kept_after_the_worktree_is_gone(org_repo, card):
+    _, target = org_repo
+    _commit(target, {".gitignore": "artifacts/\n"})
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        (cwd / "artifacts").mkdir()
+        (cwd / "artifacts" / "report.md").write_text("findings", encoding="utf-8")
+        runner.store.submit_result(card["id"], runner.store.get(card["id"])["run_id"], {
+            "outcome": "done", "summary": "Finished", "artifacts": ["artifacts/report.md", "../../x"],
+        })
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    run = runner.store.runs_for_card(card["id"])[0]
+    kept = Path(run["artifact_path"]) / "artifacts"
+    assert (kept / "artifacts" / "report.md").read_text(encoding="utf-8") == "findings"
+    assert len([path for path in kept.rglob("*") if path.is_file()]) == 1
+
+
+def test_branch_of_an_earlier_runtime_is_left_alone(org_repo, card):
+    _, target = org_repo
+    old = f"org/{card['id']}"
+    git(target, "switch", "-c", old)
+    _commit(target, {"old.txt": "from another runtime"})
+    git(target, "switch", "main")
+    tip = git(target, "rev-parse", old).stdout
+    seen = []
+
+    def work(cwd, attempt):
+        seen.append(git(cwd, "symbolic-ref", "--short", "HEAD").stdout.strip())
+        _commit(cwd, {"source.txt": f"attempt {attempt}"})
+
+    runner, _ = _work_runner(
+        org_repo, work, test=_python_command("assert open('source.txt').read() == 'attempt 2'")
+    )
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done")
+    assert seen[0] == seen[1] != old and seen[0].startswith(f"{old}-")
+    assert not (target / "old.txt").exists()
+    assert git(target, "for-each-ref", "--format=%(refname:short)", "refs/heads/org").stdout.split() == [old]
+    assert git(target, "rev-parse", old).stdout == tip
+
+
+def test_maintenance_does_not_start_git_for_every_finished_card(org_repo, card, monkeypatch):
+    runner, _ = _work_runner(org_repo, lambda *_: None)
+    for number in range(20):
+        row = runner.store.create_card({**card, "id": f"T-1{number:03}"})
+        run_id = runner.store.claim(row["id"], lease_seconds=60)["run_id"]
+        runner.store.complete(row["id"], run_id)
+        runner.store.record_merge(row["id"], run_id)
+        runner.store.finish_merge(row["id"], run_id, "0" * 40, review_skipped=True)
+    calls = []
+
+    def counted(repo, *args, **options):
+        calls.append(args)
+        return git(repo, *args, **options)
+
+    monkeypatch.setattr(worktree_module, "git", counted)
+    monkeypatch.setattr("agent_org.runner.dispatch.git", counted)
+    runner._maintenance()
+    assert len(calls) == 1
+
+
+def test_review_result_may_be_in_a_code_fence():
+    answer = json.dumps({"results": [{"criterion": 1, "status": "pass", "reason": "Done."}]})
+    assert review_result(f"```json\n{answer}\n```\n", 1)["status"] == "pass"
+    assert review_result(f"Here it is:\n```json\n{answer}\n```", 1)["status"] == "unsure"
+
+
+class _Killed(BaseException):
+    """Ends the Runner at once, like a power failure."""
+
+
+def _killed_at(runner, monkeypatch, target, name):
+    """Run once and end the Runner at the first call of target.name."""
+    def killed(*_, **__):
+        raise _Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, name, killed)
+        with pytest.raises(_Killed):
+            runner.run_once()
+
+
+@pytest.mark.parametrize("when", ["checks", "merge"])
+def test_edits_made_after_a_crash_are_kept(org_repo, card, monkeypatch, when):
+    _, target = org_repo
+    runner, adapter = _work_runner(
+        org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}),
+        test=_python_command("pass"),
+    )
+    runner.store.create_card(card)
+    if when == "checks":
+        _killed_at(runner, monkeypatch, runner, "_check")
+    else:
+        _killed_at(runner, monkeypatch, sys.modules["agent_org.runner.dispatch"], "fast_forward")
+    path = runner.config.runtime_root / "worktrees" / card["id"]
+    (path / "source.txt").write_text("changed by hand", encoding="utf-8")
+    (path / "notes").mkdir()
+    (path / "notes" / "new.txt").write_text("mine", encoding="utf-8")
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+    run = runner.store.runs_for_card(card["id"])[0]
+    kept = runner.config.runtime_root / "runs" / run["run_id"] / "uncommitted" / "1"
+    assert (kept / "source.txt").read_text(encoding="utf-8") == "changed by hand"
+    assert (kept / "notes" / "new.txt").read_text(encoding="utf-8") == "mine"
+    assert adapter.attempts == 1
+
+
+def test_missing_files_that_cannot_be_restored_are_not_deletions(org_repo, card):
+    _, target = org_repo
+    _commit(target, {"docs/guide.txt": "keep"})
+
+    def work(cwd, attempt):
+        _commit(cwd, {"source.txt": f"attempt {attempt}"})
+        return RunResult(1, stderr="Stopped") if attempt == 1 else None
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    runner.run_once()
+    path = runner.config.runtime_root / "worktrees" / card["id"]
+    (target / ".git" / "worktrees" / card["id"] / "index").unlink()
+    worktree_module.shutil.rmtree(path / "docs")
+    (path / "docs").write_text("in the way", encoding="utf-8")
+    for _ in range(2):  # The second attempt must not find a half restored index.
+        _run_until(runner, card["id"], "blocked", passes=1)
+        assert "docs/guide.txt" in _last_reason(runner, card["id"])
+        assert (path / "docs").read_text(encoding="utf-8") == "in the way"
+        runner.store.unblock_by_human(card["id"])
+    assert adapter.attempts == 1
+
+    (path / "docs").unlink()
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "docs" / "guide.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_merge_into_a_branch_that_was_switched_to_meanwhile_is_not_done(org_repo, card, monkeypatch):
+    _, target = org_repo
+    before = git(target, "rev-parse", "HEAD").stdout
+    runner, adapter = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+    runner.store.create_card(card)
+
+    def switched(repo, *args, **options):
+        if "--ff-only" in args:
+            git(repo, "switch", "-c", "mine")
+        return git(repo, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_org.runner.merge.git", switched)
+        _run_until(runner, card["id"], "blocked", passes=1)
+    assert git(target, "rev-parse", "main").stdout == before
+    reason = _last_reason(runner, card["id"])
+    assert "成果進了 mine" in reason
+    undo = reason.partition("執行 git ")[2].partition(" 還原")[0]
+    git(target, *undo.split())
+    assert git(target, "rev-parse", "mine").stdout == before
+
+    git(target, "switch", "main")
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+    assert adapter.attempts == 1
+
+
+@pytest.mark.parametrize("conflict", ["binary", "deleted"])
+def test_conflict_without_markers_has_to_be_decided(org_repo, card, conflict):
+    _, target = org_repo
+    (target / "logo.bin").write_bytes(b"\0base")
+    git(target, "add", "logo.bin")
+    git(target, "commit", "-m", "Add logo")
+
+    def work(cwd, attempt):
+        if attempt == 1:
+            for repo, content in ((cwd, b"\0card"), (target, b"\0main")):
+                (repo / "logo.bin").write_bytes(content)
+                if repo == target and conflict == "deleted":
+                    (repo / "logo.bin").unlink()
+                git(repo, "commit", "-am", "Change logo")
+        elif attempt == 4:
+            # Writing the same content again also decides, without running git.
+            (cwd / "logo.bin").write_bytes((cwd / "logo.bin").read_bytes())
+
+    runner, adapter = _work_runner(org_repo, work, max_retries=1)
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    for expected in ("queued", "blocked", "blocked"):
+        # Blocking must not commit the open conflict, or the next attempt would pass.
+        runner.run_once()
+        current = runner.store.get(card["id"])
+        assert current["state"] == expected
+        if expected == "blocked":
+            assert "還沒有決定要用哪個版本：logo.bin" in _last_reason(runner, card["id"])
+            runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "logo.bin").read_bytes() == b"\0card" and adapter.attempts == 4
+
+
+def test_undecided_conflict_of_a_merge_by_the_executor_is_rejected(org_repo, card):
+    _, target = org_repo
+    (target / "logo.bin").write_bytes(b"\0base")
+    git(target, "add", "logo.bin")
+    git(target, "commit", "-m", "Add logo")
+
+    def work(cwd, attempt):
+        if attempt == 1:
+            for repo, content in ((cwd, b"\0card"), (target, b"\0main")):
+                (repo / "logo.bin").write_bytes(content)
+                git(repo, "commit", "-am", "Change logo")
+            git(cwd, "merge", "main", check=False)
+        else:
+            git(cwd, "add", "logo.bin")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    finished = _run_until(runner, card["id"], "done", passes=2)
+    assert len(finished["rejections"]) == 1 and "logo.bin" in finished["rejections"][0]
+
+
+def test_recorded_result_is_used_after_a_crash(org_repo, card, monkeypatch):
+    _, target = org_repo
+    runner, adapter = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"source.txt": "changed"}))
+    runner.store.create_card(card)
+    _killed_at(runner, monkeypatch, runner.store, "complete")
+    assert runner.store.get(card["id"])["state"] == "claimed"
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "source.txt").read_text(encoding="utf-8") == "changed"
+    assert adapter.attempts == 1
+
+
+def test_ignored_artifact_is_checked_again_after_unblocking_the_merge(org_repo, card):
+    root, target = org_repo
+    _commit(target, {".gitignore": "out/\n", "report.schema.json": '{"required": ["count"]}'})
+    _role_verification(root, {"checks": [{"schema": "report.schema.json"}]})
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        (cwd / "out").mkdir()
+        (cwd / "out" / "report.json").write_text('{"count": 1}', encoding="utf-8")
+        runner.store.submit_result(card["id"], runner.store.get(card["id"])["run_id"], {
+            "outcome": "done", "summary": "Finished", "artifacts": ["out/report.json"],
+        })
+        (target / "unsaved.txt").write_text("mine", encoding="utf-8")
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "blocked", passes=1)
+    assert "unsaved.txt" in _last_reason(runner, card["id"])
+    (target / "unsaved.txt").unlink()
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert adapter.attempts == 1
+
+
+def test_changed_setup_output_is_not_discarded(org_repo):
+    runner, _ = _work_runner(org_repo, None)
+    worktree = Worktree.for_card(
+        runner.projects["billing-service"], runner.config.runtime_root, "T-1"
+    )
+    worktree.prepare()
+    with worktree.generating():
+        for name in ("settings.txt", "cache.txt", "source.txt"):
+            (worktree.path / name).write_text("generated", encoding="utf-8")
+    (worktree.path / "settings.txt").write_text("edited", encoding="utf-8")
+    worktree.discard_generated()
+    assert (worktree.path / "settings.txt").read_text(encoding="utf-8") == "edited"
+    assert not (worktree.path / "cache.txt").exists()
+    assert (worktree.path / "source.txt").read_text(encoding="utf-8") == "original\n"
+    assert list(worktree.pending()) == ["settings.txt"]
+
+
+def test_foreign_directory_in_the_place_of_the_worktree_blocks(org_repo, card):
+    runner, adapter = _work_runner(org_repo, lambda cwd, _: None)
+    path = runner.config.runtime_root / "worktrees" / card["id"]
+    path.mkdir(parents=True)
+    git(path, "init")
+    (path / "mine.txt").write_text("mine", encoding="utf-8")
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "blocked", passes=1)
+    assert f"worktrees/{card['id']}" in _last_reason(runner, card["id"])
+    assert (path / "mine.txt").exists() and adapter.attempts == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends the command together with the Runner")
+def test_command_that_outlives_the_runner_keeps_the_card_lock(tmp_path):
+    held = (
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "from agent_org.adapters import _process\n"
+        "from agent_org.runner.worktree import card_lock\n"
+        "with card_lock(Path(sys.argv[1]), 'T-1', for_commands=True):\n"
+        "    subprocess.Popen([sys.executable, '-c', 'input()'], stdin=0, start_new_session=True,\n"
+        "                     pass_fds=_process.HELD_LOCKS.get())\n"
+        "    print('ready', flush=True)\n"
+        "    os._exit(1)\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", held, str(tmp_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as runner:
+        assert runner.stdout.readline() == "ready\n"
+        with worktree_module.card_lock(tmp_path, "T-1") as locked:
+            assert not locked
+
+        def released():
+            with worktree_module.card_lock(tmp_path, "T-1") as locked:
+                return locked
+
+        runner.stdin.close()
+        _wait_for(released)

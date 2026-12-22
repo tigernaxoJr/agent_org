@@ -1,17 +1,16 @@
 import json
+import os
 import shutil
 from pathlib import Path
 
-import anyio
 import pytest
 import yaml
-from mcp.server.fastmcp.exceptions import ToolError
 
 from agent_org.api.actions import ActionError, Actions
 from agent_org.board import Board
 from agent_org.config import read_yaml
 from agent_org.mcp_server import create_server
-from agent_org.roles_admin import propose_role, role_registry_lock
+from agent_org.roles_admin import atomic_write, propose_role, role_registry_lock
 from agent_org.validation import validate_files
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,9 +44,9 @@ def snapshot(root):
 def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
     root, store = org
     server = create_server(store, root, "orchestrator", "chat")
-    tools = {tool.name for tool in anyio.run(server.list_tools)}
+    tools = server.tools
     assert "propose_role" in tools
-    anyio.run(server.call_tool, "propose_role", {"spec": spec})
+    server.call("propose_role", {"spec": spec})
     directory = root / "roles" / "billing-review"
     draft = read_yaml(directory / "role.yaml")
     assert draft["status"] == "draft"
@@ -114,9 +113,9 @@ def test_non_orchestrator_cannot_call_propose_role_even_if_allowed(org, spec):
     assert propose(org, spec)["ok"]
     Actions(store, root).approve_role("billing-review")
     server = create_server(store, root, "billing-review", "run")
-    assert "propose_role" not in {tool.name for tool in anyio.run(server.list_tools)}
-    with pytest.raises(ToolError, match="Unknown tool"):
-        anyio.run(server.call_tool, "propose_role", {"spec": spec})
+    assert "propose_role" not in server.tools
+    with pytest.raises((PermissionError, ValueError), match="Unknown tool"):
+        server.call("propose_role", {"spec": spec})
     with pytest.raises(PermissionError):
         propose(org, spec, who="billing-review")
 
@@ -128,7 +127,7 @@ def test_orchestrator_needs_allowlist_permission(org):
     role["tools"]["deny"].append("propose_role")
     path.write_text(yaml.safe_dump(role), encoding="utf-8")
     server = create_server(store, root, "orchestrator", "chat")
-    assert "propose_role" not in {tool.name for tool in anyio.run(server.list_tools)}
+    assert "propose_role" not in server.tools
 
 
 def test_approval_and_proposals_contend_for_same_lock(org, spec):
@@ -154,3 +153,27 @@ def test_publish_rolls_back_when_audit_fails(org, spec, monkeypatch):
     assert not propose(org, spec)["ok"]
     assert snapshot(root) == before
     assert not (root / "roles/billing-review").exists()
+
+
+def test_atomic_write_waits_for_a_reader(tmp_path, monkeypatch):
+    target, attempts, replace = tmp_path / "projects.yaml", [], os.replace
+    target.write_text("old", encoding="utf-8")
+
+    def busy(source, destination):
+        attempts.append(source)
+        if len(attempts) < 3:
+            raise PermissionError(5, "Access is denied")
+        replace(source, destination)
+
+    monkeypatch.setattr("agent_org.roles_admin.sleep", lambda seconds: None)
+    monkeypatch.setattr("agent_org.roles_admin.os.replace", busy)
+    atomic_write(target, "new")
+    assert target.read_text(encoding="utf-8") == "new"
+
+    def locked(source, destination):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr("agent_org.roles_admin.os.replace", locked)
+    with pytest.raises(PermissionError):
+        atomic_write(target, "newer")
+    assert [path.name for path in tmp_path.iterdir()] == ["projects.yaml"]

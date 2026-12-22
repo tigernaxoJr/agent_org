@@ -1,25 +1,40 @@
+import getpass
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
 from pathlib import Path
+from queue import Queue
 from threading import Event, Thread
-from time import sleep
+from time import sleep, time
 from typing import ClassVar
 
 import pytest
 import yaml
 
-from agent_org.adapters.base import Capability, RunResult, Usage
+from agent_org.adapters._process import ENDS_WITH_PARENT
+from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
-from agent_org.board import Board
-from agent_org.cli import main
+from agent_org.api import actions as actions_module
+from agent_org.board import Board, RunLog
+from agent_org.cli import _drain, main
 from agent_org.config import load_config
+from agent_org.runner.chat import Chat
 from agent_org.runner.worktree import git
-from agent_org.state import RuntimeState
+from agent_org.runtime_admin import (
+    DELETE_MARKER,
+    RuntimeOperation,
+    RuntimeRefused,
+    runtime_lock,
+)
+from agent_org.state import RuntimeState, SessionKey
 from agent_org.ui import server
 from agent_org.validation import validate_files
 
@@ -265,7 +280,7 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
                 request.on_text("First ")
                 request.on_text("reply")
                 run_id = request.mcp_cmd[request.mcp_cmd.index("--run-id") + 1]
-                org.store.create_card({**card, "id": "T-9876"}, interactive_run=run_id)
+                org.store.create_card({**card, "id": "T-9876"}, run_id=run_id)
             elif position == 4:
                 entered.set()
                 for _ in range(100):
@@ -361,7 +376,108 @@ def test_org_start_stops_dispatch_before_closing_ui(org, monkeypatch):
     monkeypatch.setattr("agent_org.cli.Runner", Runner)
     monkeypatch.setattr("agent_org.cli.webbrowser.open", open_browser)
     assert main(["start", "--root", str(org.root), "--port", "0"]) == 130
-    assert org.store.is_stopped() and len(addresses) == 1
+    # Closing with Ctrl+C must not leave dispatch switched off for the next start.
+    assert not org.store.is_stopped() and len(addresses) == 1
+
+
+def test_runtime_management_reopens_ui_after_dispatch_drains(org, card, monkeypatch):
+    servers = Queue()
+    started = []
+    draining = Event()
+    release = Event()
+    config = org.root / "runner" / "config.yaml"
+    original = org.store.path.parent
+    fresh = original.with_name("fresh-runtime")
+
+    class Runner:
+        def __init__(self, root, path, config, registry):
+            self.runtime = config.runtime_root
+
+        def run(self, shutdown):
+            shutdown.wait()
+            if self.runtime == original and not release.is_set():
+                draining.set()
+                assert release.wait(10)
+
+    def serve(*args, **kwargs):
+        http = server(*args, **kwargs)
+        started.append(http)
+        servers.put(http)
+        return http
+
+    monkeypatch.setattr("agent_org.cli.Runner", Runner)
+    monkeypatch.setattr("agent_org.cli.ui_server", serve)
+    results = []
+    thread = Thread(target=lambda: results.append(main([
+        "start", "--root", str(org.root), "--port", "0", "--no-browser",
+    ])), daemon=True)
+    thread.start()
+
+    @contextmanager
+    def next_ui(port=None):
+        http = servers.get(timeout=10)
+        if port is not None:
+            assert http.server_port == port
+        conn = HTTPConnection("127.0.0.1", http.server_port, timeout=10)
+        try:
+            yield Client(conn)
+        finally:
+            conn.close()
+
+    try:
+        with next_ui() as client:
+            port = client.conn.port
+            token = client.token()
+            initial = client.get("/settings")[1]["runtime"]
+            assert initial["available"] and Path(initial["current"]) == original
+            payload = {"action": "create", "path": str(fresh)}
+            assert client.post("/settings/runtime", payload, token="invalid")[0] == 403
+            code, created, _ = client.post("/settings/runtime", payload, token=token)
+            assert code == 202 and draining.wait(5)
+            assert not fresh.exists() and load_config(config).runtime_root == original
+            assert client.post("/settings/review", {"enabled": True}, token=token)[0] == 409
+            release.set()
+
+        with next_ui(port) as client:
+            settings = client.get("/settings")[1]["runtime"]
+            assert Path(settings["current"]) == fresh
+            assert settings["result"] == {"id": created["operation"], "ok": True, "action": "create"}
+            assert Board.from_config(load_config(config)).get(card["id"]) is None
+            assert org.store.get(card["id"]) is not None
+            assert client.post("/settings/runtime", {"action": "switch", "path": str(original)})[0] == 202
+
+        payload = {"action": "delete", "path": str(original)}
+        confirmed = {**payload, "confirm": str(original)}
+        with ExitStack() as external_process:
+            with next_ui(port) as client:
+                assert Board.from_config(load_config(config)).get(card["id"]) is not None
+                external_process.enter_context(runtime_lock(original))
+                assert client.post("/settings/runtime", payload)[0] == 400
+                assert client.post("/settings/runtime", confirmed)[0] == 202
+            with next_ui(port) as client:
+                settings = client.get("/settings")[1]["runtime"]
+                assert not settings["result"]["ok"]
+                assert Path(settings["current"]) == original and original.exists()
+
+        with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+            assert Client(conn).post("/settings/runtime", confirmed)[0] == 202
+
+        with next_ui(port) as client:
+            settings = client.get("/settings")[1]["runtime"]
+            assert settings["result"]["ok"]
+            assert settings["result"]["action"] == "delete"
+            assert not original.exists() and fresh.is_dir()
+            assert Path(settings["current"]) == load_config(config).runtime_root
+            assert Board.from_config(load_config(config)).get(card["id"]) is None
+    finally:
+        release.set()
+        for _ in range(10):
+            for http in started[:]:
+                http.shutdown()
+            thread.join(timeout=0.25)
+            if not thread.is_alive():
+                break
+    assert results == [0]
 
 
 def audit(org: Org) -> list[dict[str, object]]:
@@ -488,7 +604,8 @@ def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
         status, body, _ = client.post(path, {
             "allowed_cli": ["claude", "codex", "agy"], "preferred_cli": "claude",
             "fallback_cli": "codex", "model_tier": "low",
-            "models": {"codex": {"model": "custom/model", "effort": "high"}, "claude": {"effort": "high"}},
+            "models": {"codex": {"model": "custom/model", "effort": "high"}, "claude": {"effort": "high"},
+                       "agy": {"effort": "high"}},  # agy takes no effort.
         })
         assert status == 200
         assert body["routing"]["model_tier"] == "low"
@@ -504,16 +621,16 @@ def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
         roles = {entry["id"]: entry for entry in client.get("/roles")[1]}
         assert roles["reviewer"]["resolved"] == {
             "codex": {"model": "custom/model", "effort": "high", "source": "override"},
-            "claude": {"model": "haiku", "effort": None, "source": "tier"},
+            "claude": {"model": "haiku", "effort": "high", "source": "override"},
             "agy": {"model": None, "effort": None, "source": "tier"},
         }
-        assert roles["reviewer"]["supports_effort"] == {"codex": True, "claude": False, "agy": False}
+        assert roles["reviewer"]["supports_effort"] == {"codex": True, "claude": True, "agy": False}
         assert client.get("/roles/defaults")[1]["codex"]["tiers"]["low"]["model"] == "tier-low"
         assert client.post(path, {"models": {"codex": {"model": ""}}})[1]["routing"]["models"]["codex"] == {
             "effort": "high",
         }
         assert client.post(path, {"models": {"codex": {"effort": ""}}})[1]["routing"]["models"] == {
-            "claude": {"effort": "high"},
+            "claude": {"effort": "high"}, "agy": {"effort": "high"},
         }
         assert client.post("/roles/orchestrator/routing", {"model_tier": "high"})[0] == 200
     assert validate_files(org.root, []) == []
@@ -601,6 +718,61 @@ def test_unblock_requeues_with_note_and_keeps_retry_count(org, card):
     entry = audit(org)[0]
     assert entry["target"] == f"card:{card['id']}"
     assert entry["detail"]["note"].startswith("補上測試資料")
+
+
+def test_blocked_reason_is_shown_without_private_paths(org, card):
+    org.store.block(card["id"], reason="缺少 C:\\Users\\someone\\key.pem，請補上")
+    with running(org) as client:
+        _, history = client.get(f"/card_history/{card['id']}")
+        assert history["card"]["blocked_reason"] == "缺少 [redacted]，請補上"
+        assert history["transitions"][-1]["reason"] == "缺少 [redacted]，請補上"
+        client.post(f"/cards/{card['id']}/unblock")
+        assert client.get(f"/card_history/{card['id']}")[1]["card"]["blocked_reason"] is None
+
+
+def test_person_finishes_a_request_card(org, card):
+    org.store.create_card({**card, "id": "ask", "kind": "human_action"})
+    with running(org) as client:
+        assert client.post("/cards/ask/resolve")[:2] == (200, {"ok": True, "card": "ask", "state": "done"})
+        assert client.post("/cards/ask/resolve")[0] == 409
+        assert client.post(f"/cards/{card['id']}/resolve")[0] == 409  # Only checks finish a task.
+        assert client.post("/cards/nope/resolve")[0] == 404
+    assert [(row["action"], row["target"]) for row in audit(org)] == [("resolve", "card:ask")]
+
+
+def test_unchanged_board_views_answer_without_a_body(org, card):
+    lane = f"human:{getpass.getuser()}"
+    paths = ("/board", "/board?done=all", f"/card_history/{card['id']}", "/chat", "/chat?limit=1")
+
+    def read(client, path, etag=""):
+        client.conn.request("GET", f"/api{path}", headers={"If-None-Match": etag})
+        response = client.conn.getresponse()
+        return response.status, response.getheader("ETag"), response.read()
+
+    with running(org) as client:
+        for path in paths:
+            status, etag, body = read(client, path)
+            assert (status, bool(body)) == (200, True)
+            assert read(client, path, etag) == (304, etag, b"")
+        turn, run_id = org.store.begin_chat(lane, "hello")
+        for path in paths:
+            assert read(client, path, etag)[0] == 200
+        org.store.finish_chat(lane, turn, run_id, "ok", "hi", RunLog(), None)
+        assert read(client, "/settings")[1] is None
+
+
+def test_running_turn_is_never_reported_as_unchanged(org):
+    lane = f"human:{getpass.getuser()}"
+    with running(org) as client:
+        org.store.begin_chat(lane, "hello")
+        chat = Chat(org.store, org.root, org.root / "runner" / "config.yaml", AdapterRegistry())
+        with chat._lock() as locked:
+            assert locked
+            client.conn.request("GET", "/api/chat")
+            response = client.conn.getresponse()
+            assert json.loads(response.read())["busy"] and response.getheader("ETag") is None
+        # Nobody holds the turn any more, so reading ends it.
+        assert not client.get("/chat")[1]["busy"]
 
 
 def test_unblock_without_note_and_retry_count_is_kept(org, card, lesson):
@@ -800,6 +972,176 @@ def test_chat_without_mcp_registers_project_from_outbox(org, tmp_path):
         assert [project["id"] for project in client.get("/projects")[1]] == ["home-prism"]
 
 
+class ChatAgent(FakeAdapter):
+    """Replies with whatever ``answer`` returns for each request."""
+
+    provider = "codex"
+    capabilities = FakeAdapter.capabilities | {
+        Capability.AUTH_STATUS, Capability.HEADLESS_TEXT_STREAM, Capability.RESUME,
+    }
+
+    def __init__(self, answer):
+        super().__init__([])
+        self.answer = answer
+        self.probes = 0
+        self.seen = []
+
+    def version(self, *, config_dir=None):
+        self.probes += 1
+        return "codex 1.2.3"
+
+    def run_headless(self, request, *, tools=None):
+        self.seen.append(request)
+        return self.answer(request)
+
+
+@contextmanager
+def chatting(org, agent):
+    root = org.root
+    (root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
+    (root / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex:\n"
+        "    tiers: {medium: {model: requested-model}}\n",
+        encoding="utf-8",
+    )
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register("codex", lambda: agent)
+    with running(org, registry) as client:
+        yield client
+
+
+def test_chat_continues_after_its_server_was_killed(org):
+    agent = ChatAgent(lambda request: RunResult(0, message="reply", session_id="s1"))
+    with chatting(org, agent) as client:
+        turn = client.post("/chat", {"text": "hello"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
+        state = RuntimeState(org.store.path.parent)
+        [key] = [
+            SessionKey(*json.loads(row["session_key"]))
+            for row in org.store.chat_rows(f"human:{getpass.getuser()}") if row["session_key"]
+        ]
+        assert state.acquire(key, "killed", time() + 1800).session_id == "s1"
+        turn = client.post("/chat", {"text": "again"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
+    assert agent.probes == 1  # The second message reuses the probe of the first.
+    assert agent.seen[1].session_id == ("s1" if ENDS_WITH_PARENT else None)
+
+
+def test_unfinished_replies_keep_their_text_and_reason(org):
+    def answer(request):
+        if len(agent.seen) == 1:
+            request.on_text("Half an ans")
+            entered.set()
+            while not request.cancelled():
+                sleep(0.01)
+            return RunResult(130)
+        if len(agent.seen) == 2:
+            request.on_text("Before the ")
+            return RunResult(1, error=RunError.QUOTA)
+        return RunResult(0)
+
+    entered = Event()
+    agent = ChatAgent(answer)
+    with chatting(org, agent) as client:
+        turn = client.post("/chat", {"text": "stop me"})[1]["turn"]
+        assert entered.wait(5) and client.post("/chat/stop")[0] == 200
+        assert client.events(turn)[-1] == ("done", {"status": "stopped"})
+        # A viewer that comes later sees the same text.
+        assert ("delta", {"text": "Half an ans"}) in client.events(turn)
+        failed = client.post("/chat", {"text": "fail"})[1]["turn"]
+        events = client.events(failed)
+        assert "額度用完" in dict(events)["error"]["message"]
+        messages = client.get("/chat")[1]["messages"]
+        RuntimeState(org.store.path.parent).quota("codex", "default", (Quota("run-limit", 1),), source="t", low_at=0.2)
+        empty = client.post("/chat", {"text": "say nothing"})[1]["turn"]
+        assert "沒有回覆任何內容" in dict(client.events(empty))["error"]["message"]
+    assert [(row["text"], row.get("partial")) for row in messages] == [
+        ("stop me", None), ("Half an ans", True), ("fail", None), ("Before the ", True),
+    ]
+    assert "error" not in messages[0] and "額度用完" in messages[2]["error"]
+    # Unfinished rounds do not become context for the next session.
+    assert "Half an ans" not in agent.seen[2].prompt
+
+
+def test_chat_without_a_usable_service_says_why(org):
+    agent = ChatAgent(None)
+    agent.manifest = {"verified_with": "codex 0.9.0"}
+    with chatting(org, agent) as client:
+        turn = client.post("/chat", {"text": "hello", "provider": "codex"})[1]["turn"]
+        message = dict(client.events(turn))["error"]["message"]
+    assert "codex" in message and "1.2.3" in message and "0.9.0" in message
+    assert not agent.seen
+
+
+def test_chat_reply_survives_a_failing_file_channel(org):
+    def answer(request):
+        outbox = request.cwd / ".org-outbox"
+        outbox.mkdir()
+        (outbox / "a.json").write_text("{", encoding="utf-8")
+        return RunResult(0, message="Here is the plan.", session_id="s1")
+
+    agent = ChatAgent(answer)
+    agent.capabilities -= {Capability.MCP_STDIO}
+    with chatting(org, agent) as client:
+        turn = client.post("/chat", {"text": "plan"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
+        reply = client.get("/chat")[1]["messages"][-1]
+    assert reply["text"].startswith("Here is the plan.\n\n系統處理結果：\n- 檔案 a.json")
+    assert "partial" not in reply
+
+
+def test_chat_history_pages_by_round_without_reading_everything(org, monkeypatch):
+    agent = ChatAgent(lambda request: RunResult(0, message="reply", session_id="s1"))
+    lane = f"human:{getpass.getuser()}"
+    for number in range(40):
+        turn, run_id = org.store.begin_chat(lane, f"question {number}")
+        org.store.finish_chat(lane, turn, run_id, "ok", f"answer {number}", RunLog(), None)
+    sizes = []
+    read = Board.chat_rows
+
+    def chat_rows(self, *args, **kwargs):
+        rows = read(self, *args, **kwargs)
+        sizes.append(len(rows))
+        return rows
+
+    with chatting(org, agent) as client:
+        chat = Chat(org.store, org.root, org.root / "runner" / "config.yaml", AdapterRegistry())
+        page = chat.history(limit=2)
+        assert [row["text"] for row in page["messages"]] == ["question 38", "answer 38", "question 39", "answer 39"]
+        assert page["earlier"] and not page["busy"]
+        everything = chat.history()
+        assert len(everything["messages"]) == 80 and not everything["earlier"]
+        assert not chat.history(limit=40)["earlier"]
+        after = everything["messages"][-1]["turn"]
+        assert chat.history(after)["messages"] == [] and chat.history(after)["provider"] == page["provider"]
+        monkeypatch.setattr(Board, "chat_rows", chat_rows)
+        assert client.get("/onboarding")[1]["steps"][2]["done"]
+        turn = client.post("/chat", {"text": "next"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
+    assert max(sizes) <= 41
+
+
+def test_quiet_chat_stream_sends_pings(org, monkeypatch):
+    monkeypatch.setattr("agent_org.runner.chat._PING_SECONDS", 0.3)
+    release = Event()
+
+    def answer(request):
+        assert release.wait(8)
+        return RunResult(0, message="reply", session_id="s1")
+
+    with chatting(org, ChatAgent(answer)) as client:
+        turn = client.post("/chat", {"text": "take your time"})[1]["turn"]
+        client.conn.request("GET", f"/api/chat/stream?turn={turn}")
+        response = client.conn.getresponse()
+        text = b""
+        while b"ping" not in text:
+            text += response.readline()
+        release.set()
+        assert b"event: done" in response.read()
+
+
 def test_role_routing_accepts_cli_specific_effort(org):
     with running(org) as client:
         status, body, _ = client.post(
@@ -807,3 +1149,299 @@ def test_role_routing_accepts_cli_specific_effort(org):
         )
     assert status == 200
     assert body["routing"]["models"] == {"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}
+
+
+def commit_repo(path: Path) -> Path:
+    path.mkdir()
+    git(path, "init", "-b", "main")
+    git(path, "-c", "user.name=Tests", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "initial")
+    return path
+
+
+def operation(org: Org, action: str, path: Path) -> RuntimeOperation:
+    return RuntimeOperation(
+        org.root.resolve(), (org.root / "runner" / "config.yaml").resolve(),
+        load_config(org.root / "runner" / "config.yaml").runtime_root, action, path,
+    )
+
+
+def operate(org: Org, monkeypatch, *steps: tuple[str, Path]) -> list[dict[str, object]]:
+    """Run ``org ui`` through these runtime operations and return what each page would show."""
+    pages, waiting = [], list(steps)
+
+    def session(root, config_path, config, store, registry, runtime, port, **options):
+        pages.append({"store": store, "previous": runtime.previous, "result": runtime.result})
+        if waiting:
+            runtime.pending = ("id", operation(org, *waiting.pop(0)))
+        return port
+
+    monkeypatch.setattr("agent_org.cli._ui_session", session)
+    assert main(["ui", "--root", str(org.root), "--port", "0"]) == 0
+    return pages[1:]
+
+
+def test_deleting_a_runtime_keeps_what_its_worktrees_link_to(org, tmp_path):
+    project = commit_repo(tmp_path / "product")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "keep.txt").write_text("keep", encoding="utf-8")
+    worktree = org.store.path.parent / "worktrees" / "T-1"
+    git(project, "worktree", "add", str(worktree), "-b", "org/T-1")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(shared), str(worktree / "node_modules"))
+    else:
+        (worktree / "node_modules").symlink_to(shared)
+    # The user's own worktree is away for now, for example on a removable drive.
+    away = tmp_path / "away"
+    git(project, "worktree", "add", str(away), "-b", "mine")
+    away.rename(tmp_path / "unplugged")
+    operation(org, "delete", org.store.path.parent).apply()
+    (tmp_path / "unplugged").rename(away)
+    assert git(away, "status", "--short").returncode == 0
+    assert (shared / "keep.txt").is_file()
+    assert not org.store.path.parent.exists()
+    assert "T-1" not in git(project, "worktree", "list").stdout
+
+
+def test_runtime_lock_is_shared_by_processes_with_another_temp_directory(org, tmp_path):
+    runtime = org.store.path.parent
+    script = (
+        "import sys; from pathlib import Path; from agent_org.runtime_admin import RuntimeBusy, runtime_lock\n"
+        "try:\n    with runtime_lock(Path(sys.argv[1]), exclusive=True): print('taken')\n"
+        "except RuntimeBusy: print('busy')"
+    )
+    env = {**os.environ, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(tmp_path))}
+    with runtime_lock(runtime):
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(runtime)], env=env, capture_output=True, text=True, check=True,
+        )
+    assert result.stdout.strip() == "busy"
+    with runtime_lock(runtime, exclusive=True):
+        pass
+
+
+def test_runtime_lock_explains_a_directory_it_cannot_write(tmp_path):
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeRefused, match="鎖定檔"), runtime_lock(tmp_path / "file" / "runtime"):
+        pass
+
+
+def test_runtime_deletion_refuses_content_it_did_not_create(org, tmp_path):
+    runtime = org.store.path.parent
+    for index in range(6):
+        (runtime / f"photo-{index}.jpg").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeRefused, match="photo-0.jpg、.*photo-4.jpg 等 6 個項目"):
+        operation(org, "delete", runtime).apply()
+    assert org.store.path.is_file() and (runtime / "photo-5.jpg").is_file()
+
+    # The configured runtime moves away first, so only the nesting is left to refuse.
+    operation(org, "create", tmp_path / "fresh").apply()
+    with pytest.raises(RuntimeRefused, match="另一個 runtime 裡面"):
+        operation(org, "create", runtime / "nested").target()
+
+
+def test_runtime_deletion_refuses_copies_of_its_databases(org):
+    copy = org.store.path.with_name("board.db.before-upgrade")
+    copy.write_bytes(org.store.path.read_bytes())
+    with pytest.raises(RuntimeRefused, match="board.db.before-upgrade"):
+        operation(org, "delete", copy.parent).apply()
+    assert copy.is_file() and org.store.path.is_file()
+
+
+def test_partly_deleted_worktree_is_finished_by_the_next_try(org, tmp_path, monkeypatch):
+    project = commit_repo(tmp_path / "product")
+    worktree = org.store.path.parent / "worktrees" / "T-1"
+    git(project, "worktree", "add", str(worktree), "-b", "org/T-1")
+    (worktree / "folder").mkdir()
+    remove = shutil.rmtree
+
+    def busy(path, **kwargs):
+        if Path(path).name == "folder":
+            raise PermissionError("in use")
+        remove(path, **kwargs)
+
+    runtime = org.store.path.parent
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_org.runtime_admin.shutil.rmtree", busy)
+        with pytest.raises(PermissionError):
+            operation(org, "delete", runtime).apply()
+    assert "T-1" in git(project, "worktree", "list").stdout
+    operation(org, "delete", runtime).apply()
+    assert not runtime.exists() and "T-1" not in git(project, "worktree", "list").stdout
+
+
+def test_runtime_with_a_missing_project_can_be_deleted(org, tmp_path):
+    project = commit_repo(tmp_path / "product")
+    git(project, "worktree", "add", str(org.store.path.parent / "worktrees" / "T-1"), "-b", "org/T-1")
+    project.rename(tmp_path / "moved")
+    operation(org, "delete", org.store.path.parent).apply()
+    assert not org.store.path.parent.exists()
+
+
+def test_failed_deletion_keeps_the_old_runtime_selectable(org, monkeypatch):
+    original = org.store.path.parent
+
+    def fail(*args):
+        (original / DELETE_MARKER).touch()
+        raise PermissionError("in use")
+
+    monkeypatch.setattr("agent_org.runtime_admin.delete_runtime", fail)
+    [page] = operate(org, monkeypatch, ("delete", original))
+    assert page["store"].path.parent != original
+    assert page["previous"] == original
+    assert not page["result"]["ok"]
+    assert "已改用新的空白 runtime" in page["result"]["error"] and "正被其他程式使用" in page["result"]["error"]
+
+
+def test_switching_to_a_broken_runtime_keeps_the_current_one(org, tmp_path, monkeypatch):
+    broken = tmp_path / "broken"
+    Board(broken / "board.db")
+    (broken / "state.db").write_text("not a database at all", encoding="utf-8")
+    [page] = operate(org, monkeypatch, ("switch", broken))
+    assert page["store"].path == org.store.path
+    assert not page["result"]["ok"] and "資料庫打不開" in page["result"]["error"]
+
+
+def test_new_runtime_keeps_the_review_setting(org, tmp_path, monkeypatch):
+    org.store.set_review_enabled(True)
+    other = Board(tmp_path / "other" / "board.db")
+    pages = operate(org, monkeypatch, ("create", tmp_path / "fresh"), ("switch", other.path.parent))
+    assert [page["result"]["ok"] for page in pages] == [True, True]
+    assert pages[0]["store"].review_enabled()
+    assert not pages[1]["store"].review_enabled(), "an existing runtime keeps its own setting"
+
+
+def test_half_deleted_runtime_is_not_opened(org, capsys):
+    (org.store.path.parent / DELETE_MARKER).touch()
+    assert main(["status", "--root", str(org.root)]) == 1
+    assert "沒有刪除完成" in capsys.readouterr().err
+
+
+def test_runtime_refusals_name_the_reason(org, tmp_path):
+    project = commit_repo(tmp_path / "product")
+    (org.root / "runner" / "projects.yaml").write_text(
+        json.dumps({"projects": [{"id": "product", "repo": str(project), "default_branch": "main"}]}),
+        encoding="utf-8",
+    )
+    runtime = actions_module.RuntimeControl()
+    actions = actions_module.Actions(org.store, org.root, runtime=runtime)
+    current = org.store.path.parent
+    for action, path, reason in (
+        ("switch", current, "已經在使用"),
+        ("switch", tmp_path / "missing", "這裡沒有 Agent Org 的 runtime"),
+        ("create", current, "已經存在"),
+        ("create", tmp_path / "missing" / "new", "上一層資料夾不存在"),
+        ("create", project / "runtime", "和專案「product」的資料夾重疊"),
+    ):
+        with pytest.raises(actions_module.ActionError, match=reason) as error:
+            actions.handle("/settings/runtime", {"action": action, "path": str(path)})
+        assert error.value.status == 400
+    # Windows "Copy as path" adds the quotation marks.
+    actions.handle("/settings/runtime", {"action": "create", "path": f' "{tmp_path / "fresh"}" '})
+    assert runtime.pending[1].target() == tmp_path / "fresh"
+
+
+def test_closing_refuses_writes_and_waits_for_the_chat_turn(org):
+    with server(org.store, org.root, 0) as http:
+        serving = Thread(target=http.serve_forever, daemon=True)
+        serving.start()
+        client = Client(HTTPConnection("127.0.0.1", http.server_port, timeout=10))
+        token = client.token()
+        http.chat.live[1] = object()
+        results = []
+        draining = Thread(target=lambda: results.append(_drain(org.store, None, None, http, pressed=True)))
+        draining.start()
+        try:
+            for _ in range(100):
+                if http.actions.closing:
+                    break
+                sleep(0.01)
+            for path, body in (("/chat", {"text": "hello"}), ("/cards", {}), ("/settings/review", {"enabled": True})):
+                status, reply, _ = client.post(path, body, token=token)
+                assert status == 409 and "正在關閉" in reply["error"]
+            assert client.post("/chat/stop", token=token)[0] == 200
+            assert client.get("/board")[0] == 200
+            assert draining.is_alive()
+        finally:
+            http.chat.live.clear()
+            draining.join(timeout=5)
+            client.conn.close()
+            http.shutdown()
+            serving.join(timeout=5)
+    assert results == [True]
+
+
+def test_unexpected_errors_reach_the_terminal_but_not_the_page(org, monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("C:\\private\\detail")
+
+    monkeypatch.setattr(actions_module.Actions, "set_review", fail)
+    monkeypatch.setattr(actions_module.Actions, "onboarding", fail)
+    with running(org) as client:
+        status, _, raw = client.post("/settings/review", {"enabled": True})
+        assert status == 500 and b"private" not in raw
+        assert client.get("/onboarding") == (500, {"error": "internal error"})
+    assert caplog.text.count("RuntimeError: C:\\private\\detail") == 2
+
+
+def test_write_succeeds_when_the_audit_log_is_not_writable(org, caplog):
+    (org.store.path.parent / "audit.jsonl").mkdir()
+    with running(org) as client:
+        assert client.post("/settings/review", {"enabled": True})[0] == 200
+    assert org.store.review_enabled() and "audit.jsonl" in caplog.text
+
+
+def test_project_registration_checks_only_the_project_file(org, tmp_path):
+    project = commit_repo(tmp_path / "product")
+    path = org.root / "runner" / "projects.yaml"
+    (org.root / "roles" / "reviewer" / "role.yaml").write_text("id: broken\n", encoding="utf-8")
+    with running(org) as client:
+        path.write_text("projects: 3\n", encoding="utf-8")
+        status, body, raw = client.post("/projects", {"id": "product", "repo": str(project)})
+        assert status == 400 and "projects.yaml" in body["error"]
+        assert org.root.name.encode() + b"\\" not in raw and tmp_path.as_posix().encode() not in raw
+        path.write_text("# My projects\n", encoding="utf-8")
+        assert client.get("/projects") == (200, [])
+        assert client.post("/projects", {"id": "product", "repo": f'"{project}"'})[0] == 201
+        assert [item["id"] for item in client.get("/projects")[1]] == ["product"]
+    assert path.read_text(encoding="utf-8").startswith("# My projects\n")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="opens a Windows console")
+def test_login_window_has_its_own_keyboard_and_quotes_paths(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(actions_module.subprocess, "Popen", lambda *args, **options: started.append((*args, options)))
+    folder = tmp_path / "R&D (test)"
+    folder.mkdir()
+    script = folder / "login.py"
+    script.write_text("import sys; print(sys.argv[1:])", encoding="utf-8")
+    assert actions_module._console_launcher([sys.executable, str(script), "D:\\"], folder)
+    [(line, options)] = started
+    assert not options.keys() & {"stdin", "stdout", "stderr"}
+    monkeypatch.undo()
+    result = subprocess.run(
+        line, check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert repr(["D:\\"]).encode() in result.stdout
+
+
+def test_read_only_api_hides_errors_and_keeps_its_port(org, caplog):
+    from agent_org.api.http import server as api_server
+
+    (org.root / "roles" / "registry.yaml").write_text("roles: 3\n", encoding="utf-8")
+    with api_server(org.store, org.root, 0) as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        with closing(HTTPConnection("127.0.0.1", http.server_port, timeout=5)) as conn:
+            conn.request("GET", "/roles")
+            response = conn.getresponse()
+            assert (response.status, json.loads(response.read())) == (500, {"error": "internal error"})
+        with pytest.raises(OSError):
+            api_server(org.store, org.root, http.server_port)
+        http.shutdown()
+        thread.join(timeout=5)
+    assert "Role registry must contain" in caplog.text

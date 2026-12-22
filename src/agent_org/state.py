@@ -11,6 +11,7 @@ from time import time
 from typing import Any
 
 from agent_org.adapters.base import Quota, Usage
+from agent_org.board import Board
 
 QUOTA_RECHECK_SECONDS = 60
 
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS session_forks (
     lease_expires_at REAL NOT NULL, PRIMARY KEY (provider, session_id, holder)
 );
 """
+_LEASES = (("path_locks", "run_id"), ("sessions", "lease_holder"), ("session_forks", "holder"))
 _KEY = "(role_id, role_version, provider, profile, model, lane_id)"
 _MATCH = f"{_KEY} = (?, ?, ?, ?, ?, ?)"
 
@@ -128,7 +130,7 @@ class RuntimeState:
         self.path = runtime_root / "state.db"
         runtime_root.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            Board._enable_wal(db)
             db.executescript(_SCHEMA)
 
     @contextmanager
@@ -181,6 +183,27 @@ class RuntimeState:
     def reclaim_expired_paths(self) -> None:
         with self._connect() as db:
             db.execute("DELETE FROM path_locks WHERE lease_expires_at <= ?", (time(),))
+
+    def renew(self, run_id: str, until: float) -> None:
+        """Extend every lease of a run. Never shortens one."""
+        with self._connect() as db:
+            for table, holder in _LEASES:
+                db.execute(
+                    f"""UPDATE {table} SET lease_expires_at = MAX(lease_expires_at, ?)
+                        WHERE {holder} = ?""",
+                    (until, run_id),
+                )
+
+    def release_run(self, run_id: str) -> None:
+        """Drop every lease of a run that ended without doing so itself."""
+        with self._connect() as db:
+            db.execute("DELETE FROM path_locks WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM session_forks WHERE holder = ?", (run_id,))
+            db.execute(
+                """UPDATE sessions SET lease_holder = NULL, lease_expires_at = NULL
+                   WHERE lease_holder = ?""",
+                (run_id,),
+            )
 
     @staticmethod
     def _session(row: sqlite3.Row) -> Session:
@@ -246,6 +269,19 @@ class RuntimeState:
                 (holder, expires_at, *key.values()),
             )
             return self._session(row)
+
+    def release_lane(self, role_id: str, lane_id: str, *, keep_session: bool) -> None:
+        """Drop leases that a process which ended without finishing left in this lane.
+
+        Without keep_session its session is given up too, for when its CLI may still run.
+        """
+        with self._connect() as db:
+            db.execute(
+                """UPDATE sessions SET lease_holder = NULL, lease_expires_at = NULL,
+                       session_id = CASE WHEN ? THEN session_id END
+                   WHERE role_id = ? AND lane_id = ? AND lease_holder IS NOT NULL""",
+                (keep_session, role_id, lane_id),
+            )
 
     def acquire_fork(
         self,
@@ -353,8 +389,10 @@ class RuntimeState:
         *,
         source: str,
         low_at: float,
+        observed_at: float | None = None,
     ) -> None:
-        now = time()
+        """Save quota readings. One taken before a newer reading of the same bucket is dropped."""
+        now = time() if observed_at is None else observed_at
         with self._connect() as db:
             for observation in observations:
                 remaining, resets_at = observation.remaining, observation.resets_at

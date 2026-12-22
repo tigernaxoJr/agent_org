@@ -1,6 +1,6 @@
 cli: codex
 verified_with: codex-cli 0.179.0
-verified_at: 2026-12-20
+verified_at: 2026-12-22
 contract_model: gpt-6.1-terra
 headless_env:
   platform: win32
@@ -17,7 +17,7 @@ capabilities:
     test: tests/test_live.py
   interactive: {cmd: [codex]}
   headless_text_stream: {event: agent_message}
-  prompt: {args: ['--', '{prompt}']}
+  prompt: {args: ['-'], stdin: true} # live contract for exec and resume; fork from help
   set_cwd: {args: [-C, '{cwd}']}
   model: {args: [--model, '{model}']}
   effort: {args: [-c, 'model_reasoning_effort="{effort}"']}
@@ -31,6 +31,7 @@ capabilities:
     session_key: thread_id
     usage_event: turn.completed
     failure_events: [error, turn.failed]
+    success_event: turn.completed # an earlier error event was a retry
     input: input_tokens
     cache_read: cached_input_tokens
     cache_write: cache_write_input_tokens

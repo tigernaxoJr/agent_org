@@ -2,13 +2,13 @@
 name = "agent-org"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["jsonschema>=4.23", "mcp>=1.25,<2", "pyyaml>=6.0.2", "tzdata>=2025.2"]
+dependencies = ["jsonschema>=4.23", "pyyaml>=6.0.2", "tzdata>=2025.2"]
 
 [project.scripts]
 org = "agent_org.cli:main"
 
 [dependency-groups]
-dev = ["mypy", "pytest", "ruff", "types-jsonschema", "types-pyyaml"]
+dev = ["mcp>=1.25,<2", "mypy", "pytest", "ruff", "types-jsonschema", "types-pyyaml"]
 
 [build-system]
 requires = ["hatchling"]

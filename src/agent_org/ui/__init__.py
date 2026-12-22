@@ -1,32 +1,57 @@
-"""Loopback web UI: static files, the read-only JSON API and human write actions."""
+"""Loopback server: the web UI with its own JSON API, and the API for outside agents."""
 
 import hmac
 import json
+import logging
+import re
 import secrets
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from agent_org.adapters.registry import AdapterRegistry, default_registry
-from agent_org.api.actions import ActionError, Actions, Launcher
-from agent_org.api.http import _response
+from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
+from agent_org.api.agent import MAX_BODY, PREFIX, AgentApi, openapi
+from agent_org.api.http import LoopbackServer, _response
 from agent_org.board import Board
+from agent_org.dev import static_versions
 from agent_org.runner.chat import Chat
 
+LOG = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
 _TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
 }
 _TOKEN_META = b'<meta name="org-token" content="">'
+_DEV_SCRIPT = b'<script type="module" src="dev.js"></script>'
 _MAX_BODY = 4096
 _POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+
+
+# Views that only change when the board does; a page polls them every few seconds.
+_BOARD_VIEW = re.compile(r"/api/(board|chat|card_history/.+)")
+
+
+class UiServer(LoopbackServer):
+    # Each tab opens several connections at once; the default backlog of 5 refuses some of them.
+    request_queue_size = 128
+    chat: Chat
+    actions: Actions
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Browsers drop connections on every page change; that is not worth a traceback.
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
 
 
 def static_file(static: Path, request_path: str) -> Path | None:
@@ -51,14 +76,27 @@ def server(
     config_path: Path | None = None,
     launcher: Launcher | None = None,
     registry: AdapterRegistry | None = None,
-) -> ThreadingHTTPServer:
-    """Serve the UI. POST /api/... writes need the per-process token from index.html."""
+    runtime: RuntimeControl | None = None,
+    closing: Event | None = None,
+    dev: bool = False,
+) -> UiServer:
+    """Serve the UI and the agent API.
+
+    The page writes through POST /api/... with the per-process token from index.html.
+    Everything under /api/v1 needs an access token issued by a person instead.
+    """
     token = secrets.token_urlsafe(32)
+    generation = secrets.token_urlsafe(12)
     config_path = config_path or root / "runner" / "config.yaml"
-    chat = Chat(store, root, config_path, registry or default_registry())
-    actions = Actions(store, root, config_path, launcher, chat)
+    registry = registry or default_registry()
+    chat = Chat(store, root, config_path, registry)
+    actions = Actions(store, root, config_path, launcher, chat, runtime)
+    agents = AgentApi(store, root, actions, chat, closing)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 5
+        etag: str | None = None
+
         def _origins(self) -> set[str]:
             port = cast(ThreadingHTTPServer, self.server).server_port
             return {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
@@ -82,7 +120,8 @@ def server(
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = -1
-            maximum = 150_000 if url.path.rstrip("/") == "/api/chat" else _MAX_BODY
+            large = url.path.rstrip("/") == "/api/chat" or url.path.startswith(f"{PREFIX}/")
+            maximum = MAX_BODY if large else _MAX_BODY
             payload = b""
             if 0 < length <= maximum:
                 # Closing a Windows socket with unread bytes can discard a rejection response.
@@ -92,8 +131,11 @@ def server(
                 except OSError:
                     return
                 finally:
-                    self.connection.settimeout(None)
+                    self.connection.settimeout(self.timeout)
             if not self._host_ok():
+                return
+            if url.path.startswith(f"{PREFIX}/"):
+                self._agent("POST", url.path, url.query, payload if length == len(payload) else None)
                 return
             origin = self.headers.get("Origin")
             site = self.headers.get("Sec-Fetch-Site")
@@ -117,15 +159,16 @@ def server(
                     raise ActionError(400, "請求格式不正確。")
                 path = unquote(url.path.removeprefix("/api"))
                 value = actions.handle(path, body)
-                status = {"/chat": 202, "/projects": 201}.get(path.rstrip("/"), 200)
+                status = {"/chat": 202, "/projects": 201, "/settings/runtime": 202}.get(path.rstrip("/"), 200)
             except ActionError as error:
                 status, value = error.status, {"error": str(error)}
                 if error.details:
                     value["details"] = error.details
             except ValueError:
                 status, value = 400, {"error": "請求格式不正確。"}
-            except Exception:  # noqa: BLE001 - never leak paths or tracebacks
-                status, value = 500, {"error": "寫入失敗，請查看 Runner 的終端機。"}
+            except Exception:
+                LOG.exception("Request failed: POST %s", url.path)
+                status, value = 500, {"error": "寫入失敗，請查看 Agent Org 的終端機。"}
             self._json(status, value)
 
         def do_GET(self) -> None:
@@ -133,19 +176,46 @@ def server(
                 return
             url = urlsplit(self.path)
             value: object
+            if url.path in (PREFIX, f"{PREFIX}/", f"{PREFIX}/openapi.json"):
+                port = cast(ThreadingHTTPServer, self.server).server_port
+                self._json(200, openapi(f"http://127.0.0.1:{port}"))
+                return
+            if url.path.startswith(f"{PREFIX}/"):
+                self._agent("GET", url.path, url.query, b"")
+                return
+            # Reads cannot leak to another site, but some of them start a CLI.
+            if url.path.startswith("/api/") and self.headers.get("Sec-Fetch-Site") not in (
+                None, "same-origin", "none",
+            ):
+                self._json(403, {"error": "跨來源請求被拒絕。"})
+                return
+            self.etag = f'"{store.version()}"' if _BOARD_VIEW.fullmatch(url.path) else None
+            if self.etag and self.headers.get("If-None-Match") == self.etag:
+                self._send(304, b"", "application/json; charset=utf-8")
+                return
+            if dev and url.path == "/api/dev":
+                self._json(200, static_versions(static))
+                return
             if url.path in ("/api/onboarding", "/api/projects", "/api/chat", "/api/chat/stream"):
                 if url.path == "/api/chat/stream":
                     self._chat_stream(url.query)
                     return
                 try:
+                    after = self._turn_param(url.query, "after", "0")
+                    limit = self._turn_param(url.query, "limit", "0")
+                except ValueError:
+                    self._json(400, {"error": "invalid request"})
+                    return
+                try:
                     if url.path == "/api/chat":
-                        value = chat.history(self._turn_param(url.query, "after", "0"))
+                        value = history = chat.history(after, limit or None)
+                        if history["busy"]:
+                            self.etag = None  # Reading a running turn also ends one whose server died.
                     else:
                         value = actions.projects() if url.path == "/api/projects" else actions.onboarding()
                     self._json(200, value)
-                except ValueError:
-                    self._json(400, {"error": "invalid request"})
-                except Exception:  # noqa: BLE001 - do not expose configuration details
+                except Exception:
+                    LOG.exception("Request failed: GET %s", url.path)
                     self._json(500, {"error": "internal error"})
                 return
             if url.path in ("/api/settings", "/api/audit"):
@@ -156,7 +226,8 @@ def server(
                         if url.path == "/api/settings"
                         else actions.audit(),
                     )
-                except Exception:  # noqa: BLE001 - keep the UI polling alive
+                except Exception:
+                    LOG.exception("Request failed: GET %s", url.path)
                     self._json(500, {"error": "internal error"})
                 return
             if url.path == "/api" or url.path.startswith("/api/"):
@@ -164,10 +235,11 @@ def server(
                     f"?{url.query}" if url.query else ""
                 )
                 try:
-                    status, value = _response(store, root, request)
+                    status, value = _response(store, root, request, registry)
                 except (OverflowError, ValueError):
                     status, value = 400, {"error": "invalid request"}
-                except Exception:  # noqa: BLE001 - keep the UI polling alive
+                except Exception:
+                    LOG.exception("Request failed: GET %s", url.path)
                     status, value = 500, {"error": "internal error"}
                 self._json(status, value)
                 return
@@ -179,9 +251,40 @@ def server(
             if path.name == "index.html" and path.parent == static.resolve():
                 data = data.replace(
                     _TOKEN_META,
-                    f'<meta name="org-token" content="{token}">'.encode(),
+                    f'<meta name="org-token" content="{token}">'.encode()
+                    + (_DEV_SCRIPT if dev else b""),
                 )
             self._send(200, data, _TYPES[path.suffix])
+
+        def _agent(self, method: str, path: str, query: str, payload: bytes | None) -> None:
+            value: object
+            # Browsers send Origin on writes from any page; an agent has no reason to.
+            origin = self.headers.get("Origin")
+            if origin is not None and origin not in self._origins():
+                self._json(403, {"error": "跨來源請求被拒絕。"})
+                return
+            who = agents.authenticate(self.headers.get("Authorization", ""))
+            if who is None:
+                self._json(401, {
+                    "error": "需要有效的存取權杖：Authorization: Bearer <token>。"
+                    "請使用者在 Agent Org 的設定頁建立。",
+                })
+                return
+            try:
+                if payload is None:
+                    raise ActionError(400, "請求內容太大或不完整。")
+                body: Any = json.loads(payload or b"{}")
+                if not isinstance(body, dict):
+                    raise ActionError(400, "請求內容必須是 JSON 物件。")
+                status, value = agents.handle(method, path.removeprefix(PREFIX), query, body, who)
+            except ActionError as error:
+                status, value = error.status, {"error": str(error)}
+            except ValueError:
+                status, value = 400, {"error": "請求內容不是有效的 JSON，或參數格式不正確。"}
+            except Exception:
+                LOG.exception("Agent API request failed: %s %s", method, path)
+                status, value = 500, {"error": "處理失敗，請查看 Agent Org 的終端機。"}
+            self._json(status, value)
 
         def _json(self, status: int, value: object) -> None:
             data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
@@ -213,9 +316,10 @@ def server(
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                for event, value in chat.events(turn):
+                for event, value in chat.events(turn, closing=closing):
                     data = json.dumps(value, ensure_ascii=False)
-                    self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode())
+                    message = ": ping" if event == "ping" else f"event: {event}\ndata: {data}"
+                    self.wfile.write(f"{message}\n\n".encode())
                     self.wfile.flush()
             except OSError:
                 return
@@ -223,15 +327,24 @@ def server(
         def _send(self, status: int, data: bytes, content_type: str) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
+            if status != 304:
+                self.send_header("Content-Length", str(len(data)))
+            if self.etag and status in (200, 304):
+                self.send_header("ETag", self.etag)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy", _POLICY)
+            self.send_header("X-Org-Generation", generation)
             self.end_headers()
             self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    http = UiServer(("127.0.0.1", port), Handler)
+    http.chat = chat
+    http.actions = actions
+    if runtime is not None:
+        http.daemon_threads = False
+    return http

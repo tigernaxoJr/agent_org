@@ -42,7 +42,7 @@
 2. 卡片放回 `queued`，**不算打回**。
 3. 開一張「需要人類：重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
 
-主動探測確認登入失效時也會開卡。同一 provider/profile 共用一張 `human_action` 卡，供人處理；最新登入狀態以帳號頁或 `org status` 為準。
+主動探測確認登入失效時也會開卡。同一 provider/profile 共用一張 `human_action` 卡：探測到登入恢復就自動完成，再次失效時重新開啟同一張。探測沒有明確結果時沿用上次的登入狀態。
 
 ## 模型目錄：`runner/providers.yaml`
 
@@ -119,8 +119,10 @@ providers:
 | 未登入 | profile 標 `expired`，開卡請人登入 | 不計 |
 | 額度用完 | 桶標 `exhausted` 到 `resets_at`，卡片回 `queued` 改派 | 不計 |
 | session 忙碌（另一個寫入者） | 卡片回 `queued`（見 [session.md](session.md#lease-與併發)） | 不計 |
+| 提示詞超過命令列上限，截短後仍放不下 | 不啟動 CLI，卡片轉 `blocked` 並說明原因 | 不計 |
+| 正常結束但輸出讀不出任何紀錄 | 一般失敗 | 計入 |
 | 無法辨識的失敗 | 一般失敗 | 計入 |
 
 ## 寫入能力
 
-沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`（依職位的工具權限）。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。
+沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`（依職位的工具權限）。檔案裡的卡片 `id` 只是同批互相引用的代號，由看板配號；一張不合格不影響其他張。卡片執行把沒開成的卡寫進提交摘要，對話則保留 AI 的回覆並在後面列出處理結果。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。

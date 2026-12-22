@@ -8,7 +8,7 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 
 1. **規格只寫能力，不寫指令**：例如「resume 指定 session」「取得額度快照」。具體指令只出現在兩個地方：adapter manifest（`runner/adapters/<cli>.yaml`），以及本檔的[實測對照表](#實測對照表)。
 2. **CLI 事實都是觀察，不是保證**：每一條都標註實測版本與日期，以及來源（實測，或只看了 help 文字）。
-3. **版本變了就重新驗證**：Runner 偵測到 CLI 版本與 manifest 記錄的不同時，先跑契約測試，通過才照常使用。
+3. **版本變了就重新確認**：偵測到 CLI 版本與 manifest 記錄的不同時，先核對用到的旗標，見[版本偵測](#版本偵測與契約測試)。
 4. **解析失敗要降級，不要中斷**：輸出格式變了、讀不到額度，就標成 `unknown` 並採用保守的預設行為，不能讓整個 Runner 停擺。
 5. **更新要有計畫**：Runner 使用的 CLI 關閉自動更新或固定版本。升級的流程是：升級 → 跑契約測試 → 更新 manifest 與對照表 → commit。
 
@@ -63,23 +63,23 @@ capabilities:
 
 ## 版本偵測與契約測試
 
-1. Runner 啟動時，以及定期，執行各 CLI 的版本指令，與 manifest 的 `verified_with` 比對。
-2. 版本不同時，Runner 先跑該 CLI 的契約測試（使用最便宜的模型），結果寫進 runtime 的 `adapter_status`：
-   - **全部通過**：照常使用，並提醒人更新 manifest 的 `verified_with`（manifest 有版控，由人或開發 agent commit）。
-   - **部分失敗**：失敗的能力標為不可用，依上表降級；UI 與 `org status` 顯示警告。
-   - **`run_headless` 失敗**：該 provider 整個停用，路由改派其他 provider。
+1. Runner 啟動時與定期、對話送出時（60 秒內的結果沿用），執行各 CLI 的版本指令，與 manifest 的 `verified_with` 比對。各 CLI 同時探測，結果寫進 runtime 的 `adapter_status`。
+2. 版本不同時不呼叫模型，只核對 `--help`：
+   - **主版號相同，用到的旗標都還在**：照常使用，標示「版本已變更」，並由人跑契約測試後更新 manifest 的 `verified_with`。
+   - **某個能力的旗標不見**：只停用該能力，依上表降級。
+   - **主版號不同，或每次執行都要用的旗標不見**：該 provider 停用，路由改派其他 provider。對話沒有可用服務時，會說明是哪個版本的問題與處理方式。
 3. 執行中解析失敗（例如輸出少了某個欄位）也記進 `adapter_status`，視同該能力失效。
 
 ## 實測對照表
 
 來源標記：**實測** = 本專案實際執行驗證；**help** = 只看了 help 文字；**?** = 未驗證。
 
-版本：codex-cli 0.179.0、Claude Code 2.1.353、agy 1.6.1；日期 2026-12-20；Windows 11。
+版本：codex-cli 0.179.0、Claude Code 2.1.353、agy 1.6.1；日期 2026-12-20；Windows 11。2026-12-22 以 codex-cli 0.179.0 與 Claude Code 2.1.354 重跑即時契約測試，並各呼叫一次看板工具，都通過。
 
 | 能力 | codex | claude | agy |
 |---|---|---|---|
 | `run_headless` | `codex exec --json -c approval_policy=never`（實測） | `claude -p --output-format stream-json --verbose`（實測） | `agy --model X --output-format json -p "<prompt>"`，`-p` 會吃掉下一個參數，要放最後（實測） |
-| stdin | 未關閉 stdin 會等待而卡住，一律 `< /dev/null`（實測） | 同樣 `< /dev/null`（實測） | 同樣 `< /dev/null`（實測） |
+| stdin | 未關閉 stdin 會等待而卡住，不送內容時一律 `< /dev/null`（實測）。提示詞給 `-` 就從 stdin 讀（0.179.0，2026-12-22；`exec`、`resume` 實測，`fork` 依 help） | 同樣 `< /dev/null`（實測）。`-p` 沒有提示詞參數時從 stdin 讀，`--resume` 也是（2.1.354，2026-12-22，實測） | 同樣 `< /dev/null`（實測）。純文字提示詞只能用 `-p` 參數（1.6.1，2026-12-22，help） |
 | `set_cwd` | resume 時**必須**加 `-C <dir>`，否則在建立 session 時的舊目錄執行（實測）；fork 不加也正確，仍統一加上 | 以行程 cwd 為準，resume 時也會跟著換（實測） | 以行程 cwd 為準；從另一個目錄 `--conversation` resume 也正常，`--add-dir` 另加目錄（實測） |
 | `resume` | `codex exec -C <dir> resume <id>`，可從任何目錄（實測） | `claude -p --resume <id>`，可從任何目錄（實測） | `--conversation <id>`：實測真的接續記憶（從另一個 cwd 呼叫，答出先前交代的字），`conversation_id` 不變；usage 看起來是整段對話累計值（實測） |
 | `fork` | `codex exec fork`；第一次呼叫全價重讀母 session 歷史（實測） | `--resume <id> --fork-session`；幾乎完全命中母 session 快取（實測） | ? |
@@ -91,7 +91,7 @@ capabilities:
 | `auth_status` | `codex login status`：已登入 exit 0，未登入 exit 1（實測） | `claude auth status --json`：未登入 exit 1；輸出含 email，只取必要欄位（實測） | `agy login --status`：已登入 exit 0（實測），未登入 exit 1（help） |
 | `login` | `codex login`（`--device-auth`）（help） | `claude auth login`（help） | `agy login`（`--no-browser`）（help） |
 | `config_dir` | `CODEX_HOME`；放在系統暫存目錄下會警告（實測） | `CLAUDE_CONFIG_DIR`（實測） | 只有 `USERPROFILE` 有效：設定目錄是 `%USERPROFILE%\.gemini\antigravity-cli`；`GEMINI_HOME`、`HOME` 等無效；登入狀態不受影響（實測） |
-| `list_models` | `codex debug models`，JSON：`models[]` 的 `slug`、`display_name`、`visibility`（`hide` 的不列）、`supported_reasoning_levels[].effort`（如 `low`…`xhigh`、`max`、`ultra`，依模型不同）、`default_reasoning_level`；輸出約 900 KB（codex-cli 0.179.0，2026-12-22，實測） | 無；`--model` 接受別名或完整名稱 | `agy models`：stdout 每行 `模型<TAB>顯示名稱`，進度訊息在 stderr，約 1.6 秒（agy 1.6.1，2026-12-22，實測） |
+| `list_models` | `codex debug models`，JSON：`models[]` 的 `slug`、`display_name`、`visibility`（`hide` 的不列）、`supported_reasoning_levels[].effort`（如 `low`…`xhigh`、`max`、`ultra`，依模型不同）、`default_reasoning_level`；輸出約 900 KB（codex-cli 0.179.0，2026-12-22，實測） | `claude -p --input-format stream-json --output-format stream-json --verbose` 從 stdin 送 `{"type":"control_request","request_id":"…","request":{"subtype":"initialize"}}`（Agent SDK 的 `supportedModels()`）。回覆的 `response.response.models[]` 有 `value`（別名或完整名稱）、`resolvedModel`、`displayName`、`supportedEffortLevels`；沒有模型呼叫，約 1 秒。同一則回覆含帳號資料，adapter 只讀模型欄位（2.1.354，2026-12-22，實測） | `agy models`：stdout 每行 `模型<TAB>顯示名稱`，進度訊息在 stderr，約 1.6 秒（agy 1.6.1，2026-12-22，實測） |
 | Windows 沙盒快取 | Python 3.13 以上將 pytest 以 `0o700` 建立的 `.pytest_cache` 限制為沙盒建立者可存取，Runner 連改權限也會被拒（codex-cli 0.179.0，2026-12-20，Windows 實測）。manifest 在 `PYTEST_ADDOPTS` 附加 `-p no:cacheprovider`，並設定 `PYTHONDONTWRITEBYTECODE=1`、`RUFF_NO_CACHE=true` 以減少快取檔案。 | — | — |
 | `sandbox_cleanup` | 以上層目錄為 cwd，跑 `codex sandbox -c sandbox_mode="workspace-write" -- cmd.exe /d /c rmdir /s /q <卡片目錄名>` 可刪除受限目錄。沙盒啟動使用者目錄下的 Python 會被拒（codex-cli 0.179.0，2026-12-20，Windows 實測）。以 subprocess 參數陣列執行以保留 `/c` 原樣。 | — | — |
 | `system_instructions` | `-c developer_instructions="…"`、`-c model_instructions_file=<檔>`、cwd 的 `AGENTS.md`（非 git 目錄也會注入）；`codex debug prompt-input` 可免費驗證；前兩者實際呼叫時模型有引用（實測） | `--system-prompt` / `--append-system-prompt`；`--system-prompt-snapshot` 預設 on：第一次請求時記錄，之後 resume 即使傳入新文字也沿用舊的，直到壓縮（help）；`--append-system-prompt` 實測有效 | cwd 的 `AGENTS.md` 會讀（實測）；設定目錄內的 `AGENTS.md` 在 `USERPROFILE` 隔離下沒生效（實測）；沒有系統指示旗標（help） |
@@ -118,7 +118,11 @@ capabilities:
 - codex sandbox 沒有網路，也讀不到家目錄的 uv 快取：沙盒內 `uv run pytest` 若需下載依賴會失敗（實測）；驗收指令由 Runner 在沙盒外執行。
 - 因應上一條：Runner 建好 worktree 後、啟動執行者前，會在沙盒外於 worktree 執行 `projects.yaml` 的 `setup`（例如 `uv sync`）。沙盒內 `uv run` 能否完全離線使用已同步的 `.venv` 尚未實測（2026-12-21）。
 - claude 無頭模式下 Bash 未列入 `--allowedTools` 的指令被拒（回報在 `permission_denials`）；`--tools Bash,... --allowedTools "Bash(git commit:*),..."` 只放行指定指令前綴（實測，2.1.353，2026-12-20）。
-- agy 的 outbox 檔案通道 schema 嚴格：照 `submit_result` 的樣子多寫 `outcome`、`checks`、`criteria` 欄位會整份被拒（實測，1.6.1）；prompt 與職位 soul 必須明講只有 `kind`、`summary`、`artifacts`。
+- agy 會照 `submit_result` 的樣子在 outbox 檔多寫 `outcome`、`checks`、`criteria`（實測，1.6.1）。檔案通道接受 `outcome` 與 `blocked_reason`，其他多出的欄位仍會整份被拒，prompt 要明講欄位。
+- agy 把 `--help` 印在 stderr，codex 與 claude 印在 stdout（1.6.1、0.179.0、2.1.354，2026-12-22，實測）。
+- Windows 命令列最長 32,767 個字元。codex 與 claude 的提示詞走 stdin，不受影響。agy 走參數，太長時先截短目標 repo 的 `AGENTS.md` 與交接摘要並註明，仍放不下就不啟動 CLI。
+- 用 npm 安裝的 CLI 在 Windows 是 `.cmd`，`CreateProcess` 找不到，經過 `cmd.exe` 又會改變參數內容。Runner 改為直接啟動它包裝的程式（以合成的 npm shim 驗證，2026-12-22）。
+- codex 重試時會先送 `error` 事件。結果以 `turn.completed`、`turn.failed` 與結束碼為準（以合成事件驗證，尚無真實記錄）。
 
 沙盒、工具限制、MCP 的細節與 Runner 建議：[提案 04](../../proposal/04-cli-sandbox-mcp/cli-sandbox-mcp.md)。
 

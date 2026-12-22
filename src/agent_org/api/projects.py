@@ -12,7 +12,11 @@ import yaml
 from agent_org.config import PROJECT_ID, Project, load_projects, projects_file
 from agent_org.roles_admin import append_audit, atomic_write
 from agent_org.runner.worktree import card_lock, git
-from agent_org.validation import validate_files
+
+
+def pasted_path(value: str) -> str:
+    """Drop the quotation marks that "Copy as path" puts around a Windows path."""
+    return value.strip().strip('"')
 
 
 def public_project(project: Project) -> dict[str, Any]:
@@ -34,7 +38,7 @@ def public_project(project: Project) -> dict[str, Any]:
 def _default_branch(repo: Path) -> str:
     top = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
     if not top or Path(top).resolve() != repo:
-        raise ValueError("Choose the root of a Git working tree.")
+        raise ValueError("請選擇 Git 工作目錄的根資料夾。")
     remote = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
     local = git(repo, "symbolic-ref", "--short", "HEAD", check=False)
     for branch in dict.fromkeys((
@@ -42,16 +46,18 @@ def _default_branch(repo: Path) -> str:
     )):
         if branch and git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
             return branch
-    raise ValueError("The Git repository needs a local default branch with a commit.")
+    raise ValueError("Git 儲存庫的本機預設分支須至少有一筆提交。")
 
 
 def _append(original: str, entry: dict[str, Any]) -> str:
     document = yaml.compose(original)
+    if document is None:  # Empty, or only comments.
+        return _append(f"{original.rstrip()}\nprojects: []\n".lstrip("\n"), entry)
     if not isinstance(document, yaml.MappingNode):
-        raise TypeError("Project configuration must be a mapping.")
+        raise TypeError("projects.yaml 的最外層必須是對應表。")
     node = next((value for key, value in document.value if key.value == "projects"), None)
     if not isinstance(node, yaml.SequenceNode):
-        raise TypeError("Project configuration needs a projects list.")
+        raise TypeError("projects.yaml 需要 projects 清單。")
     end = node.end_mark.index
     if node.flow_style:
         end -= 1  # insert before the closing bracket
@@ -105,26 +111,30 @@ def detect_commands(repo: Path) -> dict[str, str]:
 def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> Project:
     project_id, repo = body.get("id"), body.get("repo")
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
-        raise ValueError("Project id must contain lowercase letters, numbers or hyphens.")
-    if not isinstance(repo, str) or "\0" in repo or not Path(repo).is_absolute():
-        raise ValueError("Provide an absolute path to a local Git repository.")
+        raise ValueError("專案 ID 須使用小寫英文字母、數字或連字號。")
+    repo = pasted_path(repo) if isinstance(repo, str) else ""
+    if "\0" in repo or not Path(repo).is_absolute():
+        raise ValueError("請輸入本機 Git 儲存庫的絕對路徑，例如 C:\\code\\app。")
     if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge"}:
-        raise ValueError("Unknown project field.")
+        raise ValueError("專案表單含有未知欄位。")
     target = Path(repo).resolve()
     if target.is_relative_to(runtime) or runtime.is_relative_to(target):
-        raise ValueError("The project and runtime directories must be separate.")
+        raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
     try:
         branch = _default_branch(target)
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError("Choose an accessible local Git working tree.") from error
+        raise ValueError("請選擇可存取的本機 Git 工作目錄。") from error
     if path.is_file():
         with path.open(encoding="utf-8", newline="") as file:
             original = file.read()
-        entries = load_projects(path)
+        try:
+            entries = load_projects(path)
+        except (TypeError, ValueError, yaml.YAMLError) as error:
+            raise ValueError("現有的 projects.yaml 內容不正確，請先修正它再登記專案。") from error
     else:
         original, entries = "projects: []\n", {}
     if project_id in entries:
-        raise FileExistsError("This project id already exists.")
+        raise FileExistsError("這個專案 ID 已被使用。")
     entry: dict[str, Any] = {
         "id": project_id, "repo": str(target), "default_branch": branch,
         "auto_merge": body.get("auto_merge", True),
@@ -142,11 +152,12 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
             file.write(updated)
-        if validate_files(root, [], projects_path=copy):
-            raise ValueError("Project configuration did not pass validation.")
-        validated = load_projects(copy)
+        try:
+            validated = load_projects(copy)
+        except (TypeError, ValueError, yaml.YAMLError) as error:
+            raise ValueError("這樣登記的話 projects.yaml 會不合格式，請檢查欄位。") from error
         if {key: value for key, value in validated.items() if key != project_id} != entries:
-            raise ValueError("The project configuration could not be updated safely.")
+            raise ValueError("無法安全更新專案設定。")
         atomic_write(path, updated)
         return validated[project_id]
     finally:
@@ -164,7 +175,7 @@ def register_project(
     path = projects_file(root, config_path)
     with card_lock(runtime / "projects", "configuration") as locked:
         if not locked:
-            raise ProjectBusy("Project configuration is being updated.")
+            raise ProjectBusy("專案設定正在更新，請稍後再試。")
         project = add_project(path, root, runtime, body)
     append_audit(runtime, who, "add_project", f"project:{project.id}")
     return public_project(project)

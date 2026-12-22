@@ -3,12 +3,12 @@
 import { get } from "../lib/api.js";
 import { cls, empty, h } from "../lib/dom.js";
 import { cacheRate, compact, num, pct, totalTokens } from "../lib/format.js";
-import { pageHead, section, segmented, stat } from "../lib/ui.js";
+import { figures, pageHead, roleCell, section, segmented } from "../lib/ui.js";
 
 const GROUPS = [
   ["date", "日期"],
   ["role", "職位"],
-  ["provider", "Provider"],
+  ["provider", "服務"],
   ["phase", "階段"],
 ];
 const PHASE_NAMES = { explore: "探索", modify: "修改", unavailable: "無法區分" };
@@ -110,7 +110,11 @@ function dateChart(rows, range) {
     h(
       "div",
       { class: "vchart-x" },
-      ...data.map((row, i) => h("span", null, i % every === 0 || i === data.length - 1 ? row.group.slice(5).replace("-", "/") : "")),
+      // 從最新的一天往回標，間隔固定；手機上再隱藏一半。
+      ...data.map((row, i) => {
+        const back = data.length - 1 - i;
+        return h("span", { class: (back / every) % 2 ? "is-minor" : null }, back % every === 0 ? h("i", null, row.group.slice(5).replace("-", "/")) : null);
+      }),
     ),
   );
 }
@@ -138,11 +142,11 @@ function table(rows, group) {
   const sorted = group === "date" ? [...rows].reverse() : [...rows].sort((a, b) => (totalTokens(b) ?? 0) - (totalTokens(a) ?? 0));
   return h(
     "div",
-    { class: "panel table-wrap" },
+    { class: "table-wrap" },
     h(
       "table",
-      { class: "table" },
-      h("thead", null, h("tr", null, h("th", null, name), h("th", { class: "num" }, "執行"), h("th", { class: "num hide-sm" }, "快取輸入"), h("th", { class: "num hide-sm" }, "未快取輸入"), h("th", { class: "num hide-sm" }, "輸出"), h("th", { class: "num" }, "合計"), h("th", { class: "rate-col" }, "快取命中率"))),
+      { class: "table usage-table" },
+      h("thead", null, h("tr", null, h("th", null, name), h("th", { class: "num is-extra" }, "執行"), h("th", { class: "num is-extra" }, "快取輸入"), h("th", { class: "num is-extra" }, "未快取輸入"), h("th", { class: "num is-extra" }, "輸出"), h("th", { class: "num" }, "合計"), h("th", { class: "rate-col", "data-tip": "快取輸入 ÷（快取輸入 + 未快取輸入）" }, "快取命中率"))),
       h(
         "tbody",
         null,
@@ -151,11 +155,11 @@ function table(rows, group) {
           return h(
             "tr",
             null,
-            h("td", null, h("span", { class: group === "date" ? "mono" : "" }, row.group)),
-            h("td", { class: "num" }, String(row.runs), unmeasured ? h("span", { class: "muted small", "data-tip": `${unmeasured} 次執行沒有完整的用量回報` }, ` (${unmeasured}?)`) : null),
-            h("td", { class: "num hide-sm" }, num(row.cached_input_tokens)),
-            h("td", { class: "num hide-sm" }, num(row.uncached_input_tokens)),
-            h("td", { class: "num hide-sm" }, num(row.output_tokens)),
+            h("td", { class: "stack-title" }, group === "role" ? roleCell(row.group) : row.group),
+            h("td", { class: "num is-extra" }, String(row.runs), unmeasured ? h("span", { class: "muted small", "data-tip": `${unmeasured} 次執行沒有完整的用量回報` }, `（${unmeasured} 次缺）`) : null),
+            h("td", { class: "num is-extra" }, num(row.cached_input_tokens)),
+            h("td", { class: "num is-extra" }, num(row.uncached_input_tokens)),
+            h("td", { class: "num is-extra" }, num(row.output_tokens)),
             h("td", { class: "num strong" }, num(totalTokens(row))),
             h(
               "td",
@@ -199,14 +203,14 @@ export default {
         segmented("時間範圍", RANGES, current.range, (range) => go({ ...current, range })),
       );
     drawControls();
-    root.append(pageHead("用量", "token 用量與快取命中率。快取命中率 = 快取輸入 ÷（快取輸入 + 未快取輸入）。"), controls, body);
+    root.append(pageHead("用量"), controls, body);
     const update = (data) => {
       const byPhase = data.group_by === "phase";
       const raw = data.rows ?? [];
       const rows = byPhase ? raw.map((row) => ({ ...row, group: PHASE_NAMES[row.group] ?? row.group })) : raw;
       const rangeText = RANGES.find(([k]) => k === data.range)?.[1];
       if (!rows.length) {
-        body.replaceChildren(h("div", { class: "panel" }, empty("usage", data.range === "all" ? "還沒有已記錄用量的執行" : `最近 ${rangeText}沒有已記錄用量的執行`, "Runner 記錄每次執行的 token 用量後，這裡會出現統計。")));
+        body.replaceChildren(empty("usage", data.range === "all" ? "還沒有用量紀錄" : `最近 ${rangeText}沒有用量紀錄`, "每次執行結束後，Runner 會記下用了多少 token。"));
         return;
       }
       const totals = { runs: 0 };
@@ -228,19 +232,17 @@ export default {
         group: classified ? `${row.group} ${pct((totalTokens(row) ?? 0) / classified, 1)}` : row.group,
       }));
       body.replaceChildren(
-        h(
-          "div",
-          { class: "stats" },
-          stat("合計 tokens", compact(totalTokens(totals)), `${num(totalTokens(totals))} tokens`),
-          stat("輸入", compact(input), `其中快取 ${compact(totals.cached_input_tokens)}`),
-          stat("輸出", compact(totals.output_tokens)),
-          stat("快取命中率", pct(cacheRate(totals), 1), "全部輸入加權"),
-          byPhase ? null : stat("執行次數", num(totals.runs)),
+        figures(
+          { label: "合計 token", value: compact(totalTokens(totals)) },
+          { label: "輸入", value: compact(input), note: `其中快取 ${compact(totals.cached_input_tokens)}` },
+          { label: "輸出", value: compact(totals.output_tokens) },
+          { label: "快取命中率", value: pct(cacheRate(totals), 1) },
+          byPhase ? null : { label: "執行次數", value: num(totals.runs) },
         ),
         byPhase
           ? section("探索／修改比例", "依可區分的 token 計算，含估算值。", legend(),
-              h("div", { class: "panel pad chart-panel" }, classified ? barList(phaseRows) : h("p", { class: "muted" }, "這段期間沒有可區分階段的用量。")))
-          : section(`依${groupName}`, legend(), h("div", { class: "panel pad chart-panel" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
+              h("div", { class: "chart" }, classified ? barList(phaseRows) : h("p", { class: "muted" }, "這段期間沒有可區分階段的用量。")))
+          : section(`每${groupName === "日期" ? "日" : `個${groupName}的`}用量`, legend(), h("div", { class: "chart" }, data.group_by === "date" ? dateChart(rows, data.range) : barList(rows))),
         section("明細", rangeText === "全部" ? "全部期間" : `最近 ${rangeText}`, table(rows, data.group_by)),
       );
     };

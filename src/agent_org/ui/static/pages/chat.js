@@ -1,16 +1,23 @@
+// 對話：與調度助理交代工作。首次使用時先帶使用者完成登入與登記專案。
+
 import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
-import { empty, h, icon } from "../lib/dom.js";
-import { clock, full, STATES, STATE_LABEL } from "../lib/format.js";
+import { cls, h, icon } from "../lib/dom.js";
+import { full, STATES, STATE_LABEL } from "../lib/format.js";
+import { maskedText, renderMarkdown } from "../lib/markdown.js";
 import { publicText } from "../lib/public-text.js";
-import { mono, pageHead, statePill } from "../lib/ui.js";
+import { monogram } from "../lib/ui.js";
 import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
 
-const STEP_LABELS = { login: "登入", project: "登記專案", chat: "開始對話" };
 const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" };
-const TURN_ERROR = "這輪對話未能完成，請再試一次。";
-const NO_REPLY = "這輪沒有回覆（已停止或未完成）";
+const PROVIDER_NOTES = { codex: "OpenAI 的 Codex CLI", claude: "Anthropic 的 Claude Code", agy: "Google 的 Antigravity CLI" };
+const NO_REPLY = "這輪已停止或沒有完成";
+const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些卡片被封鎖？原因是什麼？"];
+const DRAFT = "agent-org-chat-draft";
+const NEAR_BOTTOM = 32;
+const PAGE_TURNS = 50;
+const FAR_FROM_BOTTOM = 160;
 
 function providersFrom(data) {
   const names = new Set([
@@ -25,115 +32,204 @@ function modelLabel(route) {
   return [route?.model, route?.effort ? `effort ${route.effort}` : null].filter(Boolean).join(" · ");
 }
 
-function chatError(error) {
-  if (error.status === 409) return { message: "已有一輪對話進行中，請等候完成或停止這輪。" };
-  if (error.status === 400) return { message: "對話請求無法送出，請檢查訊息或改用自動選擇服務。" };
-  if (error.status === 403) return { message: "操作驗證失敗，請重新整理頁面。" };
-  if (error.status === 0) return error;
-  return { message: "操作失敗，請稍後再試。" };
-}
-
 function cardLink(card) {
-  return h("a", { class: "chat-card", href: "#/history/" + encodeURIComponent(card.id) },
-    icon("board", 14),
-    h("span", { class: "chat-card-title" }, publicText(card.title) || publicText(card.id)),
-    statePill(STATES.includes(card.state) ? card.state : "queued", STATE_LABEL[card.state] ?? "未知"),
+  const state = STATES.includes(card.state) ? card.state : "queued";
+  return h("a", { class: "work", href: "#/history/" + encodeURIComponent(card.id) },
+    h("span", { class: state === "claimed" ? "live-dot" : `dot st-${state}` }),
+    h("span", { class: "work-title" }, publicText(card.title) || publicText(card.id)),
+    h("span", { class: "work-meta" }, h("span", { class: "mono" }, publicText(card.id)), STATE_LABEL[card.state] ?? "未知"),
   );
 }
 
+const dayFormat = new Intl.DateTimeFormat("zh-TW", { month: "long", day: "numeric", weekday: "short" });
+const timeFormat = new Intl.DateTimeFormat("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
+
+function dayLabel(at) {
+  const day = new Date(at * 1000);
+  const today = new Date();
+  if (day.toDateString() === today.toDateString()) return "今天";
+  today.setDate(today.getDate() - 1);
+  return day.toDateString() === today.toDateString() ? "昨天" : dayFormat.format(day);
+}
+
+// ---------- 首次使用 ----------
+
 function onboarding() {
-  const root = h("section", { class: "panel setup", "aria-labelledby": "setup-title", hidden: true });
-  const heading = h("h2", { id: "setup-title" }, "首次使用引導");
-  const steps = h("ol", { class: "setup-steps" });
-  const login = h("div", { class: "setup-content" });
   const list = projectList();
   let projects = [];
   const form = projectForm((project) => {
     projects = [...projects.filter((item) => item.id !== project.id), project];
     list.update(projects);
   });
-  const register = h("div", { class: "setup-content" }, form);
-  const registered = h("details", { class: "setup-registered" },
-    h("summary", null, "已登記專案"), list.root,
+  const login = h("div", { class: "guide-body" });
+  const registered = h("div", { class: "guide-registered" }, list.root);
+  const bodies = {
+    login,
+    project: h("div", { class: "guide-body" },
+      h("p", null, "登記一個本機 Git 儲存庫，AI 員工會在它的獨立工作目錄裡做事。"), form),
+    chat: h("div", { class: "guide-body" },
+      h("p", null, "告訴調度助理你想達成什麼，它會拆成卡片並派給合適的職位。"),
+      h("a", { class: "btn btn-primary guide-start", href: "#/chat" }, "開始對話")),
+  };
+  const titles = { login: "登入至少一家 AI CLI", project: "登記專案", chat: "開始對話" };
+  const steps = new Map(Object.keys(titles).map((id, index) => {
+    const mark = h("span", { class: "guide-mark" });
+    const note = h("span", { class: "sr-only" });
+    const node = h("li", { class: "guide-step" }, mark, h("div", { class: "guide-main" }, h("h2", null, titles[id], note), bodies[id]));
+    return [id, { node, mark, note, index }];
+  }));
+  steps.get("project").node.querySelector(".guide-main").append(registered);
+  const done = h("p", { class: "guide-done" }, "三個步驟都完成了。", h("a", { class: "link", href: "#/chat" }, "回到對話"));
+  const root = h("section", { class: "guide", hidden: true },
+    h("h1", null, "三個步驟開始使用"),
+    h("p", { class: "guide-lead" }, "設定一次就好，之後只要交代工作。"),
+    h("ol", { class: "guide-steps" }, [...steps.values()].map(({ node }) => node)),
+    done,
   );
-  const start = h("p", { class: "setup-content setup-start" }, "在下方輸入第一則訊息，即可開始與調度助理對話。");
-  const complete = h("p", { class: "setup-content setup-start" }, "設定已完成。", " ",
-    h("a", { class: "link strong", href: "#/chat" }, "返回對話"),
-  );
-  root.append(heading, steps, login, register, registered, start, complete);
-  let previousSteps;
-  let previousProviders;
+  let providerKey;
   return {
     root,
+    // 回傳是否要顯示引導、蓋過對話。
     update(data, showCompleted) {
       const current = data.steps.find((step) => !step.done)?.id;
-      const stepKey = JSON.stringify(data.steps);
-      if (stepKey !== previousSteps) {
-        previousSteps = stepKey;
-        steps.replaceChildren(...data.steps.map(({ id, done }, index) =>
-          h("li", { class: done ? "is-done" : "", "aria-current": id === current ? "step" : null },
-            h("span", { class: "setup-step-mark", "aria-hidden": "true" }, done ? icon("check", 14) : index + 1),
-            h("span", null, STEP_LABELS[id], done ? h("span", { class: "sr-only" }, "已完成") : null),
-          ),
-        ));
+      for (const step of data.steps) {
+        const entry = steps.get(step.id);
+        if (!entry) continue;
+        const state = step.done ? "is-done" : step.id === current ? "is-current" : "is-next";
+        if (entry.node.dataset.state === state) continue;
+        entry.node.dataset.state = state;
+        entry.node.className = cls("guide-step", state);
+        if (state === "is-current") entry.node.setAttribute("aria-current", "step");
+        else entry.node.removeAttribute("aria-current");
+        entry.mark.replaceChildren(step.done ? icon("check", 14) : String(entry.index + 1));
+        entry.note.textContent = step.done ? "（已完成）" : "";
+        bodies[step.id].hidden = state !== "is-current";
       }
-      const loginProviders = data.providers.length ? data.providers : ["codex"];
-      const providerKey = loginProviders.join(",");
-      if (current === "login" && previousProviders !== providerKey) {
-        previousProviders = providerKey;
+      const names = data.providers.length ? data.providers : ["codex"];
+      const key = names.join(",");
+      if (current === "login" && providerKey !== key) {
+        providerKey = key;
         login.replaceChildren(
-          h("p", null, "選擇服務並依終端機提示登入。完成後，引導會自動更新。"),
-          h("div", { class: "setup-login" },
-            loginProviders.map((provider) => loginControl(provider, "default", "unknown", PROVIDER_LABELS[provider])),
-            h("a", { class: "btn btn-ghost", href: "#/accounts" }, "帳號與額度"),
-          ),
+          h("p", null, "按下後會開啟終端機視窗，走該 CLI 的官方登入流程。完成後這裡會自動進到下一步。"),
+          h("div", { class: "guide-providers" }, names.map((name) => h("div", { class: "guide-provider" },
+            h("div", null, h("strong", null, PROVIDER_LABELS[name]), h("span", null, PROVIDER_NOTES[name])),
+            loginControl(name, "default", "unknown", PROVIDER_LABELS[name]),
+          ))),
         );
       }
-      const hasPrerequisite = current === "login" || current === "project";
       projects = data.projects;
       list.update(projects);
-      root.hidden = !current && !showCompleted;
-      root.classList.toggle("is-compact", !hasPrerequisite);
-      heading.classList.toggle("sr-only", !hasPrerequisite);
-      login.hidden = current !== "login";
-      register.hidden = current !== "project";
-      registered.hidden = !projects.length || current === "login" || current === "chat";
-      start.hidden = current !== "chat";
-      complete.hidden = Boolean(current);
-      return hasPrerequisite;
+      registered.hidden = !projects.length || current === "login";
+      done.hidden = Boolean(current);
+      const visible = current === "login" || current === "project" || showCompleted;
+      root.hidden = !visible;
+      return visible;
     },
   };
 }
 
-function messageRow(message, pending = false) {
-  const isUser = message.role === "user";
-  const body = h("p", { class: "chat-text" });
-  const routeLabel = isUser ? null : h("p", { class: "chat-route", hidden: true });
-  const cards = h("div", { class: "chat-message-cards", hidden: true });
-  const note = isUser ? h("p", { class: "chat-turn-note", hidden: true }) : null;
-  const root = h("article", { class: isUser ? "chat-message is-user" : "chat-message" },
-    h("div", { class: "chat-avatar" }, icon(isUser ? "accounts" : "chat", 17)),
-    h("div", { class: "chat-message-main" },
-      h("header", { class: "chat-message-meta" },
-        h("strong", null, isUser ? "你" : "調度助理"),
-        h("time", { datetime: new Date(message.at * 1000).toISOString(), title: full(message.at) }, clock(message.at)),
-      ),
-      routeLabel, body, cards, note,
+// 打到一半的訊息留在這個分頁，換頁或服務重新啟動造成的重新載入都不會弄丟。
+function readDraft() {
+  try {
+    return sessionStorage.getItem(DRAFT) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveDraft(text) {
+  try {
+    if (text) sessionStorage.setItem(DRAFT, text);
+    else sessionStorage.removeItem(DRAFT);
+  } catch {
+    // 沒有儲存空間時只是不保留草稿。
+  }
+}
+
+// ---------- 訊息 ----------
+
+function copyButton(getText) {
+  const label = h("span", null, "複製");
+  return h("button", {
+    type: "button", class: "msg-tool", "aria-label": "複製這則回覆",
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(getText());
+        label.textContent = "已複製";
+      } catch {
+        label.textContent = "請手動選取";
+      }
+      setTimeout(() => (label.textContent = "複製"), 1600);
+    },
+  }, icon("copy", 13), label);
+}
+
+function userRow(message, onRestore) {
+  const mark = icon("alert", 14);
+  const note = h("span", null);
+  const restore = h("button", { type: "button", class: "msg-tool", onclick: () => onRestore(message.text) }, icon("undo", 13), h("span", null, "放回輸入框"));
+  const failed = h("div", { class: "msg-failed", hidden: true, role: "status" }, mark, note, restore);
+  return {
+    root: h("article", { class: "msg is-user", "aria-label": message.author ?? "你" },
+      h("p", { class: "msg-bubble" }, publicText(message.text)),
+      failed,
+      h("div", { class: "msg-foot" },
+        message.author ? h("span", { class: "msg-author" }, h("span", { class: "mono" }, message.author), " 透過 API 送出") : null,
+        h("time", { datetime: new Date(message.at * 1000).toISOString(), "data-tip": full(message.at) }, timeFormat.format(message.at * 1000))),
     ),
-  );
+    update() {},
+    // reason 為 null 表示這輪有回覆或仍在進行。
+    // 有原因的是失敗，用錯誤色標示；自己停止的不是。
+    setFailed(reason, canRestore, isError) {
+      failed.hidden = !reason;
+      failed.classList.toggle("is-error", isError);
+      restore.hidden = !canRestore;
+      if (reason && note.textContent !== reason) note.textContent = reason;
+    },
+  };
+}
+
+// 串流到一半的內容：藏起還沒寫完的符號與表格列，補上未閉合的粗體與程式碼，畫面才不會閃過原始標記。
+function settle(text) {
+  let value = text
+    .replace(/(^|\n)\|[^\n]*(?:\n[|:\- ]*)?$/, "$1")
+    .replace(/(^|\n) *(?:#{1,6}|[-*+>]|\d{1,3}[.)]?|`{1,2}) *$/, "$1");
+  const line = value.slice(value.lastIndexOf("\n") + 1);
+  if (line.trimStart().startsWith("```")) return value;
+  for (const mark of ["`", "**"]) {
+    if (line.split(mark).length % 2) continue;
+    value = line.endsWith(mark) ? value.slice(0, -mark.length) : value + mark;
+    break;
+  }
+  return value;
+}
+
+function assistantRow(message, pending = false) {
+  const body = h("div", { class: "md" });
+  const cards = h("div", { class: "works", hidden: true });
+  const route = h("span", { class: "msg-route" });
+  const time = h("time", { datetime: new Date(message.at * 1000).toISOString(), "data-tip": full(message.at) }, timeFormat.format(message.at * 1000));
+  let latest = message;
+  const copy = copyButton(() => maskedText(latest.text));
+  const partial = message.partial ? h("span", { class: "msg-partial" }, "未完成") : null;
+  const foot = h("div", { class: "msg-foot" }, partial, route, time, copy);
+  const waiting = pending
+    ? h("div", { class: "msg-waiting", role: "status" }, h("span", { class: "live-dot" }), "正在準備回覆", h("span", { class: "mono", "data-started": Math.round(message.at) }, "0s"))
+    : null;
+  const root = h("article", { class: cls("msg", pending && "is-streaming"), "aria-label": "調度助理" }, waiting, body, cards, foot);
+  let textKey;
   let cardKey;
   const update = (value) => {
-    if (routeLabel) {
-      const routeText = value.provider
-        ? [value.provider, modelLabel(value), value.profile].filter(Boolean).join(" · ") : "";
-      if (routeLabel.textContent !== routeText) routeLabel.textContent = routeText;
-      routeLabel.hidden = !routeText;
+    latest = value;
+    const routeText = value.provider ? [value.provider, modelLabel(value), value.profile].filter(Boolean).join(" · ") : "";
+    if (route.textContent !== routeText) route.textContent = routeText;
+    if (value.text !== textKey) {
+      textKey = value.text;
+      body.replaceChildren(renderMarkdown(pending ? settle(value.text) : value.text));
     }
-    const safeText = publicText(value.text);
-    const text = safeText || (pending && !value.cards.length ? "正在準備回覆…" : "");
-    if (body.textContent !== text) body.textContent = text;
-    body.classList.toggle("is-waiting", !safeText && Boolean(text));
-    body.hidden = !text;
+    body.hidden = !body.childElementCount;
+    if (waiting) waiting.hidden = !body.hidden;
+    copy.hidden = time.hidden = pending;
     const nextCards = JSON.stringify(value.cards);
     if (nextCards !== cardKey) {
       cardKey = nextCards;
@@ -142,8 +238,11 @@ function messageRow(message, pending = false) {
     }
   };
   update(message);
-  return { root, update, note };
+  return { root, update };
 }
+
+// 只載入最近的對話，按「顯示更早的訊息」再往前。離開頁面後回到預設。
+let turnLimit = PAGE_TURNS;
 
 export default {
   title: () => "對話",
@@ -154,7 +253,7 @@ export default {
       get("/projects"),
       get("/providers").catch(() => null),
       get("/board").catch(() => null),
-      get("/chat"),
+      get(`/chat?limit=${turnLimit}`),
       get("/roles").catch(() => []),
     ]);
     const orchestrator = roles.find((role) => role.id === "orchestrator");
@@ -167,32 +266,39 @@ export default {
   },
   mount(view, route) {
     const guide = onboarding();
-    const layout = h("div", { class: "chat-layout", hidden: true });
-    const sidebarCards = h("div", { class: "chat-side-cards" });
-    const sidebar = h("aside", { class: "panel chat-side", "aria-labelledby": "chat-side-title" },
-      h("header", null, h("h2", { id: "chat-side-title" }, "進行中卡片"), h("a", { class: "link small", href: "#/board" }, "查看看板")),
-      sidebarCards,
+    const messages = h("div", { class: "chat-scroll", role: "region", "aria-label": "對話紀錄", tabindex: 0 });
+    const column = h("div", { class: "chat-column" });
+    const welcome = h("div", { class: "welcome" },
+      monogram("orchestrator", { size: 44 }),
+      h("h2", null, "今天要完成什麼？"),
+      h("p", null, "把目標告訴調度助理，它會拆成卡片、派給合適的職位，並在這裡回報。"),
+      h("div", { class: "starters" }, STARTERS.map((text) => h("button", { type: "button", class: "starter", onclick: () => fill(text) }, text, icon("arrow", 15)))),
     );
-    const messages = h("div", { class: "chat-transcript", role: "region", "aria-label": "對話紀錄", tabindex: 0 });
-    const welcome = empty("chat", "從一則訊息開始", "告訴調度助理你想達成什麼，或請它盤點目前的工作。");
-    messages.append(welcome);
+    const earlier = h("div", { class: "chat-earlier", hidden: true }, button("顯示更早的訊息", {
+      tone: "ghost",
+      onclick: () => {
+        turnLimit += 100;
+        requestRefresh();
+      },
+    }));
+    column.append(welcome, earlier);
+    messages.append(column);
+    const latestButton = h("button", { type: "button", class: "to-latest", hidden: true, onclick: () => scrollToEnd(true) }, icon("down", 15), "跳到最新");
+
     const area = h("textarea", {
-      class: "form-input chat-input", rows: 2, maxlength: 12000,
-      "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "輸入要交給調度助理的工作…",
+      class: "composer-input", rows: 1, maxlength: 12000,
+      "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "輸入要交給調度助理的工作",
     });
-    const provider = h("select", { class: "form-input" }, h("option", { value: "" }, "自動"));
-    const routePreview = h("span", { class: "chat-route-preview", "aria-live": "polite" });
-    const send = button("送出", { tone: "primary", iconName: "send", disabled: true });
-    send.type = "submit";
-    const stop = button("停止", { iconName: "stop", onclick: stopTurn });
-    const status = h("span", { class: "chat-status", role: "status" });
+    const provider = h("select", { class: "composer-select", "aria-label": "使用的服務" }, h("option", { value: "" }, "自動選擇"));
+    const routePreview = h("span", { class: "composer-route", "aria-live": "polite" });
+    const send = h("button", { type: "submit", class: "composer-send", "aria-label": "送出", "data-tip": "送出（Enter）", disabled: true }, icon("send", 18));
+    const stop = h("button", { type: "button", class: "composer-send is-stop", "aria-label": "停止這輪回覆", "data-tip": "停止這輪回覆", onclick: stopTurn }, icon("stop", 15));
     const feedback = h("div", { class: "chat-feedback", hidden: true });
-    const draftBar = h("div", { class: "chat-drafts", role: "region", "aria-label": "待核准職位草稿", hidden: true });
+    const draftBar = h("div", { class: "drafts-bar", role: "region", "aria-label": "待核准職位草稿", hidden: true });
     const keepDraft = keeper();
-    let draftKey;
     const create = h("fieldset", { class: "chat-new", hidden: true },
       action({
-        text: "開新對話", iconName: "plus",
+        text: "開新對話", iconName: "plus", tone: "ghost",
         floating: true,
         confirm: { title: "開啟新對話？", body: "下一則訊息會開啟新的工作階段，並帶入近期對話摘要。", okText: "開新對話" },
         async run() {
@@ -200,28 +306,43 @@ export default {
             return await post("/chat/new");
           } catch (error) {
             requestRefresh();
-            throw chatError(error);
+            throw error;
           }
         },
         success: () => "下一則訊息將開啟新對話。",
       }),
     );
-    const form = h("form", { class: "chat-composer", onsubmit: sendMessage },
+    const form = h("form", { class: "composer", onsubmit: sendMessage },
       area,
-      h("div", { class: "chat-composer-tools" },
-        h("label", { class: "chat-provider" }, "服務", provider),
-        routePreview,
-        h("span", { class: "chat-keys", id: "chat-keyboard" }, "Enter 送出 · Shift+Enter 換行"),
-        h("div", { class: "chat-send" }, status, stop, send),
+      h("div", { class: "composer-tools" },
+        provider, routePreview,
+        h("span", { class: "composer-keys", id: "chat-keyboard" }, "Shift + Enter 換行"),
+        stop, send,
       ),
     );
-    layout.append(h("section", { class: "panel chat-panel", "aria-label": "與調度助理對話" }, messages, feedback, draftBar, form), sidebar);
-    view.append(h("div", { class: "chat-page" },
-      pageHead("對話", "與調度助理協作，並追蹤對話建立的任務。", create),
-      h("div", { class: "page-body" }, guide.root, layout),
-    ));
+    form.addEventListener("click", (event) => {
+      if (event.target === form) area.focus();
+    });
+
+    const status = h("span", { class: "chat-status", role: "status" });
+    const sideCards = h("div", { class: "works is-plain" });
+    const side = h("aside", { class: "chat-side", id: "chat-side", "aria-labelledby": "chat-side-title" },
+      h("header", null, h("h2", { id: "chat-side-title" }, "進行中的卡片"), h("a", { class: "link small", href: "#/board" }, "查看看板")),
+      sideCards,
+    );
+    const sideToggle = h("button", { type: "button", class: "btn btn-ghost chat-side-toggle", "aria-expanded": "false", "aria-controls": "chat-side", onclick: () => toggleSide() },
+      icon("panel", 16), h("span", null, "進行中的卡片"));
+    const layout = h("div", { class: "chat", hidden: true },
+      h("header", { class: "chat-bar" }, h("h1", null, "調度助理"), status, h("div", { class: "chat-bar-tools" }, create, sideToggle)),
+      h("section", { class: "chat-main", "aria-label": "與調度助理對話" },
+        messages,
+        h("div", { class: "chat-dock" }, latestButton, feedback, draftBar, form)),
+      side,
+    );
+    view.append(guide.root, layout);
 
     const rows = new Map();
+    const days = new Map();
     const stoppedTurns = new Set();
     let data;
     let history = [];
@@ -230,14 +351,71 @@ export default {
     let sending = false;
     let stopping = false;
     let disposed = false;
+    let follow = true;
     let sideKey;
     let providerKey;
+    let draftKey;
 
-    function followBottom(change) {
-      const atBottom = layout.hidden || !history.length ||
-        messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 16;
+    function toggleSide(next = !side.classList.contains("is-open")) {
+      side.classList.toggle("is-open", next);
+      sideToggle.setAttribute("aria-expanded", String(next));
+    }
+    layout.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && side.classList.contains("is-open")) {
+        toggleSide(false);
+        sideToggle.focus();
+      }
+    });
+    messages.addEventListener("pointerdown", () => toggleSide(false));
+
+    // ---- 捲動：只有使用者停在底部時才跟著新內容走 ----
+
+    const distance = () => messages.scrollHeight - messages.clientHeight - messages.scrollTop;
+
+    function scrollToEnd(smooth = false) {
+      follow = true;
+      messages.scrollTo({ top: messages.scrollHeight, behavior: smooth ? "smooth" : "instant" });
+      latestButton.hidden = true;
+    }
+
+    function keepPlace(change) {
+      const first = history[0]?.turn;
+      const gap = distance();
       change();
-      if (atBottom && !layout.hidden && history.length) messages.scrollTop = messages.scrollHeight;
+      // 上方多出更早的訊息時，正在看的那一則要留在原位。
+      if (!follow && history[0]?.turn < first) messages.scrollTop = messages.scrollHeight - messages.clientHeight - gap;
+      if (follow && !layout.hidden && history.length) messages.scrollTop = messages.scrollHeight;
+      latestButton.hidden = follow || distance() < FAR_FROM_BOTTOM;
+    }
+
+    let lastTop = 0;
+    messages.addEventListener("scroll", () => {
+      const gap = distance();
+      // 往上捲就停止跟隨；回到底部才恢復。內容變長造成的距離不算。
+      if (messages.scrollTop < lastTop - 1 && gap > NEAR_BOTTOM) follow = false;
+      else if (gap <= NEAR_BOTTOM) follow = true;
+      lastTop = messages.scrollTop;
+      layout.classList.toggle("is-scrolled", lastTop > 4);
+      latestButton.hidden = follow || gap < FAR_FROM_BOTTOM;
+    }, { passive: true });
+    const resize = new ResizeObserver(() => {
+      if (follow && history.length) messages.scrollTop = messages.scrollHeight;
+    });
+    resize.observe(messages);
+
+    // ---- 輸入區 ----
+
+    function grow() {
+      area.style.setProperty("height", "auto");
+      area.style.setProperty("height", `${Math.min(area.scrollHeight, 220)}px`);
+    }
+
+    function fill(text) {
+      area.value = text;
+      grow();
+      controls();
+      area.focus();
+      area.setSelectionRange(text.length, text.length);
     }
 
     function setFeedback(error) {
@@ -247,51 +425,79 @@ export default {
 
     function controls() {
       const locked = busy || sending;
-      create.hidden = layout.hidden || !history.length;
+      saveDraft(area.value);
+      create.hidden = !history.length;
       area.disabled = provider.disabled = create.disabled = locked;
-      send.hidden = locked;
+      send.hidden = busy;
       send.disabled = locked || !area.value.trim();
       stop.hidden = !busy;
       stop.disabled = stopping;
-      const label = stopping ? "停止中…" : busy ? "進行中" : sending ? "送出中…" : "";
-      if (status.textContent !== label) status.textContent = label;
-      status.classList.toggle("is-busy", busy || sending);
+      const label = stopping ? "停止中" : busy ? "回覆中" : sending ? "送出中" : "待命";
+      if (status.textContent !== label) status.replaceChildren(h("span", { class: locked ? "live-dot" : "dot st-idle" }), label);
+      drawFailures();
+    }
+
+    // ---- 訊息 ----
+
+    function drawFailures() {
+      for (const [index, message] of history.entries()) {
+        const row = rows.get(message.turn);
+        if (!row?.setFailed) continue;
+        const reply = history[index + 1];
+        const unanswered = !busy && !sending && (reply?.role !== "orchestrator" || reply.partial);
+        row.setFailed(unanswered ? message.error ?? (stoppedTurns.has(message.turn) ? "已停止" : NO_REPLY) : null, !area.value.trim(), Boolean(message.error));
+      }
     }
 
     function drawHistory() {
       const pendingUser = stream?.turn;
       const visible = pendingUser == null ? history : history.filter((message) => message.turn <= pendingUser);
-      const currentTurns = new Set(visible.map((message) => message.turn));
+      const turns = new Set(visible.map((message) => message.turn));
+      // 前面多出更早的訊息時整段重排，其餘情況只在尾端增加。
+      const oldest = rows.keys().next().value;
+      if (visible[0]?.turn < oldest) {
+        turns.clear();
+        for (const node of days.values()) node.remove();
+        days.clear();
+        stream?.row.root.remove();
+      }
       for (const [turn, row] of rows) {
-        if (currentTurns.has(turn)) continue;
+        if (turns.has(turn)) continue;
         row.root.remove();
         rows.delete(turn);
       }
-      for (const [index, message] of visible.entries()) {
+      const seen = new Set();
+      for (const message of visible) {
+        const day = new Date(message.at * 1000).toDateString();
         const value = message.turn === pendingUser ? { ...message, cards: [] } : message;
-        let row = rows.get(message.turn);
-        if (row) {
-          row.update(value);
-        } else {
-          row = messageRow(value);
-          rows.set(message.turn, row);
-          messages.append(row.root);
+        const row = rows.get(message.turn);
+        if (!seen.has(day)) {
+          seen.add(day);
+          if (!days.has(day)) days.set(day, h("div", { class: "day" }, h("span", null)));
+          const node = days.get(day);
+          const label = dayLabel(message.at);
+          if (node.firstChild.textContent !== label) node.firstChild.textContent = label;
+          if (row ? node.nextElementSibling !== row.root : !node.isConnected) row ? column.insertBefore(node, row.root) : column.append(node);
         }
-        if (row.note) {
-          const unanswered = !busy && visible[index + 1]?.role !== "orchestrator";
-          row.note.hidden = !unanswered;
-          if (unanswered) {
-            const label = stoppedTurns.has(message.turn) ? "已停止" : NO_REPLY;
-            if (row.note.textContent !== label) row.note.textContent = label;
-          }
+        if (row) row.update(value);
+        else {
+          const next = message.role === "user" ? userRow(value, fill) : assistantRow(value);
+          rows.set(message.turn, next);
+          column.append(next.root);
         }
       }
+      for (const [day, node] of days) {
+        if (seen.has(day)) continue;
+        node.remove();
+        days.delete(day);
+      }
       welcome.hidden = Boolean(history.length);
-      if (stream && !stream.row.root.isConnected) messages.append(stream.row.root);
+      if (stream && !stream.row.root.isConnected) column.append(stream.row.root);
     }
 
     function disconnect() {
       stream?.source.close();
+      cancelAnimationFrame(stream?.frame);
       stream?.row.root.remove();
       stream = null;
     }
@@ -300,11 +506,29 @@ export default {
       if (stream?.turn === user.turn) return;
       disconnect();
       const source = new EventSource("api/chat/stream?turn=" + user.turn);
-      const value = { ...selectedRoute, role: "orchestrator", at: Date.now() / 1000, text: "", cards: user.cards };
-      const row = messageRow(value, true);
-      const active = { turn: user.turn, source, row, interrupted: false };
+      const value = { ...selectedRoute, role: "orchestrator", at: user.at, text: "", cards: user.cards };
+      const row = assistantRow(value, true);
+      const active = { turn: user.turn, source, row, interrupted: false, frame: null };
       stream = active;
       let replay = "";
+      let cost = 0;
+      let painted = 0;
+
+      // 每一格畫面最多重畫一次；內容很長時再放慢，讓捲動保持順暢。
+      const paint = () => {
+        active.frame ??= requestAnimationFrame(function draw(now) {
+          if (stream !== active) return;
+          if (now - painted < cost * 6) {
+            active.frame = requestAnimationFrame(draw);
+            return;
+          }
+          active.frame = null;
+          painted = now;
+          const from = performance.now();
+          keepPlace(() => row.update(value));
+          cost = performance.now() - from;
+        });
+      };
 
       source.addEventListener("open", () => {
         if (stream !== active) return;
@@ -318,36 +542,33 @@ export default {
         // 重連會重播完整串流，等重播趕上目前顯示的字數再繼續更新。
         if (replay.length < value.text.length) return;
         value.text = replay;
-        followBottom(() => row.update(value));
+        paint();
       });
       source.addEventListener("route", (event) => {
         if (stream !== active) return;
         Object.assign(value, JSON.parse(event.data));
-        followBottom(() => row.update(value));
+        paint();
       });
       source.addEventListener("card", (event) => {
         if (stream !== active) return;
         const card = JSON.parse(event.data);
         value.cards = [...value.cards.filter((item) => item.id !== card.id), card];
-        followBottom(() => row.update(value));
+        paint();
         requestRefresh();
       });
       source.addEventListener("error", (event) => {
         if (stream !== active) return;
-        if (event instanceof MessageEvent) {
-          setFeedback({ message: TURN_ERROR });
-        } else {
-          active.interrupted = true;
-          setFeedback({ message: "串流連線中斷，正在同步對話紀錄。" });
-          requestRefresh();
-        }
+        // 有內容的 error 是這輪失敗，原因會留在訊息下方；沒有內容的是連線中斷。
+        if (event instanceof MessageEvent) return;
+        active.interrupted = true;
+        setFeedback({ message: "串流連線中斷，正在同步對話紀錄。" });
+        requestRefresh();
       });
       source.addEventListener("done", (event) => {
         if (stream !== active) return;
         source.close();
         active.finished = true;
         const result = JSON.parse(event.data).status;
-        if (result === "error") setFeedback({ message: TURN_ERROR });
         if (result === "stopped") {
           stoppedTurns.add(user.turn);
           setFeedback(null);
@@ -368,21 +589,21 @@ export default {
         const { turn } = await post("/chat", { text, ...(provider.value ? { provider: provider.value } : {}) });
         if (disposed) return;
         area.value = "";
+        grow();
         const user = { turn, role: "user", at: Date.now() / 1000, text, cards: [] };
-        followBottom(() => {
-          history = [...history.filter((message) => message.turn < turn), user];
-          busy = true;
-          connect(user);
-          drawHistory();
-          controls();
-        });
+        history = [...history.filter((message) => message.turn < turn), user];
+        busy = true;
+        connect(user);
+        drawHistory();
+        controls();
+        scrollToEnd();
       } catch (error) {
-        if (!disposed) setFeedback(chatError(error));
+        if (!disposed) setFeedback(error);
       } finally {
         sending = false;
         if (!disposed) {
           controls();
-          if (!busy && restoreFocus) area.focus({ preventScroll: true });
+          if (restoreFocus) (busy ? stop : area).focus({ preventScroll: true });
           requestRefresh();
         }
       }
@@ -398,7 +619,7 @@ export default {
         if (!result.stopping) stopping = false;
       } catch (error) {
         stopping = false;
-        if (!disposed) setFeedback(chatError(error));
+        if (!disposed) setFeedback(error);
       } finally {
         if (!disposed) {
           controls();
@@ -407,14 +628,19 @@ export default {
       }
     }
 
-    area.addEventListener("input", controls);
+    area.addEventListener("input", () => {
+      grow();
+      controls();
+    });
     provider.addEventListener("change", previewRoute);
     area.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       form.requestSubmit();
     });
+    area.value = readDraft();
     controls();
+    if (area.value) requestAnimationFrame(grow);
 
     function drawGuide() {
       if (!data) return;
@@ -427,25 +653,22 @@ export default {
       if (key === draftKey) return;
       draftKey = key;
       draftBar.hidden = !drafts.length;
-      draftBar.replaceChildren(...(drafts.length ? [
-        h("div", { class: "chat-drafts-head" },
-          h("strong", null, `${drafts.length} 個職位草稿待核准`),
-          h("a", { class: "link small", href: "#/roles" }, "到職位頁檢視定義"),
-        ),
-        ...drafts.map((role) => h("div", { class: "chat-draft" },
-          h("span", { class: "chat-draft-name" }, mono(role.id), role.version != null ? ` v${role.version}` : ""),
-          keepDraft(`approve:${role.id}:${role.version}`, () => action({
-            text: "核准", iconName: "check", tone: "quiet",
-            confirm: {
-              title: `核准 ${role.id} v${role.version ?? "?"}？`,
-              body: "會先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
-              okText: "確認核准", tone: "warn",
-            },
-            run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
-            success: () => `已核准 ${role.id}，現在可以被派工。`,
-          })),
-        )),
-      ] : []));
+      draftBar.replaceChildren(...drafts.map((role) => h("div", { class: "draft-line" },
+        monogram(role.id, { size: 26 }),
+        h("div", { class: "draft-text" },
+          h("span", null, "新職位 ", h("strong", null, role.id), " 等你核准"),
+          h("a", { class: "link small", href: "#/roles" }, "檢視定義")),
+        keepDraft(`approve:${role.id}:${role.version}`, () => action({
+          text: "核准", iconName: "check", tone: "quiet",
+          confirm: {
+            title: `核准 ${role.id} v${role.version ?? "?"}？`,
+            body: "會先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
+            okText: "確認核准", tone: "warn",
+          },
+          run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
+          success: () => `已核准 ${role.id}，現在可以被派工。`,
+        })),
+      )));
     }
 
     function previewRoute() {
@@ -457,22 +680,26 @@ export default {
         } else {
           const { preferred_cli, fallback_cli } = role.routing;
           const model = modelLabel(role.resolved[preferred_cli]);
-          preview = `自動：偏好 ${preferred_cli}${model ? `（${model}）` : ""}`;
-          if (fallback_cli !== preferred_cli) preview += ` → 備援 ${fallback_cli}`;
+          preview = `偏好 ${preferred_cli}${model ? `（${model}）` : ""}`;
+          if (fallback_cli !== preferred_cli) preview += `，備援 ${fallback_cli}`;
         }
       }
-      if (routePreview.textContent !== preview) routePreview.textContent = preview;
+      if (routePreview.textContent !== preview) {
+        routePreview.textContent = preview;
+        routePreview.dataset.tip = preview;
+      }
       routePreview.hidden = !preview;
     }
 
     function renderSnapshot(next) {
       data = next;
+      const wasHidden = layout.hidden;
       drawGuide();
       const available = next.providers.join(",");
       if (available !== providerKey) {
         providerKey = available;
         const selected = provider.value;
-        provider.replaceChildren(h("option", { value: "" }, "自動"),
+        provider.replaceChildren(h("option", { value: "" }, "自動選擇"),
           ...next.providers.map((name) => h("option", { value: name }, PROVIDER_LABELS[name])),
         );
         if (next.providers.includes(selected)) provider.value = selected;
@@ -486,13 +713,13 @@ export default {
         const byId = new Map(open.map((card) => [card.id, card]));
         const recent = next.history.messages.flatMap((message) => message.cards).reverse();
         const ordered = new Set([...recent.map((card) => card.id), ...byId.keys()]);
-        cards = [...ordered].filter((id) => byId.has(id)).slice(0, 4).map((id) => byId.get(id));
+        cards = [...ordered].filter((id) => byId.has(id)).slice(0, 8).map((id) => byId.get(id));
       }
       const key = JSON.stringify(cards);
       if (key !== sideKey) {
         sideKey = key;
-        sidebarCards.replaceChildren(...(cards?.length ? cards.map(cardLink) : [
-          h("p", { class: "chat-side-empty" }, cards ? "目前沒有進行中的卡片。" : "暫時讀不到看板。"),
+        sideCards.replaceChildren(...(cards?.length ? cards.map(cardLink) : [
+          h("p", { class: "chat-side-empty" }, cards ? "目前沒有進行中的卡片。調度助理開卡後會列在這裡。" : "暫時讀不到看板。"),
         ]));
       }
       const snapshot = next.history;
@@ -503,25 +730,31 @@ export default {
         if (stream.interrupted) setFeedback(null);
         disconnect();
       }
+      const focusStop = document.activeElement === stop;
       history = snapshot.messages;
+      earlier.hidden = !snapshot.earlier;
       if (snapshot.busy && user) connect(user, snapshot.provider);
       busy = snapshot.busy || Boolean(stream);
       if (!busy) stopping = false;
       drawHistory();
       controls();
+      if (focusStop && !busy) area.focus({ preventScroll: true });
+      if (wasHidden && !layout.hidden) requestAnimationFrame(() => scrollToEnd());
     }
 
     function update(next) {
-      followBottom(() => renderSnapshot(next));
+      keepPlace(() => renderSnapshot(next));
     }
 
     update.route = (next) => {
       route = next;
-      followBottom(drawGuide);
+      keepPlace(drawGuide);
     };
     update.dispose = () => {
       disposed = true;
+      resize.disconnect();
       disconnect();
+      turnLimit = PAGE_TURNS;
     };
     return update;
   },

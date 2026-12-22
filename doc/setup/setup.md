@@ -19,6 +19,9 @@
 
 ## 常見問題
 
-- 顯示「埠 … 已被占用」：Agent Org 多半已在另一個視窗執行，直接開啟訊息中的網址即可；或用 `uv run org start --port <其他埠>`。
+- 再次啟動時顯示 Agent Org 已在執行：網頁會直接開啟，不會啟動第二份。
+- 顯示「埠 … 已被占用」：這個埠被其他程式使用。關閉該程式，或用 `uv run org start --port <其他埠>`。
+- 顯示「這個 runtime 上次沒有刪除完成」：執行 `uv run python .agents/skills/run-agent-org/reset-runtime.py --delete <runtime 路徑>` 再刪除一次，或把 `runner/config.yaml` 的 `runtime_root` 改成其他目錄。
+- 顯示「無法在…建立鎖定檔」：`runtime_root` 的上層目錄不能寫入。調整權限，或改用其他目錄。
 - `uv run org` 顯示 program not found：執行 `uv sync --reinstall-package agent-org`，再以 `uv run org --help` 確認。
 - Windows 上 codex 沙盒留下無法刪除的快取目錄：參考 [CLI adapter 的實測與清理說明](../agent-org-bootstrap/cli-adapters.md)。

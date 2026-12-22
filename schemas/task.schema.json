@@ -4,17 +4,21 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "id", "title", "description", "acceptance", "kind", "project", "role_id",
+    "title", "description", "acceptance", "kind", "project", "role_id",
     "scope", "labels", "context"
   ],
   "properties": {
-    "id": {"$ref": "#/$defs/text"},
+    "id": {
+      "description": "Assigned by the board when omitted. It also names a branch and a directory.",
+      "type": "string",
+      "pattern": "^(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])$)[A-Za-z0-9][A-Za-z0-9_-]{0,127}$(?!\\n)"
+    },
     "title": {"$ref": "#/$defs/text"},
-    "description": {"$ref": "#/$defs/text"},
-    "acceptance": {"$ref": "#/$defs/textList"},
-    "kind": {"enum": ["task", "role_request", "human_action"]},
-    "project": {"$ref": "#/$defs/text"},
-    "role_id": {"$ref": "#/$defs/text"},
+    "description": {"$ref": "#/$defs/text", "description": "Everything the executor needs. It sees no other conversation."},
+    "acceptance": {"$ref": "#/$defs/textList", "description": "Conditions for done that can be checked."},
+    "kind": {"enum": ["task", "role_request", "human_action"], "description": "Only a task is dispatched. The others ask a person."},
+    "project": {"$ref": "#/$defs/text", "description": "A registered project id."},
+    "role_id": {"$ref": "#/$defs/text", "description": "An active role id."},
     "lane_id": {"$ref": "#/$defs/text"},
     "model_tier": {"enum": ["high", "medium", "low"]},
     "provider_pref": {
@@ -26,7 +30,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["paths"],
-      "properties": {"paths": {"$ref": "#/$defs/textList"}}
+      "properties": {"paths": {"$ref": "#/$defs/textList", "description": "Globs the card may change. An empty list means the whole repository."}}
     },
     "labels": {"$ref": "#/$defs/textList"},
     "context": {

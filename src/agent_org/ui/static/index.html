@@ -2,35 +2,45 @@
 <html lang="zh-Hant-TW">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <meta name="org-token" content="">
   <title>對話 · Agent Org</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css">
+  <script src="boot.js"></script>
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/chat.css">
+  <link rel="stylesheet" href="css/board.css">
+  <link rel="stylesheet" href="css/pages.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
   <div class="app">
+    <header class="topbar">
+      <svg class="brand-mark" viewBox="0 0 22 22" aria-hidden="true"><rect x="1" y="2" width="5.5" height="18" rx="1.5"/><rect x="8.25" y="2" width="5.5" height="12" rx="1.5"/><rect x="15.5" y="2" width="5.5" height="7" rx="1.5"/></svg>
+      <span class="topbar-title" id="topbar-title">Agent Org</span>
+      <span class="sync-dot is-wait" id="topbar-sync"></span>
+      <button type="button" class="icon-btn" id="topbar-jump" aria-label="搜尋或跳到"></button>
+    </header>
     <aside class="nav" aria-label="主要導覽">
       <a class="brand" href="#/chat" aria-label="Agent Org 對話首頁">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-text">
-          <span class="brand-name">Agent Org</span>
-          <span class="brand-sub">營運狀態</span>
-        </span>
+        <svg class="brand-mark" viewBox="0 0 22 22" aria-hidden="true"><rect x="1" y="2" width="5.5" height="18" rx="1.5"/><rect x="8.25" y="2" width="5.5" height="12" rx="1.5"/><rect x="15.5" y="2" width="5.5" height="7" rx="1.5"/></svg>
+        <span>Agent Org</span>
       </a>
+      <button type="button" class="jump" id="jump"></button>
       <nav class="nav-links" id="nav"></nav>
+      <section class="roster" id="roster" aria-label="當班" hidden></section>
       <div class="nav-foot">
-        <div class="sync" id="sync" role="status" aria-live="polite"></div>
-        <div class="theme" id="theme" role="group" aria-label="主題"></div>
+        <div class="sync" id="sync" data-tip="每 5 秒讀取一次"></div>
+        <div class="theme" role="group" aria-label="主題"></div>
       </div>
     </aside>
     <main class="main" id="main" tabindex="-1">
-      <div class="offline" id="offline" hidden></div>
-      <div id="view"></div>
+      <div class="offline" id="offline" role="status" hidden></div>
+      <div id="view"><p class="boot-wait">介面還沒有載入完成。如果一直停在這裡，請重新整理頁面。</p><noscript><p>這個介面需要 JavaScript。</p></noscript></div>
     </main>
+    <nav class="tabbar" id="tabbar" aria-label="主要導覽"></nav>
   </div>
   <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
   <div class="toasts" id="toasts" aria-live="polite"></div>

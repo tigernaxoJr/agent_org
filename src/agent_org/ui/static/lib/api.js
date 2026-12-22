@@ -7,16 +7,62 @@ export class ApiError extends Error {
   }
 }
 
+let generation = null;
+
+// 外殼與頁面常在同一刻讀同一個端點：進行中的請求共用一次連線，但各自解析，互不影響。
+const inflight = new Map();
+// 看板沒有變動時伺服器只回 304，沿用上一次的內容。只留在記憶體，不進瀏覽器快取。
+const latest = new Map();
+
+async function read(path) {
+  const known = latest.get(path);
+  const headers = { Accept: "application/json", ...(known && { "If-None-Match": known.etag }) };
+  const response = await fetch(`api${path}`, { cache: "no-store", headers });
+  const generation = response.headers.get("X-Org-Generation");
+  if (known && response.status === 304) return { ...known, generation };
+  const etag = response.headers.get("ETag");
+  const result = { ok: response.ok, status: response.status, etag, generation, text: await response.text() };
+  if (etag && response.ok) {
+    latest.delete(path);
+    latest.set(path, result);
+    if (latest.size > 20) latest.delete(latest.keys().next().value);
+  }
+  return result;
+}
+
+function request(path) {
+  let pending = inflight.get(path);
+  if (!pending) {
+    pending = read(path)
+      .finally(() => {
+        if (inflight.get(path) === pending) inflight.delete(path);
+      });
+    inflight.set(path, pending);
+  }
+  return pending;
+}
+
+// 寫入之後的讀取不可以搭上寫入前就送出的請求。
+export function forgetInflight() {
+  inflight.clear();
+}
+
 export async function get(path) {
   let response;
   try {
-    response = await fetch(`api${path}`, { cache: "no-store", headers: { Accept: "application/json" } });
+    response = await request(path);
   } catch {
     throw new ApiError(0, "無法連線到 Runner 的讀取 API");
   }
+  const next = response.generation;
+  if (next && generation && next !== generation) {
+    location.reload();
+    throw new ApiError(0, "正在重新連線到 Agent Org");
+  }
+  if (next) generation = next;
   let body = null;
   try {
-    body = await response.json();
+    body = JSON.parse(response.text);
   } catch {
     // 非 JSON 回應交由下方狀態碼處理。
   }

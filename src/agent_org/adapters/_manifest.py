@@ -28,10 +28,13 @@ from agent_org.adapters.observations import grouped_windows, rate_windows
 from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
 from agent_org.config import read_yaml
 
-_CAPABILITY_ALIASES = {
+_CAPABILITIES = {member.value: member for member in Capability} | {
     "write_scope": Capability.WORKSPACE_WRITE_SANDBOX,
     "mcp_inline": Capability.MCP_STDIO,
 }
+_HELP_FLAG = re.compile(r"(?<![\w-])--?[a-zA-Z][\w-]*")
+# Broken input for a JSON parser. Deep nesting raises RecursionError.
+_JSON_ERRORS = (ValueError, RecursionError)
 
 
 class _CaptureOptions(TypedDict, total=False):
@@ -39,20 +42,49 @@ class _CaptureOptions(TypedDict, total=False):
     on_stdout: Callable[[str], None]
 
 
-def _assistant_text(record: dict[str, Any], kind: str) -> str | None:
-    if kind == "agent_message" and record.get("type") == "item.completed":
-        item = record.get("item")
-        if isinstance(item, dict) and item.get("type") == "agent_message":
-            text = item.get("text")
-            return text if isinstance(text, str) else None
-    if kind == "text_delta" and record.get("type") == "stream_event":
-        event = record.get("event")
-        if isinstance(event, dict) and event.get("type") == "content_block_delta":
-            delta = event.get("delta")
-            if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                text = delta.get("text")
-                return text if isinstance(text, str) else None
-    return None
+def _well_formed(text: str) -> str:
+    """Join surrogate pairs and replace lone halves, which UTF-8 and SQLite reject."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+class _TextStream:
+    """Deliver assistant text as it arrives, with a blank line between messages."""
+
+    def __init__(self, kind: str, emit: Callable[[str], None]) -> None:
+        self.kind = kind
+        self.emit = emit
+        self.started = self.new_message = False
+        self.half = ""
+
+    def feed(self, record: dict[str, Any]) -> None:
+        text: object = None
+        if self.kind == "agent_message" and record.get("type") == "item.completed":
+            item = record.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                self.new_message, text = True, item.get("text")
+        elif self.kind == "text_delta" and record.get("type") == "stream_event":
+            event = record.get("event")
+            if isinstance(event, dict) and event.get("type") == "message_start":
+                self.new_message = True
+            elif isinstance(event, dict) and event.get("type") == "content_block_delta":
+                delta = event.get("delta")
+                if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                    text = delta.get("text")
+        if not isinstance(text, str) or not text:
+            return
+        if self.new_message and self.started:
+            text = f"\n\n{text}"
+        self.started, self.new_message = True, False
+        text = self.half + text
+        # An emoji can be split between two updates.
+        self.half = text[-1] if "\ud800" <= text[-1] <= "\udbff" else ""
+        if text := text.removesuffix(self.half):
+            self.emit(_well_formed(text))
+
+    def close(self) -> None:
+        if self.half:
+            self.emit(_well_formed(self.half))
+            self.half = ""
 
 
 def _objects(text: str, output_format: str) -> list[dict[str, Any]]:
@@ -60,19 +92,38 @@ def _objects(text: str, output_format: str) -> list[dict[str, Any]]:
     if output_format in {"json", "jsonl_or_json"}:
         try:
             obj = json.loads(text)
-        except ValueError:
+        except _JSON_ERRORS:
             pass
         else:
             return [obj] if isinstance(obj, dict) else []
-    if output_format != "json":
-        for line in text.splitlines():
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
+    if output_format == "json":
+        # The object may span lines and follow or precede a notice.
+        decoder, end = json.JSONDecoder(), 0
+        for start in re.finditer(r"^[ \t]*\{", text, re.MULTILINE):
+            if start.end() > end:
+                try:
+                    obj, end = decoder.raw_decode(text, start.end() - 1)
+                except _JSON_ERRORS:
+                    continue
                 records.append(obj)
+        return records
+    # splitlines() would also split at characters that JSON strings may contain, such as U+2028.
+    for line in text.split("\n"):
+        try:
+            obj = json.loads(line)
+        except _JSON_ERRORS:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
     return records
+
+
+def _shorten(prompt: str, part: str, excess: int) -> str:
+    kept = part[: max(0, len(part) - excess - 200)].rstrip()
+    return prompt.replace(part, (
+        f"{kept}\n[{len(part) - len(kept)} more characters were cut to fit the command line. "
+        "If this came from a file in the working directory, read the rest there.]"
+    ), 1)
 
 
 def _token(raw: Mapping[str, object], key: str) -> int | None:
@@ -113,14 +164,10 @@ def parse_model_list(text: str, spec: Mapping[str, Any]) -> tuple[ModelOption, .
     """Parse ``list_models`` output: ``tsv`` (name, label per line) or ``json``."""
     options: dict[str, ModelOption] = {}
     if spec.get("format") == "json":
-        try:
-            data = json.loads(text)
-        except ValueError:
-            return ()
         fields = spec.get("fields", {})
         hidden = spec.get("hidden", {})
-        items = _pick(data, spec["items"]) if spec.get("items") else data
-        for item in items if isinstance(items, list) else []:
+        found = (_pick(record, spec["items"]) for record in _objects(text, "jsonl_or_json"))
+        for item in next((items for items in found if isinstance(items, list)), []):
             if not isinstance(item, dict) or any(item.get(k) == v for k, v in hidden.items()):
                 continue
             name = _pick(item, fields.get("name", "name"))
@@ -131,14 +178,16 @@ def parse_model_list(text: str, spec: Mapping[str, Any]) -> tuple[ModelOption, .
             if "efforts" in fields:
                 listing, _, key = fields["efforts"].partition("[].")
                 raw = _pick(item, listing)
+                levels = [_pick(entry, key) if key else entry for entry in raw] if isinstance(raw, list) else []
                 efforts = tuple(
-                    value for entry in raw if isinstance(entry, dict)
-                    and isinstance(value := entry.get(key), str) and _MODEL_TOKEN.fullmatch(value)
-                ) if isinstance(raw, list) else ()
+                    value for value in levels if isinstance(value, str) and _MODEL_TOKEN.fullmatch(value)
+                )
             default = _pick(item, fields["default_effort"]) if "default_effort" in fields else None
+            resolved = _pick(item, fields["resolved"]) if "resolved" in fields else None
             options.setdefault(name, ModelOption(
                 name, label if isinstance(label, str) else None, efforts,
                 default if isinstance(default, str) and default in efforts else None,
+                resolved if isinstance(resolved, str) else None,
             ))
     else:
         for line in text.splitlines():
@@ -166,10 +215,9 @@ class ManifestAdapter:
 
     @property
     def capabilities(self) -> frozenset[Capability]:
-        known = {member.value: member for member in Capability} | _CAPABILITY_ALIASES
         return frozenset(
-            known[name] for name, description in self._spec.items()
-            if description and name in known and (
+            _CAPABILITIES[name] for name, description in self._spec.items()
+            if description and name in _CAPABILITIES and (
                 not isinstance(description, dict)
                 or description.get("platform", sys.platform) == sys.platform
             )
@@ -209,6 +257,15 @@ class ManifestAdapter:
                 env[name] = f"{current} {options}" if current else options
         return env
 
+    @staticmethod
+    def _flags(spec: object) -> set[str]:
+        """The flags a capability adds to a headless run. ``cmd`` is a command of its own."""
+        lists = [value for key, value in spec.items() if key != "cmd"] if isinstance(spec, dict) else []
+        return {
+            part for value in lists if isinstance(value, list)
+            for part in value if isinstance(part, str) and _HELP_FLAG.fullmatch(part)
+        }
+
     def sandbox_cleanup(
         self, parent: Path, directory: str, *, config_dir: Path | None = None
     ) -> None:
@@ -226,6 +283,7 @@ class ManifestAdapter:
         try:
             return _process.capture(
                 self._spec[name]["cmd"], cwd or Path.cwd(), self._env(config_dir), timeout_seconds,
+                stdin=self._spec[name].get("stdin"),
             )
         except OSError:
             return None
@@ -251,7 +309,8 @@ class ManifestAdapter:
         return completed.returncode == int(self._spec["auth_status"]["ok_exit"])
 
     def login(self, *, config_dir: Path | None = None) -> int:
-        return subprocess.run(self._spec["login"]["cmd"], env=self._env(config_dir), check=False).returncode
+        env = self._env(config_dir)
+        return subprocess.run(_process.program(self._spec["login"]["cmd"], env), env=env, check=False).returncode
 
     def quota_snapshot(self, *, config_dir: Path | None = None) -> tuple[Quota, ...]:
         spec = self._spec.get("quota_snapshot")
@@ -279,29 +338,25 @@ class ManifestAdapter:
         return parse_model_list(completed.stdout, spec)
 
     def offline_contract(self) -> set[Capability]:
-        """Check the installed CLI's non-billing headless syntax after an upgrade."""
-        command = self._spec["run_headless"]["cmd"]
+        """Capabilities whose flags the installed CLI still lists in its help."""
+        headless = self._spec["run_headless"]
+        command = headless["cmd"]
         prefix = command[:2] if len(command) > 1 and not command[1].startswith("-") else command[:1]
-        try:
-            completed = _process.capture([*prefix, "--help"], Path.cwd(), self._env(None), 15)
-        except OSError:
-            return set()
-        if completed.returncode != 0:
-            return set()
-        flags = set(re.findall(r"(?<![\w-])--?[a-zA-Z][\w-]*", completed.stdout))
-        required = {part for part in command if part.startswith("-")}
+        completed = _process.capture([*prefix, "--help"], Path.cwd(), self._env(None), 15)
+        completed.check_returncode()
+        # Some CLIs print their help on standard error.
+        flags = set(_HELP_FLAG.findall(completed.stdout + completed.stderr))
+        required = {part for part in command if _HELP_FLAG.fullmatch(part)} | self._flags(headless)
+        # The prompt, model, tool limits and isolation apply to every run.
+        for name, spec in self._spec.items():
+            if name not in _CAPABILITIES:
+                required |= self._flags(spec)
         if not required <= flags:
             return set()
-        passed = {Capability.RUN_HEADLESS}
-        cwd = self._spec["set_cwd"]
-        if cwd is True or (isinstance(cwd, dict) and cwd["args"][0] in flags):
-            passed.add(Capability.SET_CWD)
-        # Help confirms syntax. Session, usage and write/MCP behavior require live validation.
-        if self.auth_status() is not None:
-            passed.add(Capability.AUTH_STATUS)
-        if self.quota_snapshot():
-            passed.add(Capability.QUOTA_SNAPSHOT)
-        return passed
+        return {
+            _CAPABILITIES[name] for name, spec in self._spec.items()
+            if name in _CAPABILITIES and self._flags(spec) <= flags
+        } & self.capabilities
 
     def _tool_args(self, tools: Mapping[str, Sequence[str]] | None, scoped: bool) -> list[str]:
         spec = self._spec["tool_allowlist"]
@@ -389,7 +444,8 @@ class ManifestAdapter:
     def _headless_command(
         self, request: RunRequest, instructions: str,
         tools: Mapping[str, Sequence[str]] | None,
-    ) -> list[str]:
+    ) -> tuple[list[str], str | None]:
+        """The command, and the prompt when the CLI reads it from standard input."""
         cwd = request.cwd.resolve()
         root = request.writable_root
         scoped = root is not None
@@ -402,7 +458,10 @@ class ManifestAdapter:
         if request.session_id and request.session_id.startswith("-"):
             raise ValueError("Invalid session ID")
         headless = self._spec["run_headless"]
-        argv = list(headless["cmd"]) + list(headless.get("extra", []))
+        argv = list(headless["cmd"])
+        if request.on_text:
+            argv += self._args("headless_text_stream")
+        argv += headless.get("extra", [])
         argv += self._common_args(cwd, instructions, request.mcp_cmd, tools, scoped)
         if request.model:
             argv += self._args("model", model=request.model)
@@ -423,7 +482,9 @@ class ManifestAdapter:
         if request.allow_outbox and not self._spec["mcp_inline"]:
             prefix.append(OUTBOX_INSTRUCTIONS.rstrip())
         prompt = "\n\n".join([*prefix, request.prompt])
-        return argv + self._args("prompt", prompt=prompt)
+        if self._spec["prompt"].get("stdin"):
+            return argv + self._args("prompt"), prompt
+        return argv + self._args("prompt", prompt=prompt), None
 
     def _per_call_usage(
         self, request: RunRequest, session: str | None, total: Usage | None,
@@ -457,7 +518,8 @@ class ManifestAdapter:
         records = _objects(completed.stdout, rules["format"])
         session = None
         total = None
-        failure = False
+        # A finished CLI that printed nothing we can read did not do the work.
+        failure = not records and completed.returncode == 0
         compactions = 0
         message = None
         errors = [completed.stderr]
@@ -471,7 +533,7 @@ class ManifestAdapter:
             else:
                 text = None
             if isinstance(text, str) and text.strip():
-                message = text
+                message = _well_formed(text)
             if event == "context.compacted" or (
                 event == "system" and record.get("subtype") == "compact_boundary"
             ) or (event == "item.completed" and isinstance(record.get("item"), dict)
@@ -496,6 +558,9 @@ class ManifestAdapter:
                     errors.extend(str(record[key]) for key in keys if key in record)
                 else:
                     errors.append(json.dumps(record))
+            elif event is not None and event == rules.get("success_event"):
+                failure = False
+                errors = [completed.stderr]
         error = None
         if failure or completed.returncode:
             if not records:
@@ -569,28 +634,40 @@ class ManifestAdapter:
         self, request: RunRequest, *, instructions: str = "",
         tools: Mapping[str, Sequence[str]] | None = None,
     ) -> RunResult:
+        instructions = instructions or request.instructions
         try:
-            argv = self._headless_command(request, instructions or request.instructions, tools)
+            env = self._headless_env(request)
+            argv, prompt = self._headless_command(request, instructions, tools)
+            for part in filter(None, request.shortenable):
+                if not (excess := _process.excess_length(_process.program(argv, env))):
+                    break
+                request = replace(request, prompt=_shorten(request.prompt, part, excess))
+                argv, prompt = self._headless_command(request, instructions, tools)
+            if excess := _process.excess_length(_process.program(argv, env)):
+                return RunResult(
+                    exit_code=1, error=RunError.TOO_LONG, model=request.model,
+                    cli_version=self._cli_version,
+                    stderr=f"要交給 {self.provider} 的內容比命令列上限多了約 {excess} 個字元，所以沒有執行。"
+                    "請縮短內容，或改用 codex、claude。",
+                )
             started_at = time()
             options: _CaptureOptions = {}
             if request.cancelled:
                 options["cancelled"] = request.cancelled
-            stream = self._spec.get("headless_text_stream")
-            if stream and (emit := request.on_text):
-                position = len(self._spec["run_headless"]["cmd"])
-                argv[position:position] = stream.get("args", [])
+            text = None
+            if (stream := self._spec.get("headless_text_stream")) and request.on_text:
+                text = _TextStream(stream["event"], request.on_text)
 
-                def on_line(line: str) -> None:
+                def on_line(line: str, feed: Callable[[dict[str, Any]], None] = text.feed) -> None:
                     for record in _objects(line, "jsonl"):
-                        if text := _assistant_text(record, stream["event"]):
-                            emit(text)
+                        feed(record)
 
                 options["on_stdout"] = on_line
             completed = _process.capture(
-                argv, request.cwd.resolve(), self._headless_env(request),
-                request.timeout_seconds,
-                **options,
+                argv, request.cwd.resolve(), env, request.timeout_seconds, stdin=prompt, **options,
             )
+            if text:
+                text.close()
         except (OSError, ValueError) as error:
             return RunResult(
                 exit_code=1, stderr=str(error), error=RunError.OTHER, model=request.model,
@@ -627,7 +704,8 @@ class ManifestAdapter:
                         stream.write(content)
                 except FileExistsError:
                     print(content, flush=True)
-            return subprocess.run(argv, cwd=cwd, env=self._env(config_dir), check=False).returncode
+            env = self._env(config_dir)
+            return subprocess.run(_process.program(argv, env), cwd=cwd, env=env, check=False).returncode
         except OSError:
             return 127
         finally:

@@ -1,25 +1,35 @@
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
-from time import time
+from threading import Event, Thread
+from time import monotonic, time
 
 import pytest
 import yaml
 
 from agent_org import api
-from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
+from agent_org.adapters.base import (
+    Capability,
+    Quota,
+    RunError,
+    RunRequest,
+    RunResult,
+    Usage,
+)
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.observations import grouped_windows, rate_windows
-from agent_org.adapters.registry import AdapterRegistry
+from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api.http import _response, server
 from agent_org.board import Board, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
-from agent_org.runner.providers import ProviderRouter, login
-from agent_org.state import RuntimeState, Session, SessionKey
+from agent_org.runner.providers import ProviderRouter, Route, login
+from agent_org.runner.sessions import execute_session
+from agent_org.state import RuntimeState, Session, SessionKey, provider_records
 
 
 def test_session_lease_is_atomic_across_connections_and_fences_expired_holder(tmp_path):
@@ -79,6 +89,32 @@ def test_forks_share_parent_baseline_and_exclude_parent_writers(tmp_path):
     assert store.acquire_fork(key, "child-c", expires, max_idle=60) is None
 
 
+def test_new_runtime_waits_for_another_process_opening_it(tmp_path):
+    with ThreadPoolExecutor(max_workers=1) as pool, closing(
+        sqlite3.connect(tmp_path / "state.db", isolation_level=None)
+    ) as other:
+        # SQLite refuses a change of journal mode at once while another process writes.
+        other.execute("BEGIN IMMEDIATE")
+        opening = pool.submit(RuntimeState, tmp_path)
+        with pytest.raises(TimeoutError):
+            opening.result(timeout=0.3)
+        other.execute("COMMIT")
+        assert opening.result(timeout=5).accounts("codex") == []
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_lane_lease_left_by_a_killed_process_is_released(tmp_path, keep):
+    store = RuntimeState(tmp_path)
+    key, other = (SessionKey("dev", "1", "codex", "default", "model", lane) for lane in ("human:a", "human:b"))
+    assert store.acquire(key, "first", time() + 60) is not None
+    store.finish(key, "first", update=Session("saved", str(tmp_path), time(), None, 0, None))
+    assert store.acquire(key, "killed", time() + 60) and store.acquire(other, "running", time() + 60)
+    assert store.acquire(key, "next", time() + 60) is None
+    store.release_lane("dev", "human:a", keep_session=keep)
+    assert store.acquire(key, "next", time() + 60).session_id == ("saved" if keep else None)
+    assert store.acquire(other, "next", time() + 60) is None
+
+
 class ProfileAdapter(FakeAdapter):
     provider = "codex"
     capabilities = FakeAdapter.capabilities | {
@@ -95,6 +131,7 @@ class ProfileAdapter(FakeAdapter):
         self.expired_dir = None
         self.manifest = {"verified_with": "codex-cli 1.2.3"}
         self.installed = "codex-cli 1.2.3"
+        self.missing = set()
 
     def version(self, *, config_dir=None):
         return self.installed
@@ -107,7 +144,7 @@ class ProfileAdapter(FakeAdapter):
         return self.expired_dir is None or config_dir != self.expired_dir
 
     def offline_contract(self):
-        return {Capability.RUN_HEADLESS, Capability.SET_CWD}
+        return self.capabilities - self.missing
 
 
 def test_profile_login_version_downgrade_and_capacity_routing(
@@ -206,27 +243,158 @@ def test_profile_login_version_downgrade_and_capacity_routing(
     [request] = store.list(state="queued")
     assert request["kind"] == "human_action"
     assert request["title"] == "需要人類：重新登入 codex/backup"
+
+    def report():
+        return {row["capability"]: row["state"] for row in api.providers(runtime)["adapters"]}
+
+    adapter.installed = "codex-cli 1.3.0"
+    router.refresh()
+    assert router.enabled["codex"][1] == adapter.capabilities and not router.problems
+    assert report()["version"] == "changed" and report()["resume"] == "ok"
+    adapter.missing = {Capability.RUN_HEADLESS}
+    router.refresh()
+    assert Capability.RUN_HEADLESS not in router.enabled["codex"][1]
+    assert "1.3.0" in router.unavailable(["codex"]) and "少了" in router.unavailable(["codex"])
+    adapter.missing = set()
     adapter.installed = "codex-cli 2.0.0"
     router.refresh()
-    assert Capability.RUN_HEADLESS in router.enabled["codex"][1]
-    assert Capability.RESUME not in router.enabled["codex"][1]
-    report = {
-        row["capability"]: row["state"] for row in api.providers(runtime)["adapters"]
-    }
-    assert report["version"] == "changed"
-    assert report["resume"] == "unknown"
+    assert not router.enabled["codex"][1]
+    assert "2.0.0" in router.unavailable(["codex"]) and "主版號" in router.unavailable(["codex"])
+    assert report()["version"] == "changed" and report()["resume"] == "unknown"
+
+
+def _router(tmp_path, adapters, store=None):
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        adapter = adapters.get(provider)
+        registry.register(provider, lambda adapter=adapter: adapter or FakeAdapter([]))
+    config = RunnerConfig(tmp_path / "runtime", Limits(1000, 1000, 1))
+    return ProviderRouter(tmp_path, config, registry, store=store)
+
+
+class Probed(ProfileAdapter):
+    """Counts its probes, which can be made to wait."""
+
+    def __init__(self, provider="codex"):
+        super().__init__()
+        self.provider = provider
+        self.calls = []
+        self.waits = {}
+        self.status = True
+
+    def _called(self, name):
+        self.calls.append(name)
+        if name in self.waits:
+            assert self.waits[name].wait(5)
+
+    def version(self, *, config_dir=None):
+        self._called("version")
+        return self.installed
+
+    def auth_status(self, *, config_dir=None):
+        self._called("auth")
+        return self.status
+
+    def quota_snapshot(self, *, config_dir=None):
+        self._called("quota")
+        return ()
+
+
+def test_probes_are_shared_reused_and_do_not_wait_for_quota(tmp_path):
+    codex, claude = Probed("codex"), Probed("claude")
+    codex.waits["quota"], hold = Event(), Event()
+    router = _router(tmp_path, {"codex": codex, "claude": claude})
+    router.refresh(["codex"], wait_for_quota=False)
+    assert Capability.RUN_HEADLESS in router.enabled["codex"][1] and not claude.calls
+    codex.waits["quota"].set()
+    calls = list(codex.calls)
+    # Another process, or the next message, uses what this one recorded.
+    later = _router(tmp_path, {"codex": codex, "claude": claude})
+    later.refresh(["codex"], max_age=60, wait_for_quota=False)
+    assert codex.calls[:2] == calls[:2] == ["version", "auth"] and codex.calls.count("version") == 1
+    assert later.enabled["codex"] == router.enabled["codex"]
+    # A login that stopped working is probed again even when the result is recent.
+    later.state.auth("codex", "default", None, False)
+    later.refresh(["codex"], max_age=60)
+    assert codex.calls.count("version") == 2
+    # Both wait at the same time, and a stop ends the wait without another probe.
+    codex.waits["version"] = claude.waits["version"] = hold
+    started = monotonic()
+    later.refresh(["codex", "claude"], cancelled=lambda: "version" in claude.calls)
+    assert monotonic() - started < 2
+    assert codex.calls.count("version") == 3 and "auth" not in claude.calls
+    hold.set()
+
+
+def test_slow_quota_probe_does_not_hide_a_quota_that_ran_out_meanwhile(tmp_path):
+    class Slow(Probed):
+        def quota_snapshot(self, *, config_dir=None):
+            router.state.quota(
+                "codex", "default", (Quota("5h", 0, None),), source="run:1", low_at=0.2,
+            )
+            return (Quota("5h", 0.4, None),)  # Read before that run ended.
+
+    router = _router(tmp_path, {"codex": Slow("codex")})
+    router.refresh(["codex"])
+    [row] = provider_records(tmp_path / "runtime")["provider_status"]
+    assert (row["state"], row["source"]) == ("exhausted", "run:1")
+
+
+def test_inconclusive_login_probe_keeps_the_last_answer(tmp_path):
+    adapter = Probed()
+    router = _router(tmp_path, {"codex": adapter})
+    router.refresh()
+    adapter.status = None
+    router.refresh()
+    assert router.state.accounts("codex")[0]["auth_status"] == "ok"
+    adapter.status = False
+    router.refresh()
+    adapter.status = None
+    router.refresh()
+    assert router.state.accounts("codex")[0]["auth_status"] == "expired"
+
+
+def test_login_card_closes_and_reopens_with_the_login(tmp_path):
+    adapter = Probed()
+    store = Board(tmp_path / "runtime" / "board.db")
+    router = _router(tmp_path, {"codex": adapter}, store)
+    for status, state in ((False, "queued"), (True, "done"), (True, "done"), (False, "queued")):
+        adapter.status = status
+        router.refresh()
+        assert [(card["id"], card["state"]) for card in store.list()] == [
+            ("provider-login-codex-default", state)
+        ]
+
+
+def test_failed_rotation_uses_the_fallback_handoff(tmp_path):
+    class Agent(ProfileAdapter):
+        def run_headless(self, request, *, tools=None):
+            requests.append(request)
+            return RunResult(1 if len(requests) == 1 else 0, session_id="new")
+
+    requests = []
+    router = _router(tmp_path, {"codex": Agent()})
+    router.refresh(["codex"])
+    route = Route(
+        router.registry.get("codex"), router.enabled["codex"][1], "default", None, None, None, None, False,
+    )
+    execute_session(
+        route, RunRequest("Next question", tmp_path, 5),
+        Session("old", str(tmp_path), time(), None, 1, None),
+        max_idle=60, rotate_after=1, tools={"allow": [], "deny": []}, directory=tmp_path / "run",
+        private_handoff=True, fallback_handoff="user: earlier question",
+    )
+    assert requests[1].session_id is None
+    assert "user: earlier question" in requests[1].prompt
+    assert requests[1].shortenable == ("user: earlier question",)
 
 
 def test_expired_profile_from_probe_creates_one_login_card(tmp_path):
     runtime = tmp_path / "runtime"
     adapter = ProfileAdapter()
     adapter.expired_dir = runtime / "profiles" / "codex" / "backup"
-    registry = AdapterRegistry()
-    registry.register("codex", lambda: adapter)
     store = Board(runtime / "board.db")
-    router = ProviderRouter(
-        tmp_path, RunnerConfig(runtime, Limits(1000, 1000, 1)), registry, store=store
-    )
+    router = _router(tmp_path, {"codex": adapter}, store)
     router.state.auth("codex", "backup", adapter.expired_dir, True)
     router.refresh()
     router.refresh()
@@ -438,7 +606,7 @@ def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
             assert history["card"]["acceptance"] == ["結果通過", "Contact [redacted]"]
             assert [entry["reason"] for entry in history["rejections"]] == [
                 reason[:500],
-                "test failed (exit 1)",
+                "test 沒有通過（結束碼 1）",
             ]
             providers = payloads["/providers"]
             assert providers["profiles"][0]["tier_models"] == {

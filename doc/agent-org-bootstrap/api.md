@@ -1,0 +1,36 @@
+# 外部 agent 的 API
+
+回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
+
+設計來源：[提案 08](../../proposal/08-agent-api/agent-api.md)。
+
+`org start` 與 `org ui` 在同一個埠的 `/api/v1` 提供 JSON API，讓 Agent Org 以外的 agent 與腳本交辦工作、追蹤進度。網頁自己用的 `/api/...` 不是公開介面，隨時會變（見 [status-ui.md](status-ui.md)）。
+
+端點與欄位只定義在 `src/agent_org/api/agent.py` 的 `ROUTES`，`GET /api/v1/openapi.json` 由它產生。這裡只寫規則。
+
+## 存取權杖
+
+- 由人建立並命名（網頁「設定 → 外部 agent」或 `org token create <名稱>`），一個 agent 一個，可隨時撤銷，撤銷後立即失效。
+- 只在建立時顯示一次。看板只存 SHA-256 雜湊，因為職位的執行程序讀得到 runtime 目錄。
+- 請求用 `Authorization: Bearer <權杖>`。只有 `/api/v1` 與 `/api/v1/openapi.json` 不用權杖。
+- 權杖不分權限等級。持有者可以登記專案並指定安裝與檢查指令，Runner 會在沙盒外執行，所以等同能在這台電腦執行指令，只能交給信任的 agent。
+- 權杖屬於 runtime，切換 runtime 後要重新建立。
+
+## 能做與不能做
+
+| 能做 | 只有人能做 |
+|---|---|
+| 讀現況、卡片與結果 | 核准職位、調整職位路由與模型 |
+| 開卡、把封鎖的卡片放回排隊 | 登入 CLI |
+| 與 orchestrator 對話、停止目前這輪 | 建立與撤銷權杖 |
+| 登記專案 | 建立、切換或刪除 runtime |
+| 暫停與恢復派工 | 並發上限、獨立審查開關 |
+
+## 約定
+
+- 寫入都用 JSON，不認得或缺少的欄位回 400。錯誤一律是 `{"error": "原因"}`。
+- 讀取單張卡片或單輪對話時，`wait`（最多 60 秒）會等到有結果或時間到才回應，不必密集輪詢。
+- 開卡可以自帶 `id`，重送同一個 `id` 會回 409 而不會重複開卡。
+- 與網頁共用同一套檢查與寫入邏輯，操作紀錄的 `who` 是 `agent:<權杖名稱>`。
+- 伺服器只監聽 localhost，並檢查 `Host`。帶有瀏覽器 `Origin` 的請求必須來自同一個本機來源，其他網站無法借用權杖。
+- 回應的遮蔽規則與網頁相同，不回傳憑證、session ID 或設定目錄。

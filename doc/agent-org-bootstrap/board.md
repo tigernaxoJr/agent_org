@@ -4,10 +4,15 @@
 
 卡片契約（`schemas/task.schema.json`）在 org repo；卡片狀態存在 runtime 目錄的 SQLite `<runtime_root>/board.db`，職位透過看板 MCP 工具或 outbox 檔案通道寫入（見 [repo-structure.md](repo-structure.md)）。
 
+- **編號**：由看板配號。開卡不用給 `id`，看板在同一個交易內取現有 `T-<數字>` 的最大值加一（至少四位），並回傳實際編號。自己給的 `id` 會成為分支與目錄名稱，只能用英文、數字、`-` 與 `_`；重複或格式錯都會被拒絕。outbox 一次送出多張時，`id` 只當同批互相引用的代號，省略、格式錯或撞號就配新號，並同步改寫同批的 `context.related_cards`。
+- **開卡權限**：職位只能在自己的 run 還有效時開卡，執行中的卡片只能在自己的專案開卡。
 - **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
-- **打回機制**：自動檢查失敗、獨立審查有 `fail`、rebase 衝突或 rebase 後檢查失敗時，卡片回到 `queued`，`retry_count` 加一並附上失敗摘要（`rejections`）。超過上限（預設 3 次）時轉為 `blocked`。
+- **打回機制**：自動檢查失敗、獨立審查有 `fail`、與預設分支衝突或整合後檢查失敗時，卡片回到 `queued`，`retry_count` 加一並附上失敗摘要（`rejections`）。超過上限（預設 3 次）時轉為 `blocked`。
 - **獨立審查不確定**：有 `unsure` 且沒有 `fail`，或無法取得可解析的審查結果時，卡片轉為 `blocked`，不打回也不增加 `retry_count`。
-- **人工解除封鎖**：保留 `retry_count`。最近一次 `blocked → queued` 若有人工備註，Runner 會以「人工指示」放入執行者 prompt 的變動部分。
+- **單卡 token 上限**：卡片用量達到 `limits.tokens_per_card` 時轉為 `blocked`，原因寫明用量與上限。人工解除封鎖後從當時的用量重新起算，等於再給一份相同的額度。
+- **每日 token 上限**：`limits.tokens_per_day` 是派工門檻，以本機時區的午夜換日。達到後 `queued` 的卡片標上 `dispatch_hold: daily_token_budget`，換日後自動繼續。已開始的執行不會中斷，也不預扣，多張卡同時執行時當日總用量可能超過上限。
+- **需要人處理的卡**：`kind` 不是 `task` 的卡片不派工。處理完由 `queued` 或 `blocked` 直接轉為 `done`，轉換紀錄寫明是誰完成的。同一件事再次發生時重新開啟原卡，不另開新卡。
+- **人工解除封鎖**：保留 `retry_count`。只差合併的卡（該次執行有 `merge_error`，而且不是被打回）回到 `in_review`，其他回到 `queued`。最近一次解除封鎖若有人工備註，Runner 會以「人工指示」放入執行者 prompt 的變動部分。
 - **觸發模式**：
   - 主力：事件觸發（卡片進入 `queued` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
@@ -19,12 +24,12 @@
 ## 卡片欄位
 
 ```yaml
-id: T-0123
+id: T-0123                        # 由看板配號；開卡時省略
 title: 支援付款重試
 description: 讓重送同一筆付款請求時沿用原付款結果。
 acceptance:
   - 同一個冪等鍵重送時只扣款一次。
-kind: task                       # task | role_request
+kind: task                       # task | role_request | human_action
 project: billing-service          # 所屬專案；檢索範圍過濾用
 role_id: backend-dev
 lane_id: epic-42                  # 可省略

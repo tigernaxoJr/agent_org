@@ -56,6 +56,7 @@ def execute_session(
     directory: Path,
     parent: Session | None = None,
     private_handoff: bool = False,
+    fallback_handoff: str = "",
 ) -> tuple[RunResult, Session | None]:
     previous = (
         saved
@@ -91,6 +92,8 @@ def execute_session(
                 (directory / "handoff.txt").write_text(
                     handoff, encoding="utf-8", errors="replace"
                 )
+        else:
+            handoff = handoff or fallback_handoff
         if request.token_budget is not None and handoff_usage:
             budget = request.token_budget - sum(
                 getattr(handoff_usage, field.name) or 0 for field in fields(Usage)
@@ -115,6 +118,7 @@ def execute_session(
         request = replace(
             request,
             prompt=f"{request.prompt}\n## Previous session handoff\n\n{handoff}\n",
+            shortenable=(*request.shortenable, handoff),
         )
     result = route.adapter.run_headless(request, tools=tools)
     if request.fork and (

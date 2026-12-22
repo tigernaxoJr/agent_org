@@ -3,7 +3,7 @@
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
 - **憑證隔離**：不同 CLI provider（codex / claude / agy）使用獨立設定目錄或環境變數分桶，避免平行執行互蓋 token 或鎖檔。同一 provider 的多個實例**共用一個**設定目錄：session 存放在設定目錄中，若每個實例各用一個目錄，session 就只能回到原目錄 resume（實測 3 個實例平行共用無衝突）。
-- **純非互動模式**：啟動參數必須停用互動確認、設定明確 timeout，並關閉 CLI 標準輸入。卡片執行保存 stdout/stderr，對話只將訊息與卡片關聯寫入看板資料庫。
+- **純非互動模式**：啟動參數必須停用互動確認、設定明確 timeout。CLI 標準輸入只用來送提示詞，送完即關閉。Windows 上 CLI 隨 Runner 結束，也收不到終端機的 Ctrl+C，只由 Runner 中止。卡片執行保存 stdout/stderr，對話只將訊息與卡片關聯寫入看板資料庫。
 - **併發守門**：依 provider 設定同時執行上限，超限任務留在 `queued`。
 - **Workspace 隔離**：執行寫入類任務時，一律在獨立 Git worktree 或工作目錄進行，禁止多個 Agent 同時寫入同一個 working tree。
 - **職位的 cwd 一律在 runtime 目錄**：每次執行使用 `<runtime_root>/runs/<run_id>/`；寫入類任務使用 `<runtime_root>/worktrees/` 下目標 repo 的 worktree。**不在 org repo 內**，原因：
@@ -22,7 +22,7 @@ orchestrator 是唯一對人的職位。預設入口是網頁對話，`org chat`
 
 每輪由 Runner 組裝職位指示，提供當下登記的專案 ID 和啟用的職位 ID，接上該職位允許的看板工具，再以無頭模式執行。相同職位版本、provider、profile 和模型且快取未過期時可接續 session。切換組合、快取過期或使用者開新 session 時，從最近對話擷取交接摘要。達到壓縮輪替門檻時沿用 Runner 的摘要流程。對話用量和配額觀察與卡片執行共用記錄方式。
 
-一體啟動時，派工和 UI 共用一個行程。收到 Ctrl+C 先停派工，等執行中的卡片收尾再關閉伺服器。停止旗標會保存，重新允許派工時清除。新增專案會在下一輪派工載入。
+一體啟動時，派工和 UI 共用一個行程。收到 Ctrl+C 先停派工，不再接受新的對話、開卡與其他寫入，等執行中的卡片與對話收尾再關閉伺服器；第二次 Ctrl+C 會中斷執行中的 CLI，卡片放回 `queued` 且不計打回次數。這只影響這次執行，下次啟動照常派工。`org stop` 與網頁的派工開關才會保存停止旗標，重新允許派工時清除。新增專案會在下一輪派工載入。
 
 Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請它讀 `AGENTS.md` 時，該 agent 的身分是開發者。
 
@@ -30,15 +30,48 @@ Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請�
 
 職位在自己的 worktree 分支自行 commit，不 push、不 merge。CLI 沙盒無法寫入 `.git` 時，由 Runner 代為 commit，作者固定為 `Agent Org Runner`。
 
-Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序取得鎖，離開時反向釋放。路徑鎖在卡片 lease 到期時回收。只有能確定 glob 不相交的卡片才可平行執行。
+執行者回報 `outcome: blocked` 時，卡片直接轉 `blocked` 並附上原因，不檢查也不合併。沙盒擋下 commit 或測試不算 `blocked`：每次派工的提示都會說明這件事，執行者把檔案留在工作目錄並回報 `done` 即可。
 
-寫入卡通過驗收後加入合併佇列。同一專案一次處理一張卡，先在卡片 worktree rebase 到預設分支最新版本，再重跑自動檢查，最後 fast-forward 並標記 `done`。衝突會中止 rebase 並附衝突檔案打回。目標 repo 有未提交變更、未在預設分支或有未完成的 Git 操作時，卡片轉 `blocked`。
+卡片分支是 `org/<卡片 id>`，第一次執行前記在看板的 `cards.branch`。目標 repo 已有同名分支（例如換過 runtime）時加上短碼，不動舊分支。執行者把 commit 放到別的分支或 detached HEAD 時，若是從卡片分支接續就自動接回，否則打回並寫明 commit 在哪裡。
+
+### 鎖與派工
+
+Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序取得鎖，離開時反向釋放。只有能確定 glob 不相交的卡片才可平行執行。
+
+- 三種租約都是 10 分鐘，執行期間每 30 秒續租。處理卡片時持有 `locks/` 裡的作業系統鎖，行程結束就自動釋放，所以拿得到鎖代表沒有人在執行。租約到期後，要先拿到這個鎖才會回收。
+- Windows 上，指令會隨 Runner 結束。其他系統上，CLI 和檢查指令可能活得比 Runner 久，所以它們也持有卡片的鎖；結束以前，這張卡不會回收或重派。
+- Runner 啟動時，沒有人在執行的 `claimed` 卡立刻回到 `queued`，不等租約到期，也不計打回。已經記錄成功結果的改進入 `in_review`，不重跑執行者。
+- 暫時不能派的卡（路徑鎖、lane、session 忙碌）先跳過，等有執行結束或下次維護再看，不占並發名額。
+- 維護每 60 秒一次。各步驟與各張卡的失敗互不影響，也不會結束 Runner；相同的錯誤只記錄一次。CLI 探測在背景執行緒進行，第一次探測有結果後才開始派工。
+- 執行者啟動後，先記錄用量再寫 log。之後 Runner 自己出錯也算一次打回，避免無限重跑。驗收連續 3 次發生非預期錯誤時轉 `blocked`。
+
+### 工作目錄
+
+- 每次執行前確認 worktree 完整。建立到一半、資料夾被刪、留有 `index.lock` 或未完成的 rebase 時自動修復或重建。沒有 checkout 到的檔案不會被當成刪除；補不回來時（例如被同名檔案擋住）不啟動執行者，卡片轉 `blocked` 並列出檔案。
+- Runner 中途結束後，驗收或合併接續時要先還原 worktree。當時未提交的檔案可能是人改的，會先複製到 `runs/<run_id>/uncommitted/<n>/`，不納入卡片。
+- 卡片轉 `blocked` 前，未提交的變更會存成 `WIP` commit 留在卡片分支（不經過 hook）。存不進去時（子目錄自帶 `.git`，或有衝突還沒決定）保留 worktree，並在每次維護時再試。
+- 刪除時先由程式刪檔案，再移除 Git 的登記，不使用會走進 junction 的 `git worktree remove`。因權限問題無法刪除時，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
+- 提交結果時列出的 `artifacts` 會複製到 `runs/<run_id>/artifacts/`，不隨 worktree 消失。重建 worktree 後，缺少的 artifact 從這裡放回去再檢查。
+
+### 合併
+
+寫入卡通過驗收後加入合併佇列，同一專案一次處理一張卡：
+
+1. 卡片分支已包含預設分支最新版本時，直接 fast-forward。
+2. 否則先 rebase（分支內有 merge commit 時改用 merge）到最新版本，重跑 `setup` 與自動檢查，再 fast-forward 並標記 `done`。
+3. 衝突或重跑的檢查失敗時打回。下次執行開始時，Runner 先把預設分支合併進 worktree 但不提交，由執行者解決。二進位檔與只有一邊刪除的檔案沒有衝突標記，所以執行者沒有重新寫入、刪除或 `git add` 的檔案一律當成未解決而打回。
+
+變更範圍以卡片分支與預設分支的分岔點計算，只看淨變更，所以執行者可以自行 rebase 或 merge 預設分支。
+
+目標 repo 有未提交變更、未在預設分支、有未完成的 Git 操作，或 fast-forward 會覆蓋被忽略的檔案（例如 `.env`）時，卡片轉 `blocked` 並附上 git 的原因。合併時的其他錯誤也一樣。預設分支確實包含成果後才標記 `done`；合併當下目標 repo 被切到別的分支時轉 `blocked`，並附上還原方式。這種卡解除封鎖後回到 `in_review`，直接重新驗收與合併，不重跑執行者。
 
 `projects.yaml` 的 `auto_merge` 預設為 `true`。設為 `false` 時驗收通過即完成，保留卡片分支供人合併。自動合併成功後預設移除 worktree 和分支，可用 `keep_merged_branch: true` 保留分支，或用 `keep_merged_worktree: true` 同時保留兩者。
 
-`projects.yaml` 可選填 `setup`（例如 `uv sync`）：Runner 每次建好或沿用 worktree 後、啟動執行者前，在沙盒外於 worktree 執行它，輸出寫入 run 目錄的 `setup.log`。失敗時該 run 記為失敗，不啟動執行者。從 UI 登記專案時，`setup`、`test`、`lint` 留空會依專案檔案自動偵測（`uv.lock` 或含 `[project]` 的 `pyproject.toml` → `uv sync`，依內容再加 `uv run pytest`、`uv run ruff check`；`package.json` → 依 lockfile 選 `npm ci`、`pnpm install --frozen-lockfile` 等，只偵測安裝指令，因為 `test`／`lint` 不經 shell 執行）。
+### 專案指令
 
-已取消登記的 worktree 若因權限問題無法刪除，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
+`projects.yaml` 可選填 `setup`（例如 `uv sync`）：Runner 每次建好或沿用 worktree 後、啟動執行者前，在沙盒外於 worktree 執行它，輸出寫入 run 目錄的 `setup.log`。失敗時該 run 記為失敗，不啟動執行者；worktree 內有待解決的衝突時例外。從 UI 登記專案時，`setup`、`test`、`lint` 留空會依專案檔案自動偵測（`uv.lock` 或含 `[project]` 的 `pyproject.toml` → `uv sync`，依內容再加 `uv run pytest`、`uv run ruff check`；`package.json` → 依 lockfile 選 `npm ci`、`pnpm install --frozen-lockfile` 等，只偵測安裝指令，因為 `test`／`lint` 不經 shell 執行）。
+
+`setup` 產生或改動的檔案不算卡片的變更，除非執行者後來又改了它。檢查指令產生的檔案在檢查後移除；若檢查指令改動的是這張卡提交的檔案則打回，因為通過檢查的內容和提交的不同。
 
 ## 四層驗收
 

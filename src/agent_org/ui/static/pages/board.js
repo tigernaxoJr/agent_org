@@ -1,195 +1,243 @@
-// 看板：各狀態欄與「誰正在做」。
+// 看板：先列出需要人處理的事，再看每張卡在哪、誰在做、做了多久。
 
-import { get } from "../lib/api.js";
-import { cls, empty, h, icon } from "../lib/dom.js";
-import { HOLD_LABEL, label, shortId, STATE_LABEL, STATES, TIER_LABEL } from "../lib/format.js";
-import { mono, pageHead, rel, section, statePill, tag } from "../lib/ui.js";
+import { action } from "../lib/actions.js";
+import { get, post } from "../lib/api.js";
+import { attentionItems } from "../lib/attention.js";
+import { cls, empty, h, icon, swap } from "../lib/dom.js";
+import { HOLD_LABEL, label, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
+import { monogram, pageHead, rel, tag } from "../lib/ui.js";
 
-const COLUMN_LIMIT = { done: 12, blocked: 20 };
+const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
+const FIRST_ON_PHONE = ["claimed", "in_review", "blocked", "queued", "done"];
+const COLUMN_LIMIT = { done: 14, blocked: 20 };
+const ATTENTION_LIMIT = 4;
+const KIND_LABEL = { human_action: "需要你動手", role_request: "職位申請" };
+const EMPTY_TEXT = {
+  queued: "沒有等待中的卡",
+  claimed: "目前沒有人在做",
+  in_review: "沒有等待驗收的卡",
+  blocked: "沒有卡住的事",
+  done: "還沒有完成的卡",
+};
 
-function runLine(run) {
-  const provider = run.provider ?? "未知 provider";
-  return [h("span", { class: "strong" }, provider), run.model ? h("span", { class: "muted" }, ` / ${run.model}`) : null];
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+// 已執行秒數每次讀都不同，拿掉它，卡片才不會每次輪詢都重畫。
+const liveRuns = (runs) => new Map((runs ?? []).map(({ elapsed_seconds: _, ...run }) => [run.card_id, { ...run, started: Math.round(run.started_at) }]));
+
+function noteLines(card) {
+  const lines = [];
+  const add = (tone, ...content) => lines.push(h("div", { class: cls("card-note", tone && `tone-${tone}`) }, ...content));
+  if (KIND_LABEL[card.kind]) add(card.kind === "human_action" ? "bad" : null, KIND_LABEL[card.kind]);
+  if (card.waiting_capacity) add("warn", "等待額度", card.capacity_reset_at ? ["，", rel(card.capacity_reset_at, "額度重置："), "重置"] : "恢復");
+  if (card.dispatch_hold) add("warn", label(HOLD_LABEL, card.dispatch_hold));
+  const history = [
+    card.rejection_count ? `打回 ${card.rejection_count} 次` : card.retry_count ? `重試 ${card.retry_count} 次` : null,
+    card.has_lesson ? "附教訓" : null,
+    card.review_skipped ? "未審查" : null,
+  ].filter(Boolean);
+  if (history.length) add(card.rejection_count ? "warn" : null, history.join("，"));
+  return lines;
 }
 
-function elapsed(run) {
-  return h("span", { class: "mono tabular", "data-started": run.started });
-}
-
-// 把「已執行秒數」換成開始時間（取整秒），輪詢結果才會在沒變化時保持相同。
-async function load() {
-  const data = await get("/board");
-  const now = Date.now() / 1000;
-  data.active_runs = (data.active_runs ?? []).map(({ elapsed_seconds, ...run }) => ({
-    ...run,
-    started: Math.round(now - (elapsed_seconds ?? 0)),
-  }));
-  return data;
-}
-
-function distribution(counts, total) {
-  return h(
-    "div",
-    { class: "dist", role: "img", "aria-label": STATES.map((s) => `${STATE_LABEL[s]} ${counts[s] ?? 0}`).join("，") },
-    ...STATES.filter((s) => counts[s]).map((s) =>
-      h("span", { class: cls("dist-seg", `st-${s}`), style: { "flex-grow": counts[s] }, "data-tip": `${STATE_LABEL[s]}：${counts[s]} 張（${Math.round((counts[s] / total) * 100)}%）` }),
-    ),
-  );
-}
-
-function summary(data) {
-  const total = STATES.reduce((sum, s) => sum + (data.counts[s] ?? 0), 0);
-  return h(
-    "div",
-    { class: "summary panel" },
-    h(
-      "div",
-      { class: "summary-counts" },
-      ...STATES.map((s) =>
-        h(
-          "div",
-          { class: "summary-item" },
-          h("div", { class: "summary-label" }, h("span", { class: cls("dot", `st-${s}`) }), STATE_LABEL[s]),
-          h("div", { class: cls("summary-value", !data.counts[s] && "is-zero") }, String(data.counts[s] ?? 0)),
-        ),
-      ),
-    ),
-    total ? distribution(data.counts, total) : null,
-  );
-}
-
-function cardCell(id, title) {
-  const href = `#/history/${encodeURIComponent(id)}`;
-  return h("a", { class: "card-cell", href }, h("span", { class: "card-cell-title" }, title ?? id ?? "—"), title ? h("span", { class: "mono card-cell-id" }, id) : null);
-}
-
-function activeTable(runs, titles) {
-  if (!runs.length) {
-    return h("div", { class: "panel quiet" }, h("div", { class: "quiet-line" }, icon("pulse", 16), "目前沒有執行中的工作。新卡被領取後會出現在這裡。"));
+function cardItem(card, run, showProject) {
+  const id = h("span", { class: "mono" }, card.id ?? "（無法顯示的 ID）");
+  const props = { href: `#/history/${encodeURIComponent(card.id)}`, "data-key": `card:${card.id}` };
+  if (card.state === "done") {
+    return h("a", { ...props, class: "done-card" },
+      h("span", { class: "done-title" }, card.title ?? card.id),
+      h("span", { class: "card-top" }, id, card.review_skipped ? "未審查" : null),
+    );
   }
-  return h(
-    "div",
-    { class: "panel table-wrap" },
-    h(
-      "table",
-      { class: "table" },
-      h(
-        "thead",
-        null,
-        h("tr", null, h("th", null, "卡片"), h("th", null, "狀態"), h("th", null, "職位"), h("th", null, "Provider / 模型"), h("th", { class: "hide-sm" }, "Profile"), h("th", { class: "hide-sm" }, "Run"), h("th", { class: "num" }, "已執行")),
-      ),
-      h(
-        "tbody",
-        null,
-        ...runs.map((run) =>
-          h(
-            "tr",
-            { class: "row-link", onclick: () => (location.hash = `#/history/${encodeURIComponent(run.card_id)}`) },
-            h("td", null, cardCell(run.card_id, titles.get(run.card_id))),
-            h("td", null, statePill(run.state)),
-            h("td", null, run.role_id ?? "—"),
-            h("td", null, runLine(run)),
-            h("td", { class: "hide-sm" }, run.profile ?? "—"),
-            h("td", { class: "hide-sm" }, mono(shortId(run.run_id), run.run_id ?? undefined)),
-            h("td", { class: "num" }, elapsed(run)),
-          ),
-        ),
-      ),
-    ),
+  return h("a", { ...props, class: cls("card", run && "is-live") },
+    h("span", { class: "card-top" }, id,
+      run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, shortDuration(Date.now() / 1000 - run.started)))
+        : card.model_tier ? h("span", { "data-tip": "路由等級" }, `${label(TIER_LABEL, card.model_tier)}等級`) : null),
+    h("span", { class: "card-title" }, card.title ?? card.id),
+    h("span", { class: "card-who" },
+      card.role_id ? [monogram(card.role_id, { size: 22 }), h("span", { class: "card-role" }, card.role_id)] : null,
+      showProject && card.project ? h("span", { class: "card-project" }, card.project) : null),
+    run ? h("span", {
+      class: "card-run",
+      "data-tip": [
+        card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null,
+        `帳號 ${run.profile ?? "—"}`,
+        run.run_id ? `Run ${run.run_id}` : null,
+      ].filter(Boolean).join("\n"),
+    },
+    run.phase === "review" ? "審查：" : null, h("strong", null, run.provider ?? "未知服務"), run.model ? ` ${run.model}` : "",
+    ) : null,
+    noteLines(card),
   );
 }
 
-function cardItem(card, run) {
-  const badges = [];
-  if (card.review_skipped) badges.push(tag("未審查", "muted"));
-  if (card.kind === "role_request") badges.push(tag("職位申請", "info"));
-  if (card.kind === "human_action") badges.push(tag("需要人類", "warn"));
-  if (card.rejection_count) badges.push(tag(`打回 ${card.rejection_count}`, "warn", `已被驗收打回 ${card.rejection_count} 次`));
-  else if (card.retry_count) badges.push(tag(`重試 ${card.retry_count}`, "warn"));
-  if (card.dispatch_hold) badges.push(tag(label(HOLD_LABEL, card.dispatch_hold), "warn", "token 預算不足，暫不派工"));
-  if (card.waiting_capacity) {
-    badges.push(tag("等待額度", "warn", card.capacity_reset_at ? "provider 額度重置後再派工" : "等待 provider 額度恢復"));
+function attentionPanel() {
+  const list = h("ul", { class: "todo-list" });
+  const more = h("button", { type: "button", class: "btn btn-ghost todo-more", onclick: () => ((expanded = !expanded), draw()) });
+  const count = h("span", { class: "section-meta" });
+  const root = h("section", { class: "todo", hidden: true }, h("div", { class: "section-head" }, h("h2", null, "需要你處理"), count), list, more);
+  let items = [];
+  let expanded = false;
+  let key;
+  // 只多出一兩件時直接全部列出，不值得多按一次。
+  const folds = () => items.length > ATTENTION_LIMIT + 2;
+  function draw() {
+    root.hidden = !items.length;
+    count.textContent = `${items.length} 件`;
+    more.hidden = !folds();
+    more.textContent = expanded ? "收起" : `再顯示 ${items.length - ATTENTION_LIMIT} 件`;
+    more.setAttribute("aria-expanded", String(expanded));
+    swap(list, items.slice(0, expanded || !folds() ? undefined : ATTENTION_LIMIT).map((item) => h("li", null,
+      h("a", { class: "todo-item", href: item.href, "data-key": item.key },
+        h("span", { class: `dot st-${item.tone === "bad" ? "blocked" : "in_review"}` }),
+        h("span", { class: "todo-text" }, h("strong", null, item.title), h("span", null, item.detail)),
+        h("span", { class: "todo-action" }, item.action, icon("chevron", 14))))));
   }
-  if (card.has_lesson) badges.push(tag("有教訓", "muted", "這張卡附有上次打回留下的教訓"));
-  const href = `#/history/${encodeURIComponent(card.id)}`;
-  return h(
-    "a",
-    { class: cls("kcard", `st-${card.state}`, run && "is-live"), href },
-    h(
-      "div",
-      { class: "kcard-top" },
-      h("span", { class: "mono kcard-id" }, card.id ?? "（無法顯示的 ID）"),
-      card.model_tier ? h("span", { class: "tier", "data-tip": "路由等級" }, label(TIER_LABEL, card.model_tier)) : null,
-    ),
-    card.title ? h("div", { class: "kcard-title" }, card.title) : null,
-    h("div", { class: "kcard-meta" }, card.project ?? "—", h("span", { class: "sep" }, "·"), card.role_id ?? "—"),
-    run
-      ? h(
-          "div",
-          { class: "kcard-run" },
-          h("span", { class: "live-dot" }),
-          h("span", { class: "kcard-run-who" }, runLine(run)),
-          elapsed(run),
-        )
-      : null,
-    card.waiting_capacity && card.capacity_reset_at ? h("div", { class: "kcard-note" }, "額度重置：", rel(card.capacity_reset_at)) : null,
-    card.state === "claimed" && card.lease_expires_at ? h("div", { class: "kcard-note" }, "租約到期：", rel(card.lease_expires_at)) : null,
-    badges.length ? h("div", { class: "kcard-badges" }, ...badges) : null,
-  );
+  return {
+    root,
+    update(next) {
+      const nextKey = JSON.stringify(next);
+      if (nextKey === key) return;
+      key = nextKey;
+      items = next;
+      draw();
+    },
+  };
 }
 
-function column(state, cards, runs) {
-  const limit = COLUMN_LIMIT[state];
-  const shown = limit ? cards.slice(-limit).reverse() : cards;
-  return h(
-    "section",
-    { class: cls("column", `st-${state}`), "aria-label": STATE_LABEL[state] },
-    h("header", { class: "column-head" }, h("span", { class: cls("dot", `st-${state}`) }), h("span", { class: "column-title" }, STATE_LABEL[state]), h("span", { class: "column-count" }, String(cards.length))),
-    h(
-      "div",
-      { class: "column-body" },
-      shown.length ? shown.map((card) => cardItem(card, runs.get(card.id))) : h("div", { class: "column-empty" }, "沒有卡片"),
-      limit && cards.length > limit ? h("a", { class: "column-more", href: "#/history" }, `另有 ${cards.length - limit} 張，到任務歷史查看`) : null,
-    ),
-  );
+// 只搬動位置不對的節點，已經就位的卡片不碰，焦點與懸停狀態才不會中斷。
+function arrange(parent, nodes) {
+  const keep = new Set(nodes);
+  for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+  nodes.forEach((node, i) => {
+    if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] ?? null);
+  });
 }
 
 export default {
   title: () => "看板",
-  load,
+  async load() {
+    const [board, roles, providers] = await Promise.all([get("/board"), get("/roles").catch(() => null), get("/providers").catch(() => null)]);
+    return { board, roles, providers };
+  },
   mount(root) {
-    const status = h("div", { class: "head-status" });
-    const banner = h("div");
-    const body = h("div", { class: "page-body" });
-    root.append(pageHead("看板", "看板是唯一真實來源：卡片狀態、誰在做、做了多久。", status), banner, body);
-    return (data) => {
-      status.replaceChildren(
-        data.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"),
-        h("a", { class: "tag-link", href: "#/settings", "data-tip": "到設定切換" }, data.review_enabled ? tag("獨立審查開啟", "ok") : tag("獨立審查關閉", "muted")),
-      );
-      banner.replaceChildren(
-        data.stopped
-          ? h("div", { class: "banner tone-bad" }, icon("alert", 16), h("span", null, "派工已暫停：進行中的工作會做完，但不會再領新卡。恢復請執行 ", h("code", null, "org resume-dispatch"), "。"))
-          : "",
-      );
-      const total = STATES.reduce((sum, s) => sum + (data.counts[s] ?? 0), 0);
-      const runs = new Map((data.active_runs ?? []).map((run) => [run.card_id, run]));
-      if (!total) {
-        body.replaceChildren(
-          summary(data),
-          h("div", { class: "panel" }, empty("inbox", "看板上還沒有卡片", "orchestrator 開卡後會出現在這裡；也可以用 org chat 和 orchestrator 對話開卡。")),
-        );
+    const status = h("div", { class: "page-actions" });
+    const banner = h("div", { class: "banner tone-bad board-banner", hidden: true }, icon("alert", 16),
+      h("span", null, "派工已暫停：進行中的工作會做完，但不會再領新卡。"),
+      action({
+        text: "恢復派工",
+        run: () => post("/dispatch", { enabled: true }),
+        success: () => "已恢復派工。",
+      }));
+    const todo = attentionPanel();
+    const tabs = h("div", { class: "board-tabs", role: "group", "aria-label": "選擇要看的狀態" });
+    const grid = h("div", { class: "board", hidden: true });
+    const blank = h("div", { hidden: true }, empty("inbox", "看板上還沒有卡片", "到對話告訴調度助理你想完成什麼，它開的卡會出現在這裡。"),
+      h("div", { class: "board-start" }, h("a", { class: "btn btn-primary", href: "#/chat" }, "開始對話")));
+    root.append(pageHead("看板", null, status), banner, todo.root, tabs, grid, blank);
+
+    const columns = new Map(COLUMNS.map((state) => {
+      const count = h("span", { class: "col-count" });
+      const body = h("div", { class: "col-body" });
+      const none = h("p", { class: "col-empty" }, EMPTY_TEXT[state]);
+      const more = h("a", { class: "col-more", href: `#/history?state=${state}` });
+      const node = h("section", { class: cls("col", `is-${state}`), "aria-label": STATE_LABEL[state] },
+        h("header", { class: "col-head" }, h("span", { class: `dot st-${state}` }), h("h2", null, STATE_LABEL[state]), count), body);
+      grid.append(node);
+      const tabCount = h("span", { class: "col-count" });
+      const tab = h("button", { type: "button", class: "board-tab", onclick: () => choose(state, true) }, h("span", { class: `dot st-${state}` }), STATE_LABEL[state], tabCount);
+      tabs.append(tab);
+      return [state, { node, body, count, none, more, tab, tabCount }];
+    }));
+
+    const cards = new Map(); // id → { key, node, state }
+    let picked = false;
+    let latest = null;
+    let moving = null;
+    let statusKey;
+
+    function choose(state, byUser = false) {
+      picked ||= byUser;
+      for (const [name, column] of columns) {
+        column.node.classList.toggle("is-shown", name === state);
+        column.tab.setAttribute("aria-pressed", String(name === state));
+      }
+    }
+
+    function draw() {
+      const { board, runs } = latest;
+      const all = COLUMNS.flatMap((state) => board.cards[state] ?? []);
+      const showProject = new Set(all.map((card) => card.project)).size > 1;
+      const focused = grid.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+      const alive = new Set();
+      grid.hidden = tabs.hidden = !all.length;
+      blank.hidden = Boolean(all.length);
+      if (!picked) choose(FIRST_ON_PHONE.find((state) => board.cards[state]?.length) ?? "queued");
+      for (const [state, column] of columns) {
+        const list = board.cards[state] ?? [];
+        const total = board.counts?.[state] ?? list.length;
+        const limit = COLUMN_LIMIT[state];
+        const shown = limit ? list.slice(-limit).reverse() : list;
+        const nodes = shown.map((card) => {
+          alive.add(card.id);
+          const run = runs.get(card.id);
+          const key = JSON.stringify([card, run, showProject]);
+          const known = cards.get(card.id);
+          if (known?.key === key) return known.node;
+          const node = cardItem(card, run, showProject);
+          if (known?.node.style.viewTransitionName) node.style.setProperty("view-transition-name", known.node.style.viewTransitionName);
+          cards.set(card.id, { key, node, state });
+          return node;
+        });
+        if (!nodes.length) nodes.push(column.none);
+        if (total > shown.length) {
+          column.more.textContent = `另有 ${total - shown.length} 張`;
+          nodes.push(column.more);
+        }
+        arrange(column.body, nodes);
+        column.count.textContent = column.tabCount.textContent = String(total);
+      }
+      for (const id of cards.keys()) if (!alive.has(id)) cards.delete(id);
+      if (focused && !grid.contains(document.activeElement)) grid.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+    }
+
+    // 卡片換欄時讓它真的移動過去；看得到工作往前推進，比突然換位置好理解。
+    function commit() {
+      const moved = [...cards].filter(([id, { state, node }]) => {
+        const next = COLUMNS.find((name) => latest.board.cards[name]?.some((card) => card.id === id));
+        return next && next !== state && node.getClientRects().length;
+      });
+      if (moving || !moved.length || moved.length > 12 || document.hidden || reducedMotion.matches || !document.startViewTransition || document.querySelector("dialog[open]")) {
+        draw();
         return;
       }
-      body.replaceChildren(
-        summary(data),
-        section("正在進行", `${runs.size} 個 run`, activeTable(data.active_runs ?? [], new Map(STATES.flatMap((s) => data.cards[s] ?? []).map((c) => [c.id, c.title])))),
-        section(
-          "各狀態",
-          null,
-          h("div", { class: "columns" }, ...STATES.map((s) => column(s, data.cards[s] ?? [], runs))),
-        ),
-      );
+      moved.forEach(([, { node }], i) => node.style.setProperty("view-transition-name", `card-${i}`));
+      document.documentElement.classList.add("is-moving-cards");
+      const finish = () => {
+        moving = null;
+        document.documentElement.classList.remove("is-moving-cards");
+        for (const { node } of cards.values()) node.style.removeProperty("view-transition-name");
+      };
+      // 轉場開始前若又有新資料，draw 會用最新的那份。
+      moving = document.startViewTransition(draw);
+      moving.finished.then(finish, finish);
+    }
+
+    const update = ({ board, roles, providers }) => {
+      const nextStatus = `${board.stopped}|${board.review_enabled}`;
+      if (nextStatus !== statusKey) {
+        statusKey = nextStatus;
+        status.replaceChildren(
+          board.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"),
+          h("a", { class: "board-review", href: "#/settings", "data-tip": "到設定切換" }, board.review_enabled ? "獨立審查已開啟" : "獨立審查已關閉"),
+        );
+        banner.hidden = !board.stopped;
+      }
+      todo.update(attentionItems({ board, roles, providers }));
+      latest = { board, runs: liveRuns(board.active_runs) };
+      commit();
     };
+    update.dispose = () => moving?.skipTransition();
+    return update;
   },
 };

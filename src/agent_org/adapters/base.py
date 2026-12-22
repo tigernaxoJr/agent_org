@@ -33,6 +33,7 @@ class RunError(StrEnum):
     AUTH = "auth"
     QUOTA = "quota"
     SESSION_BUSY = "session_busy"
+    TOO_LONG = "too_long"
     OTHER = "other"
 
 
@@ -57,6 +58,8 @@ class RunRequest:
     allow_outbox: bool = True
     on_text: Callable[[str], None] | None = None
     cancelled: Callable[[], bool] | None = None
+    # Parts of the prompt to cut, in this order, for a CLI that only takes it as an argument.
+    shortenable: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -89,12 +92,16 @@ class Quota:
 
 @dataclass(frozen=True)
 class ModelOption:
-    """A model the CLI reports as selectable, with the efforts it accepts when known."""
+    """A model the CLI reports as selectable, with the efforts it accepts when known.
+
+    resolved is the full name that the CLI reports after a run when name is an alias.
+    """
 
     name: str
     label: str | None = None
     efforts: tuple[str, ...] = ()
     default_effort: str | None = None
+    resolved: str | None = None
 
 
 @dataclass(frozen=True)

@@ -2,10 +2,15 @@
 
 import json
 import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from time import sleep
 from typing import ClassVar
 
 from agent_org import api
+from agent_org.adapters import claude
 from agent_org.adapters._manifest import parse_model_list
 from agent_org.adapters.base import ModelOption
 from agent_org.adapters.fake import FakeAdapter
@@ -36,6 +41,44 @@ def test_parse_codex_json_skips_hidden_and_unsafe_names():
         ModelOption("gpt-6.1-terra", None, (), None),
     )
     assert parse_model_list("not json", CODEX_SPEC) == ()
+
+
+def test_claude_list_reads_only_the_model_fields(monkeypatch):
+    models = [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6",
+         "supportsEffort": True, "supportedEffortLevels": ["low", "xhigh"]},
+        {"value": "claude-haiku-4-5", "resolvedModel": "claude-haiku-4-5", "displayName": "Haiku 4.5"},
+    ]
+    answer = {"type": "control_response", "response": {"subtype": "success", "response": {
+        "account": {"email": "someone@example.test"}, "models": models,
+    }}}
+    calls = []
+
+    def capture(argv, cwd, env, timeout, *, stdin=None, **_):
+        calls.append((argv, json.loads(stdin)))
+        return subprocess.CompletedProcess(argv, 0, f'{{"type":"system"}}\n{json.dumps(answer)}\n', "")
+
+    monkeypatch.setattr("agent_org.adapters._process.capture", capture)
+    adapter = claude.create_adapter()
+    options = adapter.list_models()
+    assert options == (
+        ModelOption("opus", "Opus 5.6", ("low", "xhigh"), resolved="claude-opus-5-6"),
+        ModelOption("claude-haiku-4-5", "Haiku 4.5", resolved="claude-haiku-4-5"),
+    )
+    [(argv, sent)] = calls
+    assert sent["request"] == {"subtype": "initialize"}  # No user message, so no model call.
+    assert "--strict-mcp-config" in argv and argv[argv.index("--setting-sources") + 1] == ""
+
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register("claude", lambda: adapter)
+    listed = api.model_options(ROOT, {"claude": ["claude-opus-5-6", "claude-old"]}, refresh=True, registry=registry)["claude"]
+    assert (listed["source"], listed["supports_effort"]) == ("cli", True)
+    # The aliases of the tiers follow the list; a run's full name of a listed alias does not repeat it.
+    assert [row["model"] for row in listed["models"]] == ["opus", "claude-haiku-4-5", "sonnet", "haiku", "claude-old"]
+    assert [row["efforts"] for row in listed["models"][:2]] == [["low", "xhigh"], []]
 
 
 def test_parse_tab_separated_listing():
@@ -81,3 +124,22 @@ def test_model_options_merge_cli_list_catalog_and_observed(tmp_path):
     assert all(row["efforts"] == [] for row in claude["models"])
     api.model_options(root, {}, registry=registry)
     assert len(calls) == 1  # the listing is cached between dialog openings
+
+
+def test_a_cli_without_a_model_list_is_not_asked_every_time(monkeypatch):
+    monkeypatch.setattr(api, "_model_cache", {})
+    calls = []
+
+    class Failing(FakeAdapter):
+        def list_models(self):
+            calls.append(1)
+            sleep(0.05)
+            return ()
+
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: Failing([]))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for refresh in (False, True):
+            calls.clear()
+            list(pool.map(partial(api._listed_models, registry, "codex"), [refresh] * 4))
+            assert len(calls) == 1

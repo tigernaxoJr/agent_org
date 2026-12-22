@@ -4,7 +4,6 @@ import json
 import shutil
 from pathlib import Path
 
-import anyio
 import pytest
 
 from agent_org import api
@@ -53,8 +52,8 @@ def audit_rows(store):
 def test_orchestrator_registers_project_over_mcp(org, repo):
     root, store = org
     server = create_server(store, root, "orchestrator", "chat")
-    assert "register_project" in {tool.name for tool in anyio.run(server.list_tools)}
-    anyio.run(server.call_tool, "register_project", {"id": "home-prism", "repo": str(repo)})
+    assert "register_project" in server.tools
+    server.call("register_project", {"id": "home-prism", "repo": str(repo)})
     projects = load_projects(root / "runner" / "projects.yaml")
     assert projects["home-prism"].repo == repo.resolve()
     assert (root / "runner" / "projects.yaml").read_text(encoding="utf-8").startswith("# keep")
@@ -62,8 +61,8 @@ def test_orchestrator_registers_project_over_mcp(org, repo):
     assert (row["who"], row["action"], row["target"]) == (
         "orchestrator", "add_project", "project:home-prism",
     )
-    _, again = anyio.run(server.call_tool, "register_project", {"id": "home-prism", "repo": str(repo)})
-    assert again == {"ok": False, "error": "This project id already exists."}
+    again = server.call("register_project", {"id": "home-prism", "repo": str(repo)})
+    assert again == {"ok": False, "error": "這個專案 ID 已被使用。"}
 
 
 def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card, tmp_path):
@@ -105,4 +104,84 @@ def test_outbox_role_request_needs_the_tool(org, tmp_path):
     )
     role = {"id": "worker", "tools": {"allow": ["write_task_card"], "deny": []}}
     with pytest.raises(PermissionError):
-        ingest(store, workdir, tmp_path / "run", role, "run", root=root)
+        ingest(store, workdir, tmp_path / "run", role, "run", "T-0001", root=root)
+    # A conversation keeps its reply and learns what was refused.
+    [note] = ingest(store, workdir, tmp_path / "run", role, "run", root=root)
+    assert "a.json" in note and "role" in note
+
+
+def test_outbox_applies_what_it_can_in_a_conversation(org, card, tmp_path):
+    root, store = org
+    outbox = tmp_path / "chat" / ".org-outbox"
+    outbox.mkdir(parents=True)
+    store.create_card(card)
+    second = {**card, "title": "second", "context": {"related_cards": [card["id"]], "lessons": []}}
+    messages = [
+        {"kind": "card", "card": card}, {"kind": "card", "card": {**second, "id": "T-next"}},
+        {"kind": "card", "card": {"title": "沒寫完的卡"}},
+    ]
+    for index, message in enumerate(messages):
+        (outbox / f"{index}.json").write_text(json.dumps(message, ensure_ascii=False), encoding="utf-8")
+    (outbox / "3.json").write_text("{", encoding="utf-8")
+    run_id = store.start_interactive("orchestrator", "agy")
+    _, role = api.role_package(root, "orchestrator")
+    notes = ingest(store, tmp_path / "chat", tmp_path / "run", role, run_id, root=root)
+    assert len(notes) == 2 and "3.json" in notes[0] and "沒寫完的卡" in notes[1]
+    [renumbered] = [row for row in store.list() if row["id"] not in (card["id"], "T-next")]
+    assert store.get("T-next")["context"]["related_cards"] == [renumbered["id"]]
+
+
+def test_orchestrator_opens_numbered_cards_and_reads_the_board(org, card):
+    root, store = org
+    run_id = store.start_interactive("orchestrator", "codex")
+    server = create_server(store, root, "orchestrator", run_id)
+
+    def call(tool, **arguments):
+        return server.call(tool, arguments)
+
+    fields = {key: value for key, value in card.items() if key != "id"}
+    call("write_task_card", card=fields)
+    call("write_task_card", card={**fields, "project": "elsewhere"})
+    assert [row["id"] for row in store.list()] == ["T-0001", "T-0002"]
+    for wrong, message in (
+        ({**card, "id": "T-0001"}, "T-0001 已經存在"),
+        ({**card, "id": "付款-1"}, "ID 只能用"),
+        ({**card, "title": ""}, "title"),
+    ):
+        with pytest.raises((PermissionError, ValueError), match=message) as error:
+            call("write_task_card", card=wrong)
+        assert len(str(error.value)) < 400  # Not the whole schema.
+
+    store.block("T-0001", reason="缺少資料庫")
+    listed = call("list_cards")
+    assert listed["total"] == 2
+    assert listed["cards"][0] == {
+        "id": "T-0001", "title": card["title"], "state": "blocked", "project": card["project"],
+        "role_id": card["role_id"], "reason": "缺少資料庫",
+    }
+    listed = call("list_cards", project="elsewhere", limit=1)
+    assert listed["total"] == 1 and listed["cards"][0]["id"] == "T-0002"
+    for limit in (0, 101):
+        with pytest.raises((PermissionError, ValueError), match="limit"):
+            call("list_cards", limit=limit)
+
+    store.finish_interactive(run_id, 0)
+    with pytest.raises((PermissionError, ValueError), match="active run"):
+        call("write_task_card", card=fields)
+
+
+def test_worker_reads_and_opens_cards_only_in_its_project(org, card):
+    root, store = org
+    store.create_card({**card, "role_id": "orchestrator"})
+    store.create_card({**card, "id": "T-0200", "project": "elsewhere"})
+    run_id = store.claim(card["id"], lease_seconds=60)["run_id"]
+    server = create_server(store, root, "orchestrator", run_id, card["id"])
+
+    def call(tool, **arguments):
+        return server.call(tool, arguments)
+
+    assert [row["id"] for row in call("list_cards")["cards"]] == [card["id"]]
+    assert call("list_cards", project="elsewhere") == {"total": 0, "cards": []}
+    with pytest.raises((PermissionError, ValueError), match=card["project"]):
+        call("write_task_card", card={**card, "id": "T-0300", "project": "elsewhere"})
+    assert store.get("T-0300") is None

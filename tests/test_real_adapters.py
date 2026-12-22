@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ from threading import Event
 import pytest
 
 from agent_org.adapters import _process
+from agent_org.adapters._manifest import ManifestAdapter
 from agent_org.adapters.agy import create_adapter as agy
 from agent_org.adapters.base import Capability, RunError, RunRequest, Usage
 from agent_org.adapters.claude import create_adapter as claude
@@ -40,13 +42,88 @@ def test_capture_streams_before_the_process_exits_and_can_cancel(tmp_path):
     assert lines == ["ready"] and result.stdout.strip() == "ready"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job object")
+def test_command_ends_when_its_parent_is_killed(tmp_path):
+    child = "import socket, sys, time; s = socket.create_connection(('127.0.0.1', int(sys.argv[1]))); time.sleep(30)"
+    parent = (
+        "import os, sys; from pathlib import Path; from agent_org.adapters import _process; "
+        "_process.capture([sys.executable, '-c', *sys.argv[1:]], Path.cwd(), dict(os.environ), 30)"
+    )
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(8)
+        port = str(listener.getsockname()[1])
+        process = subprocess.Popen([sys._base_executable, "-c", parent, child, port], cwd=tmp_path,
+                                   env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        try:
+            connection, _ = listener.accept()
+        finally:
+            process.kill()
+            process.wait()
+        with connection:
+            connection.settimeout(5)
+            try:
+                assert connection.recv(1) == b""
+            except ConnectionResetError:
+                pass
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows consoles")
+def test_console_interrupts_do_not_reach_the_command(tmp_path, monkeypatch):
+    flags = []
+    popen = subprocess.Popen
+
+    def record(*args, **kwargs):
+        flags.append(kwargs["creationflags"])
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(_process.subprocess, "Popen", record)
+    _process.capture([sys.executable, "-c", ""], tmp_path, dict(os.environ), 8)
+    assert flags[0] & subprocess.CREATE_NEW_PROCESS_GROUP
+
+
+def test_capture_sends_a_long_prompt_on_standard_input(tmp_path):
+    prompt = "提示詞\n" * 20000
+    result = _process.capture(
+        [sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read().decode('utf-8')))"],
+        tmp_path, dict(os.environ), 8, stdin=prompt,
+    )
+    assert result.stdout.strip() == str(len(prompt))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows command lookup")
+def test_npm_shim_runs_its_program_directly(tmp_path):
+    env = {"PATH": str(tmp_path)}
+    assert _process.program(["tool", "x"], env) == ["tool", "x"]
+    (tmp_path / "tool.cmd").write_text(
+        'IF EXIST "%dp0%\\node.exe" (\n  SET "_prog=%dp0%\\node.exe"\n)\n'
+        '"%_prog%"  "%dp0%\\node_modules\\tool\\cli.js" %*\n', encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="(?i)tool.cmd"):
+        _process.program(["tool", "x"], env)
+    script = tmp_path / "node_modules" / "tool" / "cli.js"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    with pytest.raises(FileNotFoundError, match="node"):
+        _process.program(["tool", "x"], env)
+    (tmp_path / "node.exe").touch()
+    prompt = 'a "b" & c'
+    assert _process.program(["tool", prompt], env) == [str(tmp_path / "node.exe"), str(script), prompt]
+
+
 @pytest.fixture
-def process(monkeypatch):
+def prompts():
+    """What each command received on standard input."""
+    return []
+
+
+@pytest.fixture
+def process(monkeypatch, prompts):
     calls = []
     outputs = []
 
-    def capture(argv, cwd, env, timeout, *, on_stdout=None, cancelled=None):
+    def capture(argv, cwd, env, timeout, *, stdin=None, on_stdout=None, cancelled=None):
         calls.append((argv, cwd, env, timeout))
+        prompts.append(stdin)
         code, stdout, stderr = outputs.pop(0) if outputs else (0, "", "")
         if on_stdout:
             for line in stdout.splitlines():
@@ -85,7 +162,7 @@ def test_cumulative_usage(
     assert calls[0][3] == 17
 
 
-def test_codex_command(process, tmp_path):
+def test_codex_command(process, prompts, tmp_path):
     calls, _ = process
     request = RunRequest(
         "-prompt", tmp_path, 8, model="economy", session_id="thread",
@@ -100,7 +177,7 @@ def test_codex_command(process, tmp_path):
     assert argv[:5] == ["codex", "exec", "--json", "-c", "approval_policy=never"]
     assert argv[argv.index("-C") + 1] == str(tmp_path)
     assert argv[argv.index("-s") + 1] == "workspace-write"
-    assert argv[-4:] == ["resume", "thread", "--", "-prompt"]
+    assert argv[-3:] == ["resume", "thread", "-"] and prompts == ["-prompt"]
     assert "shell_tool" in argv
     assert "model_auto_compact_token_limit=170000" in argv
     assert 'mcp_servers.org.default_tools_approval_mode="approve"' in argv
@@ -133,6 +210,110 @@ def test_headless_assistant_stream_contracts(process, tmp_path):
     assert updates == ["Hello"]
     assert "--include-partial-messages" in calls[-1][0]
     assert Capability.HEADLESS_TEXT_STREAM not in agy().capabilities
+
+
+def codex_message(text):
+    return {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+
+
+def claude_delta(text):
+    return {"type": "stream_event", "event": {
+        "type": "content_block_delta", "delta": {"type": "text_delta", "text": text},
+    }}
+
+
+def test_streamed_messages_are_separated(process, tmp_path):
+    _, outputs = process
+    updates = []
+    request = RunRequest("task", tmp_path, 5, on_text=updates.append)
+    outputs.append((0, "\n".join(map(json.dumps, [
+        codex_message("I will look."), codex_message("Done."), {"type": "turn.completed"},
+    ])), ""))
+    assert codex().run_headless(request).message == "Done."
+    assert "".join(updates) == "I will look.\n\nDone."
+    updates.clear()
+    start = {"type": "stream_event", "event": {"type": "message_start"}}
+    outputs.append((0, "\n".join(map(json.dumps, [
+        start, claude_delta("I will"), claude_delta(" look."), start, claude_delta("Done."),
+        {"type": "result", "result": "Done."},
+    ])), ""))
+    claude().run_headless(request)
+    assert "".join(updates) == "I will look.\n\nDone."
+
+
+def test_text_with_split_emoji_and_line_separators(process, tmp_path):
+    _, outputs = process
+    updates = []
+    request = RunRequest("task", tmp_path, 5, on_text=updates.append)
+    outputs.append((0, "\n".join(map(json.dumps, [
+        claude_delta("Hi \ud83d"), claude_delta("\ude00!"), claude_delta("\ud83d"),
+        {"type": "result", "result": "Hi \ud83d\ude00!\ud83d"},
+    ])), ""))
+    result = claude().run_headless(request)
+    assert "".join(updates) == result.message == "Hi 😀!\ufffd"
+    # JSON allows these characters unescaped inside strings.
+    text = "one\u2028two\u0085three"
+    outputs.append((0, json.dumps(codex_message(text), ensure_ascii=False) + "\n", ""))
+    assert codex().run_headless(RunRequest("task", tmp_path, 5)).message == text
+
+
+def test_unreadable_output_is_not_a_success(process, tmp_path):
+    _, outputs = process
+    request = RunRequest("task", tmp_path, 5)
+    answer = {"status": "SUCCESS", "response": "Hello", "conversation_id": "c"}
+    outputs.append((0, "A new version is available.\n" + json.dumps(answer, indent=2) + "\nBye\n", ""))
+    result = agy().run_headless(request)
+    assert (result.exit_code, result.message, result.session_id) == (0, "Hello", "c")
+    for factory in (codex, claude, agy):
+        outputs.append((0, "Something else happened", ""))
+        result = factory().run_headless(request)
+        assert result.exit_code == 1 and result.error == RunError.OTHER
+
+
+def test_codex_turn_outcome_decides_after_a_retry(process, tmp_path):
+    _, outputs = process
+    retry = {"type": "error", "message": "Reconnecting... 1/5"}
+    request = RunRequest("task", tmp_path, 5)
+    outputs.append((0, "\n".join(map(json.dumps, [
+        retry, codex_message("Done."), {"type": "turn.completed"},
+    ])), ""))
+    result = codex().run_headless(request)
+    assert (result.exit_code, result.error, result.message) == (0, None, "Done.")
+    outputs.append((0, "\n".join(map(json.dumps, [retry, {"type": "turn.failed"}])), ""))
+    assert codex().run_headless(request).exit_code == 1
+
+
+def test_only_a_prompt_argument_is_cut_to_fit_the_command_line(process, prompts, tmp_path):
+    calls, _ = process
+    instructions, handoff = 'Rule "x".\n' * 20000, "progress " * 100
+    request = RunRequest(
+        f"Do the task.\n{instructions}\n{handoff}", tmp_path, 5,
+        shortenable=(instructions, handoff),
+    )
+    codex().run_headless(request)
+    assert prompts == [request.prompt] and request.prompt not in calls[0][0]
+    agy().run_headless(request)
+    argv = calls[1][0]
+    assert _process.excess_length(argv) == 0
+    assert argv[-1].count("more characters were cut") == 1 and handoff in argv[-1]
+    result = agy().run_headless(RunRequest("x" * 200000, tmp_path, 5))
+    assert len(calls) == 2
+    assert result.error == RunError.TOO_LONG and "命令列上限" in result.stderr
+
+
+def test_changed_version_keeps_capabilities_whose_flags_remain(process):
+    _, outputs = process
+    adapter = claude()
+    capabilities = adapter.manifest["capabilities"]
+    flags = {part for part in capabilities["run_headless"]["cmd"] if part.startswith("-")}
+    flags.update(*map(ManifestAdapter._flags, capabilities.values()))
+    # agy prints its help on standard error.
+    outputs.append((0, "", " ".join(sorted(flags))))
+    assert adapter.offline_contract() == adapter.capabilities
+    outputs.append((0, " ".join(sorted(flags - {"--autocompact"})), ""))
+    assert adapter.capabilities - adapter.offline_contract() == {Capability.AUTO_COMPACT_THRESHOLD}
+    outputs.append((0, " ".join(sorted(flags - {"--tools"})), ""))
+    assert adapter.offline_contract() == set()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox workaround")
@@ -260,7 +441,7 @@ def test_claude_scoped_shell_is_limited_to_command_prefixes(process, tmp_path):
     assert "Bash" not in calls[1][0][calls[1][0].index("--tools") + 1]
 
 
-def test_claude_command_and_usage(process, tmp_path):
+def test_claude_command_and_usage(process, prompts, tmp_path):
     calls, outputs = process
     outputs.extend((0, recorded("claude", name), "") for name in ("seed.jsonl", "resume.json"))
     request = RunRequest(
@@ -290,9 +471,9 @@ def test_claude_command_and_usage(process, tmp_path):
     assert json.loads(argv[argv.index("--mcp-config") + 1]) == {
         "mcpServers": {"org": {"command": "python", "args": ["-m", "server"]}},
     }
-    assert argv[-2:] == ["--", "-hello"]
+    assert "-hello" not in argv and prompts == ["-hello", "-hello"]
     assert env["CLAUDE_CONFIG_DIR"] == str(request.config_dir)
-    assert calls[1][0][-4:] == ["--resume", "fixture-session", "--", "-hello"]
+    assert calls[1][0][-2:] == ["--resume", "fixture-session"]
 
 
 def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
@@ -323,7 +504,8 @@ def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
         (agy, 1, '{"status":"ERROR","error":"Conversation is locked"}', "", RunError.SESSION_BUSY),
         (agy, 1, '{"status":"ERROR","error":"Quota exhausted"}', "", RunError.QUOTA),
         (agy, 1, "unexpected format", "", RunError.OTHER),
-        (codex, 0, "unknown future format", "", None),
+        (codex, 0, "unknown future format", "", RunError.OTHER),
+        (codex, 0, '{"type":"future.event"}', "", None),
     ],
 )
 def test_error_classification(process, tmp_path, factory, code, stdout, stderr, expected):
@@ -408,12 +590,17 @@ def test_read_outbox_validates_results_and_cards(tmp_path, card):
     card_file.write_text(json.dumps({"kind": "card", "card": card}))
     (directory / "partial.tmp").write_text("{")
     assert [path for path, _ in read_outbox(tmp_path)] == [result_file, card_file]
-    card_file.write_text(json.dumps({"kind": "card", "card": {}}))
-    with pytest.raises(ValueError, match="02.json"):
-        read_outbox(tmp_path)
+    # PowerShell 5.1 writes a byte order mark. The board, not this channel, checks cards.
+    card_file.write_text(json.dumps({"kind": "card", "card": {"title": "看板"}}), encoding="utf-8-sig")
+    assert read_outbox(tmp_path)[1][1]["card"] == {"title": "看板"}
     result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "outcome": "done"}))
-    with pytest.raises(ValueError, match=r"01.json.*'outcome' was unexpected"):
+    assert read_outbox(tmp_path)[0][1]["outcome"] == "done"
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "outcome": "maybe"}))
+    with pytest.raises(ValueError, match=r"01.json.*'maybe' is not one of"):
         read_outbox(tmp_path)
+    rejected = []
+    assert [path for path, _ in read_outbox(tmp_path, rejected)] == [card_file]
+    assert len(rejected) == 1 and "01.json" in rejected[0]
     result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["../a"]}))
     with pytest.raises(ValueError, match="01.json"):
         read_outbox(tmp_path)

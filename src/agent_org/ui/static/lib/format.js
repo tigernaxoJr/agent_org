@@ -21,6 +21,7 @@ export const ERROR_LABEL = {
   auth: "登入失效",
   quota: "額度不足",
   session_busy: "session 忙碌",
+  too_long: "內容太長",
   other: "執行失敗",
 };
 
@@ -88,6 +89,14 @@ export function duration(seconds) {
   const hr = Math.floor(m / 60);
   if (hr < 24) return `${hr} 小時 ${String(m % 60).padStart(2, "0")} 分`;
   return `${Math.floor(hr / 24)} 天 ${hr % 24} 小時`;
+}
+
+// 側欄用：只到分鐘，每頁都看得到的地方才不會一直跳動。
+export function roughDuration(seconds) {
+  const m = Math.floor(Math.max(0, seconds ?? 0) / 60);
+  if (m < 1) return "剛開始";
+  if (m < 60) return `${m} 分`;
+  return m < 1440 ? `${Math.floor(m / 60)} 時 ${m % 60} 分` : `${Math.floor(m / 1440)} 天`;
 }
 
 export function shortDuration(seconds) {

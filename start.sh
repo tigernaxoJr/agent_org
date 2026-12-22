@@ -1,5 +1,6 @@
 #!/bin/sh
-# Start Agent Org. Checks Git and uv first, then runs "uv run org start".
+# Start Agent Org. Checks Git and uv first, then starts it.
+# Options go to "org start": sh start.sh --dev restarts by itself when the source changes.
 cd "$(dirname "$0")" || exit 1
 
 if ! command -v git >/dev/null 2>&1; then
@@ -27,4 +28,4 @@ if ! command -v codex >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1 && 
 fi
 
 echo "正在啟動 Agent Org，第一次會先安裝依賴，請稍候。關閉時按 Ctrl+C。"
-exec uv run org start
+exec uv run python -m agent_org start "$@"

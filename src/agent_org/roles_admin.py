@@ -1,6 +1,7 @@
 """Validate and publish orchestrator role proposals."""
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -8,7 +9,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from time import time
+from time import sleep, time
 from typing import Any
 
 import yaml
@@ -17,6 +18,7 @@ from agent_org.runner.prompt import load_skills
 from agent_org.runner.worktree import card_lock, safe_component
 from agent_org.validation import validate_files
 
+LOG = logging.getLogger(__name__)
 ROLE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
@@ -26,12 +28,23 @@ def role_registry_lock(runtime_root: Path) -> Iterator[bool]:
         yield acquired
 
 
+def _replace(source: str, target: Path) -> None:
+    # Windows refuses to replace a file while another process reads it, which takes a moment.
+    for _ in range(25):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            sleep(0.02)
+    os.replace(source, target)
+
+
 def atomic_write(path: Path, text: str) -> None:
     handle, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
             file.write(text)
-        os.replace(temp, path)
+        _replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
@@ -43,8 +56,12 @@ def append_audit(
     entry: dict[str, object] = {"time": time(), "who": who, "action": action, "target": target}
     if detail:
         entry["detail"] = detail
-    with (runtime_root / "audit.jsonl").open("a", encoding="utf-8") as file:
-        file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    try:
+        with (runtime_root / "audit.jsonl").open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as error:
+        # The write itself is done; reporting a failure would make the caller repeat it.
+        LOG.warning("Could not record %s %s in audit.jsonl: %s", action, target, error)
 
 
 def _next_version(previous: str) -> str:

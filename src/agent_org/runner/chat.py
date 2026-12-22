@@ -2,18 +2,20 @@
 
 import getpass
 import json
+import logging
 import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from threading import Condition, Thread
-from time import time
+from threading import Condition, Event, Thread
+from time import monotonic, time
 from typing import Any
 
 from agent_org import api
-from agent_org.adapters.base import Capability, RunRequest, RunResult
+from agent_org.adapters._process import ENDS_WITH_PARENT
+from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.board import Board, RunLog
 from agent_org.config import load_config, load_projects, projects_file
@@ -26,8 +28,21 @@ from agent_org.runner.sessions import execute_session
 from agent_org.runner.worktree import card_lock
 from agent_org.state import Session
 
+LOG = logging.getLogger(__name__)
 _ROLE = "orchestrator"
-_ERROR = "The conversation turn could not be completed."
+_ERROR = "這次對話沒有完成，請再送一次。"
+_RUN_ERRORS = {
+    RunError.AUTH: "{account} 的登入已失效。請到帳號頁重新登入，再送一次。",
+    RunError.QUOTA: "{account} 的額度用完了。請改用其他服務，或等額度恢復後再送一次。",
+    RunError.SESSION_BUSY: "{account} 的對話正被另一個程式使用。請稍後再送一次，或開新對話。",
+}
+# A probe this recent is reused, so most messages start the CLI at once.
+_PROBE_SECONDS = 60
+# Rounds read to find the last finished one and to build a handoff.
+_RECENT_ROUNDS = 20
+# How often a viewer looks for new cards. Text and the end of a turn arrive without polling.
+_POLL_SECONDS = 1.0
+_PING_SECONDS = 5.0
 _ROUTE_FIELDS = ("provider", "profile", "model", "effort")
 
 
@@ -35,8 +50,20 @@ def _route_details(row: dict[str, Any]) -> dict[str, Any]:
     return {key: row[key] for key in _ROUTE_FIELDS}
 
 
-class ChatBusy(ValueError):
+class ChatRefused(ValueError):
+    """The message cannot be sent. The text tells the person why."""
+
+
+class ChatBusy(ChatRefused):
     pass
+
+
+class _TurnFailed(ValueError):
+    """A turn that ends with an explanation for the person."""
+
+    def __init__(self, reason: str, log: RunLog | None = None) -> None:
+        super().__init__(reason)
+        self.log = log
 
 
 class _Stream:
@@ -67,54 +94,83 @@ class Chat:
     def _lock(self) -> AbstractContextManager[bool]:
         return card_lock(self.store.path.parent / "chat", self.lock_id)
 
-    def history(self, after: int = 0) -> dict[str, Any]:
-        rows = self.store.chat_rows(self.lane)
-        busy = bool(rows and rows[-1]["status"] == "running")
+    def history(self, after: int = 0, limit: int | None = None) -> dict[str, Any]:
+        """Messages after a turn, or only its most recent rounds when limited.
+
+        earlier says that the limit left out messages.
+        """
+        rows, latest, earlier = self._recent(after, limit)
+        busy = bool(latest and latest["status"] == "running")
         if busy:
             with self._lock() as locked:
                 if locked:
                     self.store.recover_chat(self.lane)
-                    rows = self.store.chat_rows(self.lane)
+                    rows, latest, earlier = self._recent(after, limit)
                     busy = False
         return {
             "busy": busy,
-            "provider": _route_details(rows[-1]) if rows and rows[-1]["provider"] != "unknown" else None,
+            "provider": _route_details(latest) if latest and latest["provider"] != "unknown" else None,
+            "earlier": earlier,
             "messages": [
-                {**{key: row[key] for key in ("turn", "role", "text", "at")},
+                {**{key: row[key] for key in ("turn", "role", "text", "at", "author")},
                  **(_route_details(row) if row["role"] == "orchestrator" else {}),
-                 "cards": self.store.chat_cards(row["run_id"])
-                 if row["role"] == "orchestrator" or row["status"] != "ok" else []}
-                for row in rows if row["turn"] > after
+                 # The reply to a stopped or failed turn keeps what was shown until then.
+                 **({"partial": True} if row["role"] == "orchestrator" and row["status"] else {}),
+                 **({"error": row["error"]} if row["error"] else {}),
+                 "cards": row["cards"] if row["role"] == "orchestrator" or row["status"] != "ok" else []}
+                for row in rows
             ],
         }
+
+    def _recent(
+        self, after: int, limit: int | None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool]:
+        # One round more than asked for shows whether the limit leaves any out.
+        rows = self.store.chat_rows(self.lane, after, None if limit is None else limit + 1)
+        starts = [index for index, row in enumerate(rows) if row["role"] == "user"]
+        earlier = limit is not None and len(starts) > limit
+        if limit is not None and earlier:
+            rows = rows[starts[-limit]:]
+        latest = rows or self.store.chat_rows(self.lane, limit=1)
+        return rows, latest[-1] if latest else None, earlier
+
+    def _finished_rounds(self) -> list[dict[str, Any]]:
+        """The latest messages, reaching back to the last finished round."""
+        rows = self.store.chat_rows(self.lane, limit=_RECENT_ROUNDS)
+        if not any(row["status"] == "ok" for row in rows):
+            rows = self.store.chat_rows(self.lane)
+        return rows
 
     @staticmethod
     def _handoff(rows: list[dict[str, Any]]) -> str:
         # Bounded extractive handoff, available even when the previous account lost access.
-        return "\n".join(
-            f"{row['role']}: {row['text'][:1500]}" for row in rows[-6:]
-            if row["role"] == "orchestrator" or row["status"] == "ok"
-        )[-7500:]
+        finished = [
+            row for row in rows if row["status"] == ("ok" if row["role"] == "user" else None)
+        ]
+        return "\n".join(f"{row['role']}: {row['text'][:1500]}" for row in finished[-6:])[-7500:]
 
     def new(self) -> None:
         with self._lock() as locked:
             if not locked:
-                raise ChatBusy("A conversation turn is already running.")
+                raise ChatBusy("已有一輪對話進行中，請等它完成或停止它。")
             self.store.recover_chat(self.lane)
-            self.store.chat_handoff(self.lane, self._handoff(self.store.chat_rows(self.lane)))
+            self.store.chat_handoff(self.lane, self._handoff(self._finished_rounds()))
 
-    def submit(self, text: object, provider: object = None, *, profile: str | None = None) -> int:
+    def submit(
+        self, text: object, provider: object = None, *, profile: str | None = None,
+        author: str | None = None,
+    ) -> int:
         if not isinstance(text, str) or not text.strip() or len(text) > 12000 or "\0" in text:
-            raise ValueError("Message must contain 1 to 12000 characters.")
+            raise ChatRefused("訊息要有 1 到 12000 個字。")
         _, role = api.role_package(self.root, _ROLE)
         if provider is not None and (
             provider not in PROVIDERS or provider not in role["routing"]["allowed_cli"]
         ):
-            raise ValueError("Provider is unavailable for the orchestrator.")
+            raise ChatRefused("調度助理的職位設定不允許使用這個服務，請改選其他服務。")
         with ExitStack() as stack:
             if not stack.enter_context(self._lock()):
-                raise ChatBusy("A conversation turn is already running.")
-            turn, run_id = self.store.begin_chat(self.lane, text)
+                raise ChatBusy("已有一輪對話進行中，請等它完成或停止它。")
+            turn, run_id = self.store.begin_chat(self.lane, text, author)
             stream = _Stream()
             self.live[turn] = stream
             owner = stack.pop_all()
@@ -138,22 +194,34 @@ class Chat:
     ) -> None:
         try:
             with owner:
-                status, reply = "error", ""
+                status, reply, reason = "error", "", _ERROR
                 log = RunLog(exit_code=1, error_kind="other")
                 session_key = None
                 try:
                     status, reply, log, session_key = self._execute(
                         turn, run_id, text, provider, profile, stream
                     )
-                except Exception:  # noqa: BLE001 - only the fixed public error crosses HTTP
-                    if self._cancelled(turn):
-                        status = "stopped"
+                except _TurnFailed as error:
+                    reason, log = str(error), error.log or log
+                except Exception:  # Only written explanations cross HTTP.
+                    LOG.exception("Conversation turn %s failed", turn)
                 finally:
-                    self.store.finish_chat(self.lane, turn, run_id, status, reply, log, session_key)
+                    if status != "ok":
+                        reply = "".join(stream.parts)  # What the person has already read.
+                        if status == "error" and self._cancelled(turn):
+                            status = "stopped"
+                    self.store.finish_chat(
+                        self.lane, turn, run_id, status, reply, log, session_key,
+                        error=reason if status == "error" else None,
+                    )
         finally:
             with stream.ready:
                 self.live.pop(turn, None)
                 stream.ready.notify_all()
+
+    def interrupt(self) -> None:
+        """Stop the running turn, if there is one."""
+        self.store.stop_chat(self.lane)
 
     def _cancelled(self, turn: int) -> bool:
         return self.store.chat_cancelled(self.lane, turn)
@@ -173,23 +241,31 @@ class Chat:
     ) -> tuple[str, str, RunLog, tuple[str, ...] | None]:
         config = load_config(self.config_path)
         router = ProviderRouter(self.root, config, self.registry, store=self.store)
-        router.refresh()
         role_dir, role = api.role_package(self.root, _ROLE)
+        candidates = [
+            name for name in PROVIDERS if name in ([provider] if provider else role["routing"]["allowed_cli"])
+        ]
+        router.refresh(
+            candidates, max_age=_PROBE_SECONDS, wait_for_quota=False,
+            cancelled=lambda: self._cancelled(turn),
+        )
+        if self._cancelled(turn):
+            return "stopped", "", RunLog(exit_code=130), None
         workdir = self.workdir
         if workdir.resolve() != workdir:
             raise ValueError("Conversation workdir was redirected.")
         workdir.mkdir(parents=True, exist_ok=True)
-        rows = self.store.chat_rows(self.lane)
+        rows = self._finished_rounds()
         previous = next((row for row in reversed(rows) if row["status"] == "ok"), None)
         handoff = self.store.chat_handoff(self.lane)
         previous_key = json.loads(previous["session_key"] or "null") if previous else None
-        route, _ = router.select(
+        route, retry_at = router.select(
             role, {"scope": {"paths": []}, "provider_pref": [provider] if provider else []},
             workdir, human_lane=self.lane, human_profile=profile,
             human_session=tuple(previous_key) if previous_key and handoff is None else None,
         )
         if route is None or route.session_key is None:
-            raise ValueError("No provider is ready for the orchestrator.")
+            raise _TurnFailed(router.unavailable(candidates, retry_at))
         self.store.chat_provider(
             run_id, route.adapter.provider, profile=route.profile,
             model=route.model.name if route.model else None,
@@ -198,12 +274,15 @@ class Chat:
         with stream.ready:
             stream.ready.notify_all()
         caps = route.capabilities
+        account = f"{route.adapter.provider}/{route.profile}"
         key = route.session_key
         settings = role["session"]
         timeout = role["routing"]["timeout_seconds"]
+        # We hold the lane's lock, so a lease still here was left by a server that was killed.
+        router.state.release_lane(key.role_id, key.lane_id, keep_session=ENDS_WITH_PARENT)
         saved = router.state.acquire(key, run_id, time() + 3 * timeout + 30)
         if saved is None:
-            raise ChatBusy("Conversation session is in use.")
+            raise _TurnFailed(_RUN_ERRORS[RunError.SESSION_BUSY].format(account=account))
         result, update = RunResult(1), None
         try:
             if self._cancelled(turn):
@@ -249,6 +328,7 @@ class Chat:
                 route, request, saved, max_idle=settings["max_idle_seconds"],
                 rotate_after=settings["rotate_after_compactions"], tools=role["tools"],
                 directory=directory, private_handoff=True,
+                fallback_handoff=self._handoff(rows),
             )
             stopped = self._cancelled(turn)
             if stopped:
@@ -257,8 +337,13 @@ class Chat:
             if not stopped:
                 router.observe(route, run_id, result, retry_at=time() + 60)
             log = headless_log(route, role, result)
-            if stopped or result.exit_code or result.error:
-                return ("stopped" if stopped else "error"), "", log, None
+            if stopped:
+                return "stopped", "", log, None
+            if result.exit_code or result.error:
+                reason = result.stderr if result.error is RunError.TOO_LONG else (
+                    _RUN_ERRORS.get(result.error or RunError.OTHER, _ERROR).format(account=account)
+                )
+                raise _TurnFailed(reason, log)
             notes: list[str] = []
             if not use_mcp:
                 try:
@@ -266,8 +351,9 @@ class Chat:
                         self.store, workdir, directory, role, run_id,
                         root=self.root, config_path=self.config_path,
                     )
-                except (OSError, ValueError):
-                    return "error", "", replace(log, exit_code=1, error_kind="other"), None
+                except Exception as error:  # The reply must survive this.
+                    LOG.exception("Could not apply the files of conversation turn %s", turn)
+                    notes = [f"AI 交出的檔案沒有處理完（{error}）。請確認看板，缺少的部分再請 AI 做一次。"]
             streamed = "".join(stream.parts)
             if streamed and result.message and result.message.startswith(streamed):
                 if tail := result.message[len(streamed):]:
@@ -279,6 +365,11 @@ class Chat:
                 summary = "\n\n系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)
                 stream.add(summary)
                 reply += summary
+            if not reply.strip() and not self.store.chat_cards(run_id):
+                raise _TurnFailed(
+                    f"{account} 結束了，但沒有回覆任何內容。請再送一次，或改用其他服務。",
+                    replace(log, exit_code=1, error_kind="other"),
+                )
             return "ok", reply, log, key.values()
         finally:
             router.state.finish(key, run_id, update=update)
@@ -286,41 +377,57 @@ class Chat:
     def turn(self, turn: int) -> dict[str, Any] | None:
         return self.store.chat_turn(self.lane, turn)
 
-    def events(self, turn: int) -> Iterator[tuple[str, dict[str, Any]]]:
+    def events(self, turn: int, *, closing: Event | None = None) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Follow a turn until it ends. A ("ping", {}) after some silence shows a closed viewer."""
         stream = self.live.get(turn) or _Stream()
         offset = 0
         sent_route = False
         sent_cards: set[str] = set()
-        while row := self.turn(turn):
-            if row["status"] == "running" and turn not in self.live:
-                with self._lock() as locked:
-                    if locked:
-                        self.store.recover_chat(self.lane)
-                        row = self.turn(turn) or row
+        checked_at = sent_at = monotonic()
+        row: dict[str, Any] | None = None
+        while closing is None or not closing.is_set():
+            # Read before the row: a turn that is no longer live here has its final row.
+            live = turn in self.live
+            cards: list[dict[str, Any]] = []
+            if row is None or not live or not sent_route or monotonic() - checked_at >= _POLL_SECONDS:
+                checked_at = monotonic()
+                row = self.turn(turn)
+                if row is None:
+                    return
+                if row["status"] == "running" and not live:
+                    with self._lock() as locked:
+                        if locked:
+                            self.store.recover_chat(self.lane)
+                            row = self.turn(turn) or row
+                cards = self.store.chat_cards(row["run_id"])
+            done = not live and row["status"] != "running"
             with stream.ready:
-                if row["status"] != "running" and turn in self.live:
-                    stream.ready.wait(timeout=0.25)
-                    continue
                 parts = stream.parts[offset:]
-                offset += len(parts)
-                if parts and row["provider"] == "unknown":
-                    row = self.turn(turn) or row
+            if parts and not sent_route:
+                row = self.turn(turn) or row
+            offset += len(parts)
+            sending: list[tuple[str, dict[str, Any]]] = []
             if not sent_route and row["provider"] != "unknown":
                 sent_route = True
-                yield "route", _route_details(row)
-            for text in parts:
-                yield "delta", {"text": text}
-            status = row["status"]
-            if status == "ok" and not offset and row["reply"]:
-                yield "delta", {"text": row["reply"]}
-            for card in self.store.chat_cards(row["run_id"]):
+                sending.append(("route", _route_details(row)))
+            sending += [("delta", {"text": text}) for text in parts]
+            if done and not offset and row["reply"]:
+                sending.append(("delta", {"text": row["reply"]}))
+            for card in cards:
                 if card["id"] not in sent_cards:
                     sent_cards.add(card["id"])
-                    yield "card", card
-            if status != "running":
-                if status == "error":
-                    yield "error", {"message": _ERROR}
-                yield "done", {"status": status}
+                    sending.append(("card", card))
+            if done and row["status"] == "error":
+                sending.append(("error", {"message": row["error"] or _ERROR}))
+            if done:
+                sending.append(("done", {"status": row["status"]}))
+            if not sending and monotonic() - sent_at >= _PING_SECONDS:
+                sending.append(("ping", {}))
+            if sending:
+                yield from sending
+                sent_at = monotonic()
+            if done:
                 return
             with stream.ready:
-                stream.ready.wait(timeout=0.25)
+                if len(stream.parts) == offset and (turn in self.live) == live:
+                    stream.ready.wait(timeout=0.25)

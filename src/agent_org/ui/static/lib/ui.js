@@ -22,7 +22,7 @@ export function section(title, meta, ...children) {
 }
 
 export function statePill(state, text) {
-  return h("span", { class: cls("pill", `st-${state}`) }, h("span", { class: "dot" }), text ?? STATE_LABEL[state] ?? state);
+  return h("span", { class: cls("pill", `st-${state}`) }, h("span", { class: cls("dot", `st-${state}`) }), text ?? STATE_LABEL[state] ?? state);
 }
 
 // tone: ok | warn | bad | muted | info
@@ -50,6 +50,28 @@ export function stat(labelText, value, note, tone) {
   );
 }
 
+// 一列數字，不裝盒。items：[{ label, value, note, tone }]，空值會略過。
+export function figures(...items) {
+  return h("div", { class: "figures" }, h("div", { class: "figures-row" },
+    ...items.filter(Boolean).map(({ label, value, note, tone }) => stat(label, value, note, tone))));
+}
+
+// 職位代號磚：device-engineer → DE。全站用同一個樣子代表同一個職位。
+export function monogram(roleId, { state, size } = {}) {
+  const parts = String(roleId ?? "").split(/[-_\s]+/).filter(Boolean);
+  const letters = parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] ?? "?").slice(0, 2);
+  return h("span", { class: "monogram", "aria-hidden": "true", style: size ? { "--size": `${size}px` } : null },
+    letters.toUpperCase(), state ? h("span", { class: `dot st-${state}` }) : null);
+}
+
+export function roleCell(roleId, size = 24) {
+  return roleId ? h("span", { class: "role-cell" }, monogram(roleId, { size }), roleId) : "—";
+}
+
+export function skeleton(rows = 6) {
+  return h("div", { class: "skeleton", role: "status", "aria-label": "讀取中" }, ...Array.from({ length: rows }, () => h("span")));
+}
+
 export function keyValues(rows) {
   return h(
     "dl",
@@ -62,7 +84,7 @@ export function segmented(name, options, value, onChange) {
   return h(
     "div",
     { class: "seg", role: "radiogroup", "aria-label": name },
-    ...options.map(([key, text]) =>
+    ...options.map(([key, text, count]) =>
       h(
         "button",
         {
@@ -70,9 +92,11 @@ export function segmented(name, options, value, onChange) {
           role: "radio",
           class: "seg-btn",
           "aria-checked": String(key === value),
+          "data-key": `${name}:${key}`,
           onclick: () => onChange(key),
         },
         text,
+        count != null ? h("span", { class: "count" }, String(count)) : null,
       ),
     ),
   );

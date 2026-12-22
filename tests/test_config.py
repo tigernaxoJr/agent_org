@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 import yaml
 
 from agent_org.board import Board
-from agent_org.config import load_config, load_projects
+from agent_org.config import load_config, load_projects, read_yaml
 
 
 def _write_config(path, runtime_root, **limits):
@@ -69,3 +70,29 @@ def test_projects_load_placeholder_and_reject_duplicate(tmp_path):
     path.write_text(yaml.safe_dump({"projects": [entry, entry]}), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate project"):
         load_projects(path)
+
+
+def test_yaml_is_parsed_again_only_after_a_change(tmp_path, monkeypatch):
+    path = tmp_path / "roles.yaml"
+    parsed = []
+    load = yaml.load
+    monkeypatch.setattr("agent_org.config.yaml.load", lambda *args, **options: parsed.append(1) or load(*args, **options))
+
+    def write(text, age):
+        path.write_text(text, encoding="utf-8")
+        stamp = path.stat().st_mtime_ns - age * 10**9
+        os.utime(path, ns=(stamp, stamp))
+
+    write("roles: [1]", 60)
+    first = read_yaml(path)
+    first["roles"].append("changed by the caller")
+    assert read_yaml(path) == {"roles": [1]} and len(parsed) == 1
+    write("roles: [2]", 30)
+    assert read_yaml(path) == {"roles": [2]}
+    # A file that was just written may change again without a new time stamp.
+    write("roles: [3]", 0)
+    assert read_yaml(path) == {"roles": [3]}
+    stamp = path.stat().st_mtime_ns
+    path.write_text("roles: [4]", encoding="utf-8")
+    os.utime(path, ns=(stamp, stamp))
+    assert read_yaml(path) == {"roles": [4]}

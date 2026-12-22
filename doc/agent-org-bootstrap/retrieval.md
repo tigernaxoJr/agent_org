@@ -37,6 +37,7 @@
 - 位置：`<runtime_root>/index/knowledge.db`（SQLite），可整個刪除重建。
 - 先用 **FTS5 全文檢索** + 中繼資料欄位（`project`、`role_id`、`paths`、`labels`、`outcome`、時間）做條件過濾。
 - **中文斷詞**：內容以繁體中文為主，FTS5 預設分詞器不會切中文詞。先用 FTS5 的 `trigram` 分詞器，量測召回品質後再決定是否改用中文斷詞器（待驗證）。
+- **比對方式**：查詢依空白與標點拆成詞，任一詞符合就算找到；整句也當成一個詞，所以整句相同的通常排在前面。中文連續文字超過三個字時再切成重疊的三字片段；兩個字的詞改用子字串比對，排在三字以上的結果之後。其餘依 bm25 排序，最多回傳 `k` 筆。
 - 量測後再加 **sqlite-vec** 與本機 embedding（必須支援中文）做混合檢索；資料量很大時改用 LanceDB。
 - 文件單位：`card`（標題、目標、驗收標準、結果、打回原因）、`lesson`、`handoff`（交接摘要）、`decision`。每份帶 `source`，取完整內容時讀回原始檔案。
 - 更新：由 Runner 的無 LLM 腳本在卡片轉 `done` / `blocked`、產出 `lesson`、寫入交接摘要時增量更新；`org index rebuild` 全量重建並遞增 `index_version`。
@@ -48,6 +49,7 @@
 | `search_history(query, filters, k)` | 相似卡片：id、標題、結果、打回原因一行摘要 | orchestrator、審查者 |
 | `search_lessons(query, paths, labels, k)` | 相關教訓：id、摘要、適用範圍 | orchestrator、執行職位 |
 | `get_card(id)` | 卡片完整內容與歷史 | 所有職位 |
+| `list_cards(state, project, limit)` | 看板現況：`total` 與每張卡的 id、標題、狀態、專案、職位、等待或封鎖原因。省略 `state` 時不含已完成的卡，最多 100 張 | orchestrator |
 | `get_artifact(path, range)` | artifact 的指定片段 | 所有職位 |
 | `find_roles(需求描述)` | 語意比對 registry（職位多時才需要） | orchestrator |
 

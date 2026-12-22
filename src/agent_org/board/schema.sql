@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS cards (
 );
 
 CREATE INDEX IF NOT EXISTS card_leases ON cards (lease_expires_at) WHERE state = 'claimed';
+CREATE INDEX IF NOT EXISTS cards_by_state ON cards (state);
 
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY NOT NULL,
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 
 CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, claimed_at);
+CREATE INDEX IF NOT EXISTS runs_by_end ON runs (recorded_at);
 
 CREATE TABLE IF NOT EXISTS transitions (
     id INTEGER PRIMARY KEY,
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS transitions (
 );
 
 CREATE INDEX IF NOT EXISTS transitions_by_card ON transitions (card_id, id);
+CREATE INDEX IF NOT EXISTS finished_cards ON transitions (card_id) WHERE to_state = 'done';
 
 CREATE TABLE IF NOT EXISTS board_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -76,6 +79,8 @@ CREATE TABLE IF NOT EXISTS interactive_runs (
     exit_code INTEGER,
     skills TEXT NOT NULL DEFAULT '[]'
 );
+
+CREATE INDEX IF NOT EXISTS interactive_runs_by_end ON interactive_runs (finished_at);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     turn INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +102,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_chat_by_lane ON chat_messages (lane)
 CREATE TABLE IF NOT EXISTS chat_handoffs (
     lane TEXT PRIMARY KEY,
     summary TEXT NOT NULL
+);
+
+-- Access tokens for agents outside this system. Only a hash is stored.
+CREATE TABLE IF NOT EXISTS api_tokens (
+    name TEXT PRIMARY KEY NOT NULL,
+    hash TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    last_used_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS chat_cards (

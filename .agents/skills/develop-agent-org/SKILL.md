@@ -24,6 +24,8 @@ description: 開發 Agent Org 這個 repo（程式、規格、文件、測試、
 ## 開發指令
 
 - 安裝依賴：`uv sync`；測試：`uv run pytest`；靜態檢查：`uv run ruff check`；校驗：`uv run org validate`。
+- 邊改邊看：`uv run org start --dev`（或 `start.cmd --dev`）。原始碼改變時自動重新啟動，網頁檔案改變時直接更新已開啟的頁面。它使用真正的 runtime 並會派工；只想看介面就用 `org stop` 先暫停派工。
+- 外部 API 的端點只在 `src/agent_org/api/agent.py` 的 `ROUTES` 定義，OpenAPI 說明由它產生。
 - 即時契約測試設定環境變數 `ORG_LIVE_CONTRACT=1`。
 
 ## Git

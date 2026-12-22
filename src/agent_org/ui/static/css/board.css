@@ -1,0 +1,90 @@
+/* 看板：需要處理的事在最上面，欄位只用底色分開，卡片才是有表面的東西。 */
+
+.board-banner { align-items: center; margin-bottom: 24px; }
+.board-banner .icon { margin-top: 0; }
+.board-banner > .act { margin-left: auto; }
+.board-review { color: var(--text-2); font-size: 13px; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.board-review:hover { color: var(--text); }
+.board-start { display: flex; justify-content: center; margin-top: -40px; }
+
+.todo { margin-bottom: 28px; }
+.todo .section-head { justify-content: flex-start; margin-bottom: 8px; }
+.todo-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
+.todo-list li { border-bottom: 1px solid var(--border); min-width: 0; }
+.todo-item { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 46px; padding: 8px 4px; }
+.todo-text { display: flex; align-items: baseline; gap: 2px 12px; min-width: 0; }
+.todo-text strong { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
+.todo-text > span { font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 2 auto; min-width: 72px; }
+.todo-action { display: inline-flex; align-items: center; gap: 3px; font-size: 13px; color: var(--text-2); white-space: nowrap; }
+.todo-action .icon { transition: transform 140ms var(--ease); }
+.todo-item:hover .todo-action { color: var(--text); }
+.todo-item:hover .icon { transform: translateX(3px); }
+.todo-more { margin: 6px 0 0 -10px; padding: 0 10px; }
+
+.board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 0.82fr); gap: 10px; align-items: start; }
+.col { min-width: 0; padding: 0 8px 8px; border-radius: 10px; background: var(--sunk); }
+.col-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 9px; height: 42px; padding: 0 6px; margin: 0 -2px; background: var(--sunk); border-radius: 10px; }
+.col-head h2 { font-size: 13.5px; }
+.col-count { color: var(--text-3); font-size: 13px; }
+.col-head .col-count { margin-left: auto; }
+.col-body { display: flex; flex-direction: column; gap: 8px; }
+.col-empty { padding: 4px 6px 14px; font-size: 13px; color: var(--text-3); }
+.col-more { padding: 6px 6px 4px; font-size: 13px; color: var(--text-2); }
+.col-more:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.card {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); transition: border-color 120ms, box-shadow 160ms;
+}
+.card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-lift); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; line-height: 18px; color: var(--text-3); }
+.card-title { font-weight: 500; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.card-who { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; font-size: 13px; color: var(--text-2); }
+.card-role, .card-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-project { margin-left: auto; font-size: 12px; color: var(--text-3); }
+.card-note { font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+.card-note.tone-warn { color: var(--warn-ink); }
+.card-note.tone-bad { color: var(--bad-ink); font-weight: 500; }
+.card-clock { display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
+.card-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; line-height: 1.5; color: var(--text-3); }
+.card-run strong { font-weight: 500; color: var(--text-2); }
+
+.is-done .col-body { gap: 0; }
+.done-card { display: flex; flex-direction: column; gap: 1px; padding: 8px 6px; border-radius: 6px; }
+.done-card + .done-card { border-top: 1px solid var(--border); border-radius: 0; }
+.done-title { font-size: 13px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; }
+.done-card:hover .done-title { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border-strong); }
+
+.board-tabs { display: none; }
+
+/* 只有換欄的卡片會動，其他畫面直接換成新的狀態。 */
+.is-moving-cards::view-transition-group(*) { animation-duration: 420ms; animation-timing-function: var(--ease); }
+.is-moving-cards::view-transition-old(root) { display: none; }
+.is-moving-cards::view-transition-new(root) { animation: none; }
+
+/* 欄位窄到看不清楚之前，改成在看板內橫向捲動。 */
+@media (max-width: 1260px) and (min-width: 761px) {
+  .board { grid-template-columns: repeat(4, 224px) 200px; overflow-x: auto; margin-right: -28px; padding: 0 28px 12px 0; scroll-snap-type: x proximity; }
+  .col { scroll-snap-align: start; }
+}
+
+@media (max-width: 1180px) and (min-width: 761px) {
+  .todo-list { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 760px) {
+  .todo-list { grid-template-columns: minmax(0, 1fr); }
+  .todo-item { min-height: 56px; }
+  .todo-text { flex-direction: column; align-items: stretch; }
+  .board-tabs { display: flex; gap: 6px; margin: 0 -16px 12px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
+  .board-tabs[hidden] { display: none; }
+  .board-tab { display: inline-flex; align-items: center; gap: 7px; flex: none; height: 40px; padding: 0 13px; border: 1px solid var(--border); border-radius: 8px; background: none; font-size: 13.5px; color: var(--text-2); }
+  .board-tab[aria-pressed="true"] { background: var(--surface); border-color: var(--text-3); color: var(--text); font-weight: 500; }
+  .board { display: block; }
+  .col { display: none; padding: 0; background: none; }
+  .col.is-shown { display: block; }
+  .col-head { display: none; }
+  .card { padding: 13px 14px; }
+  .is-done .col-body { border-top: 1px solid var(--border); }
+  .done-card { padding: 11px 2px; }
+}

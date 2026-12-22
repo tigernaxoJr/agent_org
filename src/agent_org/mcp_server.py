@@ -3,21 +3,37 @@
 import logging
 import sqlite3
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+from jsonschema import ValidationError
 
 from agent_org import api
 from agent_org.api.projects import register_project as save_project
 from agent_org.board import Board, Card, State
 from agent_org.index import Filters, Kind, KnowledgeIndex
+from agent_org.mcp_stdio import Schema, ToolServer
 from agent_org.roles_admin import propose_role as save_role_proposal
 from agent_org.runner.prompt import load_skills
-from agent_org.validation import validate_lesson
+from agent_org.validation import card_error, tool_schemas, validate_lesson
 
 LOG = logging.getLogger(__name__)
+_TEXT: Schema = {"type": "string"}
+_TEXTS: Schema = {"type": "array", "items": _TEXT}
+_NOTES: Schema = {"type": "array", "items": {"type": "object", "additionalProperties": _TEXT}}
+_STATE: Schema = {"enum": list(api.STATES)}
+_COUNT: Schema = {"type": "integer", "minimum": 1, "maximum": 100}
+_FILTERS: Schema = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "project": _TEXT, "role_id": _TEXT, "paths": _TEXTS, "labels": _TEXTS,
+        "outcome": {"enum": ["done", "blocked"]},
+        "since": {"type": ["number", "string"], "description": "Unix time or ISO date."},
+    },
+}
 
 
 def mcp_command(
@@ -43,7 +59,7 @@ def mcp_command(
 def create_server(
     store: Board, root: Path, role_id: str, run_id: str, card_id: str | None = None,
     config_path: Path | None = None,
-) -> FastMCP:
+) -> ToolServer:
     _, role = api.role_package(root, role_id)
     allowed = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
     project = None
@@ -52,7 +68,7 @@ def create_server(
         if card is None or card["role_id"] != role_id or card["run_id"] != run_id:
             raise PermissionError("Card is not assigned to this role and run")
         project = card["project"]
-    server = FastMCP("agent-org-board")
+    server = ToolServer("agent-org-board")
     index = KnowledgeIndex(store.path.parent)
 
     def index_version() -> int | None:
@@ -71,8 +87,15 @@ def create_server(
         )
 
     def write_task_card(card: Card) -> Card:
-        """Create a queued task or role request from structured card content."""
-        return store.create_card(card, interactive_run=run_id if card_id is None else None)
+        """Create a queued task or role request from structured card content.
+        Leave out id: the board assigns it, and the returned card has the actual one.
+        """
+        try:
+            return store.create_card(card, run_id=run_id, card_id=card_id)
+        except ValidationError as error:
+            raise ValueError(card_error(error)) from error
+        except sqlite3.IntegrityError as error:
+            raise ValueError(f"卡片 {card['id']} 已經存在。請拿掉 id，由看板配號。") from error
 
     def propose_role(spec: dict[str, Any]) -> dict[str, Any]:
         """Submit a draft for human approval. Pass role.yaml fields in spec.role and Markdown in
@@ -96,8 +119,6 @@ def create_server(
                 root, config_path or root / "runner" / "config.yaml", store.path.parent, body,
                 who=role_id,
             )
-        except FileExistsError:
-            return {"ok": False, "error": "This project id already exists."}
         except (OSError, TypeError, ValueError) as error:
             return {"ok": False, "error": str(error)}
         return {"ok": True, "project": project}
@@ -120,13 +141,20 @@ def create_server(
         audit("get_card", target, [target] if card is not None else [], index_version())
         return result
 
-    def list_cards(state: State | None = None) -> list[Card]:
-        """List cards, optionally filtered by their current state."""
-        return [
-            card
-            for card in api.list_cards(store, state)
-            if project is None or card["project"] == project
-        ]
+    own_project = project
+
+    def list_cards(
+        state: State | None = None, project: str | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        """List cards in one line each, with running and blocked ones first.
+        Finished cards are left out unless state is done. total counts all matches, also those
+        beyond limit (at most 100). reason says why a card is blocked or waiting.
+        Use get_card for the full content.
+        """
+        if own_project is not None and project not in (None, own_project):
+            return {"total": 0, "cards": []}
+        total, cards = store.card_summaries(state=state, project=project or own_project, limit=limit)
+        return {"total": total, "cards": cards}
 
     def search(
         tool: str, query: str, filters: Filters, kind: Kind, k: int
@@ -152,10 +180,10 @@ def create_server(
         return hits
 
     def search_history(
-        query: str, filters: Filters | None = None, k: int = 10
+        query: str, filters: dict[str, Any] | None = None, k: int = 10
     ) -> list[dict[str, str]]:
         """Find historical cards and return only their IDs and one-line summaries."""
-        return search("search_history", query, filters or Filters(), "card", k)
+        return search("search_history", query, Filters(**(filters or {})), "card", k)
 
     def search_lessons(
         query: str,
@@ -221,22 +249,46 @@ def create_server(
         return api.capacity_summary(store.path.parent, root=root)
 
     skills = load_skills(root, role) if "get_skill" in allowed else {}
-    for tool in (
-        write_task_card,
-        get_card,
-        search_history,
-        search_lessons,
-        list_cards,
-        submit_result,
-        get_skill,
-        get_capacity,
-    ):
-        if tool.__name__ in allowed and (
-            tool is not submit_result or card_id is not None
-        ):
-            server.add_tool(tool)
-    if role_id == "orchestrator" and "propose_role" in allowed:
-        server.add_tool(propose_role)
-    if role_id == "orchestrator" and "register_project" in allowed:
-        server.add_tool(register_project)
+    card_schema, lesson_schema = tool_schemas()
+    offered: tuple[tuple[Callable[..., object], dict[str, Schema], tuple[str, ...]], ...] = (
+        (write_task_card, {"card": card_schema}, ("card",)),
+        (get_card, {"id": _TEXT, "card_id": {**_TEXT, "description": "Same as id."}}, ()),
+        (search_history, {"query": _TEXT, "filters": _FILTERS, "k": _COUNT}, ("query",)),
+        (
+            search_lessons,
+            {"query": _TEXT, "paths": _TEXTS, "labels": _TEXTS, "k": _COUNT, "project": _TEXT},
+            ("query",),
+        ),
+        (list_cards, {"state": _STATE, "project": _TEXT, "limit": _COUNT}, ()),
+        (
+            submit_result,
+            {
+                "outcome": {"enum": ["done", "blocked"]}, "summary": _TEXT, "checks": _NOTES,
+                "criteria": _NOTES, "artifacts": _TEXTS, "blocked_reason": _TEXT, "lesson": lesson_schema,
+            },
+            ("outcome", "summary"),
+        ),
+        (get_skill, {"name": _TEXT}, ("name",)),
+        (get_capacity, {}, ()),
+        (
+            propose_role,
+            {"spec": {
+                "type": "object", "properties": {"role": {"type": "object"}, "soul": _TEXT},
+                "required": ["role", "soul"], "additionalProperties": False,
+            }},
+            ("spec",),
+        ),
+        (
+            register_project,
+            {"id": _TEXT, "repo": _TEXT, "setup": _TEXT, "test": _TEXT, "lint": _TEXT},
+            ("id", "repo"),
+        ),
+    )
+    only_orchestrator = ("propose_role", "register_project")
+    for tool, properties, required in offered:
+        name = tool.__name__
+        if name not in allowed or (name in only_orchestrator and role_id != "orchestrator"):
+            continue
+        if tool is not submit_result or card_id is not None:
+            server.add(tool, properties, required)
     return server

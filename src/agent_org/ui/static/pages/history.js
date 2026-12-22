@@ -2,10 +2,9 @@
 
 import { action, keeper, noteField } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
-import { cls, empty, h, icon } from "../lib/dom.js";
+import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import {
   cacheRate,
-  clock,
   compact,
   duration,
   ERROR_LABEL,
@@ -19,95 +18,92 @@ import {
   TIER_LABEL,
   totalTokens,
 } from "../lib/format.js";
-import { keyValues, mono, pageHead, section, segmented, stat, statePill, tag } from "../lib/ui.js";
+import { figures, keyValues, mono, pageHead, roleCell, section, segmented, statePill, tag } from "../lib/ui.js";
+
+const dayFormat = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric" });
+const hourFormat = new Intl.DateTimeFormat("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
 
 // ---------- 索引 ----------
 
-function indexRows(cards, filter, state, unreviewedOnly) {
-  const needle = filter.trim().toLowerCase();
-  return cards.filter(
-    (card) =>
-      (state === "all" || card.state === state) &&
-      (!unreviewedOnly || card.review_skipped) &&
-      (!needle || [card.id, card.title, card.project, card.role_id].some((v) => v && v.toLowerCase().includes(needle))),
-  );
+const PLACE = Object.fromEntries(["claimed", "in_review", "blocked", "queued", "done"].map((state, i) => [state, i]));
+
+function readFilters(route) {
+  const state = route.query.get("state");
+  return { state: STATES.includes(state) ? state : "all", unreviewed: route.query.get("review") === "skipped", text: route.query.get("q") ?? "" };
 }
 
-function mountIndex(root) {
-  let cards = [];
-  let state = "all";
-  let unreviewedOnly = false;
-  const input = h("input", { class: "search", type: "search", placeholder: "搜尋標題、卡片 ID、專案或職位", "aria-label": "搜尋卡片" });
-  const filters = h("div");
+function mountIndex(root, route) {
+  let cards = null;
+  let filters = readFilters(route);
+  const input = h("input", { class: "search", type: "search", value: filters.text, placeholder: "搜尋標題、ID、專案或職位", "aria-label": "搜尋卡片" });
+  const controls = h("div", { class: "history-filters" });
   const list = h("div", { class: "page-body" });
-  const draw = () => {
-    filters.replaceChildren(
-      segmented(
-        "依狀態篩選",
-        [["all", "全部"], ...STATES.map((s) => [s, STATE_LABEL[s]])],
-        state,
-        (value) => {
-          state = value;
-          draw();
-        },
-      ),
-      segmented(
-        "依審查標記篩選",
-        [["all", "全部審查標記"], ["skipped", "未審查"]],
-        unreviewedOnly ? "skipped" : "all",
-        (value) => {
-          unreviewedOnly = value === "skipped";
-          draw();
-        },
-      ),
+
+  const matches = (card, state = filters.state) => {
+    const needle = filters.text.trim().toLowerCase();
+    return (state === "all" || card.state === state) &&
+      (!filters.unreviewed || card.review_skipped) &&
+      (!needle || [card.id, card.title, card.project, card.role_id].some((value) => value?.toLowerCase().includes(needle)));
+  };
+
+  // 篩選寫進網址，從單卡返回時才會保留；只換網址，不重掛頁面。
+  function change(next) {
+    filters = { ...filters, ...next };
+    const query = new URLSearchParams();
+    if (filters.state !== "all") query.set("state", filters.state);
+    if (filters.unreviewed) query.set("review", "skipped");
+    if (filters.text.trim()) query.set("q", filters.text.trim());
+    window.history.replaceState(null, "", `#/history${query.size ? `?${query}` : ""}`);
+    draw();
+  }
+
+  function row(card) {
+    const href = `#/history/${encodeURIComponent(card.id)}`;
+    return h("tr", { class: "row-link", onclick: (event) => !event.target.closest("a") && (location.hash = href) },
+      h("td", { class: "stack-title" },
+        h("a", { class: "cell-title", href, "data-key": `row:${card.id}` }, card.title ?? card.id ?? "—"),
+        h("span", { class: "mono cell-sub" }, card.id), card.kind === "role_request" ? h("span", { class: "cell-sub" }, "，職位申請") : null),
+      h("td", null, statePill(card.state)),
+      h("td", null, roleCell(card.role_id)),
+      h("td", { class: "is-extra is-wide" }, card.project ?? "—"),
+      h("td", { class: "is-extra is-wide" }, label(TIER_LABEL, card.model_tier)),
+      h("td", { class: "history-review" }, card.rejection_count ? h("span", { class: "warn-text" }, `打回 ${card.rejection_count} 次`) : card.review_skipped ? h("span", { class: "muted" }, "未審查") : null),
+    );
+  }
+
+  function draw() {
+    if (!cards) return;
+    const count = (state) => cards.filter((card) => matches(card, state)).length;
+    swap(controls,
+      segmented("依狀態篩選", [["all", "全部", count("all")], ...["queued", "claimed", "in_review", "blocked", "done"].map((state) => [state, STATE_LABEL[state], count(state)])], filters.state, (state) => change({ state })),
+      h("label", { class: "history-check" },
+        h("input", { type: "checkbox", checked: filters.unreviewed, "data-key": "unreviewed", onchange: (event) => change({ unreviewed: event.target.checked }) }), "只看未審查"),
     );
     if (!cards.length) {
-      list.replaceChildren(h("div", { class: "panel" }, empty("history", "還沒有任何卡片", "卡片建立後，每張卡的完整經過都會記錄在這裡。")));
+      list.replaceChildren(empty("history", "還沒有任何卡片", "卡片建立後，從開卡到完成的每一步都會記錄在這裡。"));
       return;
     }
-    const rows = indexRows(cards, input.value, state, unreviewedOnly);
-    list.replaceChildren(
-      rows.length
-        ? h(
-            "div",
-            { class: "panel table-wrap" },
-            h(
-              "table",
-              { class: "table" },
-              h("thead", null, h("tr", null, h("th", null, "卡片"), h("th", null, "狀態"), h("th", null, "專案"), h("th", null, "職位"), h("th", { class: "hide-sm" }, "等級"), h("th", { class: "num" }, "打回"))),
-              h(
-                "tbody",
-                null,
-                ...rows.map((card) => {
-                  const href = `#/history/${encodeURIComponent(card.id)}`;
-                  return h(
-                    "tr",
-                    { class: "row-link", onclick: () => (location.hash = href) },
-                    h(
-                      "td",
-                      { class: "card-col" },
-                      h("a", { class: "card-cell", href }, h("span", { class: "card-cell-title" }, card.title ?? card.id ?? "—", card.kind === "role_request" ? [" ", tag("職位申請", "info")] : null), card.title ? h("span", { class: "mono card-cell-id" }, card.id) : null),
-                    ),
-                    h("td", null, statePill(card.state), card.review_skipped ? [" ", tag("未審查", "muted")] : null),
-                    h("td", null, card.project ?? "—"),
-                    h("td", null, card.role_id ?? "—"),
-                    h("td", { class: "hide-sm" }, label(TIER_LABEL, card.model_tier)),
-                    h("td", { class: cls("num", card.rejection_count && "warn-text") }, card.rejection_count ? String(card.rejection_count) : "—"),
-                  );
-                }),
-              ),
-            ),
-          )
-        : h("div", { class: "panel" }, empty("inbox", "沒有符合條件的卡片", "換個關鍵字或狀態試試。")),
-    );
-  };
-  input.addEventListener("input", draw);
-  root.append(pageHead("任務歷史", "選一張卡，看它從開卡到完成的每一步。", input), filters, list);
-  return (data) => {
-    const order = Object.fromEntries(STATES.map((s, i) => [s, i]));
-    cards = STATES.flatMap((s) => data.cards[s] ?? []).sort((a, b) => order[a.state] - order[b.state] || String(b.id).localeCompare(String(a.id)));
+    const rows = cards.filter((card) => matches(card));
+    swap(list, rows.length
+      ? h("div", { class: "table-wrap" }, h("table", { class: "table is-lines history-table" },
+          h("thead", null, h("tr", null, ["卡片", "狀態", "職位", "專案", "等級", "驗收"].map((text) => h("th", { class: ["專案", "等級"].includes(text) ? "is-wide" : null }, text)))),
+          h("tbody", null, rows.map(row))))
+      : [empty("search", "沒有符合條件的卡片", "換個關鍵字，或清除篩選再試一次。"),
+         h("div", { class: "history-clear" }, h("button", { type: "button", class: "btn btn-quiet", onclick: () => ((input.value = ""), change({ state: "all", unreviewed: false, text: "" })) }, "清除篩選"))]);
+  }
+
+  input.addEventListener("input", () => change({ text: input.value }));
+  root.append(pageHead("任務歷史", null, input), controls, list);
+  const update = (data) => {
+    cards = STATES.flatMap((state) => data.cards[state] ?? []).sort((x, y) => PLACE[x.state] - PLACE[y.state] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
     draw();
   };
+  update.route = (next) => {
+    filters = readFilters(next);
+    if (input.value.trim() !== filters.text) input.value = filters.text;
+    draw();
+  };
+  return update;
 }
 
 // ---------- 單卡時間軸 ----------
@@ -123,6 +119,10 @@ const TRANSITIONS = {
   "claimed>blocked": ["封鎖", "需要人處理", "bad"],
   "queued>blocked": ["封鎖", "需要人處理", "bad"],
   "blocked>queued": ["解除封鎖", "重新排隊", "info"],
+  "blocked>in_review": ["解除封鎖", "工作已完成，直接重新驗收與合併", "info"],
+  "queued>done": ["已處理", "由人結案", "ok"],
+  "blocked>done": ["已處理", "由人結案", "ok"],
+  "done>queued": ["重新開啟", "同樣的事又需要處理", "warn"],
 };
 
 function tokenBar(run) {
@@ -146,61 +146,48 @@ function usageBreakdown(value) {
   return sum ? `${compact(sum)} tokens` : null;
 }
 
-function runBlock(run, index, live) {
+function runBlock(run, index, live, isOpen, onToggle) {
   const total = totalTokens(run);
-  const rate = cacheRate(run);
   const seconds = run.recorded_at != null && run.claimed_at != null ? run.recorded_at - run.claimed_at : null;
-  const flags = [];
-  if (run.phase === "review") flags.push(tag("獨立審查", "info"));
-  if (live) flags.push(tag("執行中", "info"));
-  if (run.exit_code != null) flags.push(run.exit_code === 0 ? tag("結束碼 0", "ok") : tag(`結束碼 ${run.exit_code}`, "bad"));
-  if (run.error_kind) flags.push(tag(label(ERROR_LABEL, run.error_kind), "bad"));
-  if (run.submitted) flags.push(tag("已提交結果", "ok"));
-  if (run.resumed) flags.push(tag("續接 session", "muted"));
-  if (run.forked) flags.push(tag("分岔 session", "muted"));
+  const failed = Boolean(run.error_kind) || (run.exit_code != null && run.exit_code !== 0);
   const exploration = usageBreakdown(run.explore_tokens ?? run.exploration_usage);
   const modification = usageBreakdown(run.modify_tokens ?? run.modification_usage);
-  return h(
-    "div",
-    { class: "run" },
-    h(
-      "div",
-      { class: "run-head" },
-      h("span", { class: "run-title" }, `執行 #${index}`),
-      h("span", { class: "run-who" }, h("strong", null, run.provider ?? "未知 provider"), run.model ? ` / ${run.model}` : ""),
-      flags.length ? h("span", { class: "run-flags" }, ...flags) : null,
-    ),
-    h(
-      "div",
-      { class: "run-grid" },
+  const elapsed = live ? h("span", { class: "mono", "data-started": Math.round(run.claimed_at) }, "—") : seconds != null ? duration(seconds) : null;
+  const outcome = live ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), "執行中")
+    : failed ? tag(run.error_kind ? label(ERROR_LABEL, run.error_kind) : `結束碼 ${run.exit_code}`, "bad")
+    : run.exit_code === 0 ? h("span", { class: "run-state" }, h("span", { class: "dot st-done" }), run.submitted ? "已提交" : "正常結束") : null;
+  const details = h("details", { class: "run", open: isOpen },
+    h("summary", { "data-key": `run:${run.run_id}`, onclick: () => onToggle(!details.open) },
+      icon("chevron", 14),
+      h("span", { class: "run-name" }, `執行 #${index}`),
+      h("span", { class: "run-who" }, h("strong", null, run.provider ?? "未知服務"), run.model ? ` ${run.model}` : ""),
+      h("span", { class: "run-facts" }, elapsed, total != null ? h("span", null, `${compact(total)} tokens`) : null, outcome)),
+    h("div", { class: "run-grid" },
       keyValues([
         ["Run", mono(shortId(run.run_id, 12), run.run_id ?? undefined)],
-        ["Profile", run.profile],
+        ["帳號", run.profile],
         ["等級", label(TIER_LABEL, run.model_tier)],
         ["職位版本", run.role_version],
         ["CLI 版本", run.cli_version ? mono(run.cli_version) : null],
-        ["耗時", seconds != null ? duration(seconds) : live ? h("span", { "data-started": Math.round(run.claimed_at) }) : "未記錄"],
+        run.exit_code != null ? ["結束碼", String(run.exit_code)] : null,
+        run.resumed || run.forked ? ["Session", run.resumed ? "續接" : "分岔"] : null,
         run.retrieval_count ? ["檢索", `${run.retrieval_count} 筆`] : null,
       ]),
-      h(
-        "div",
-        { class: "run-cost" },
-        h("div", { class: "run-cost-head" }, h("span", { class: "run-cost-total" }, total != null ? compact(total) : "—"), h("span", { class: "muted" }, total != null ? " tokens" : " 未回報用量")),
-        tokenBar(run),
-        h(
-          "div",
-          { class: "run-cost-legend" },
-          h("span", null, h("i", { class: "sw tok-cached" }), `快取 ${compact(run.cached_input_tokens)}`),
-          h("span", null, h("i", { class: "sw tok-uncached" }), `未快取 ${compact(run.uncached_input_tokens)}`),
-          h("span", null, h("i", { class: "sw tok-output" }), `輸出 ${compact(run.output_tokens)}`),
-        ),
-        h("div", { class: "muted small" }, `快取命中率 ${pct(rate)}`, exploration ? ` · 探索 ${exploration}` : "", modification ? ` · 修改 ${modification}` : ""),
-      ),
+      h("div", { class: "run-cost" },
+        total == null ? h("p", { class: "muted" }, "這次執行還沒有回報用量。") : [
+          tokenBar(run),
+          h("div", { class: "legend is-values" },
+            h("span", null, h("i", { class: "sw tok-cached" }), "快取輸入", h("b", null, compact(run.cached_input_tokens))),
+            h("span", null, h("i", { class: "sw tok-uncached" }), "未快取輸入", h("b", null, compact(run.uncached_input_tokens))),
+            h("span", null, h("i", { class: "sw tok-output" }), "輸出", h("b", null, compact(run.output_tokens)))),
+          h("p", { class: "muted small" }, [`快取命中率 ${pct(cacheRate(run))}`, exploration ? `探索 ${exploration}` : null, modification ? `修改 ${modification}` : null].filter(Boolean).join("，")),
+        ]),
     ),
   );
+  return details;
 }
 
-function timeline(data) {
+function timeline(data, opened) {
   const runs = data.runs ?? [];
   const runIndex = new Map(runs.map((run, i) => [run.run_id, i + 1]));
   const placed = new Set();
@@ -215,39 +202,36 @@ function timeline(data) {
     const [title, note, tone] = TRANSITIONS[key] ?? [`${label(STATE_LABEL, t.from_state, "（無）")} → ${label(STATE_LABEL, t.to_state)}`, null, "neutral"];
     const run = key === "queued>claimed" ? runs.find((r) => r.run_id === t.run_id) : null;
     const extras = [];
-    const reason = t.from_state === "in_review" && t.has_reason ? takeReason(t) : null;
-    const humanNote = key === "blocked>queued" ? t.note : null;
-    if (t.has_reason && !reason && !humanNote) extras.push(tag("已記錄原因", "muted", "原因內容不經讀取 API 公開"));
+    const reason = (t.from_state === "in_review" && t.has_reason ? takeReason(t) : null) ?? t.reason;
+    const humanNote = t.note;
     if (t.has_lesson) extras.push(tag("附教訓", "muted", "下次執行會帶上這則教訓"));
     if (run) placed.add(run.run_id);
-    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason, humanNote });
+    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason, reasonTitle: t.to_state === "blocked" ? "封鎖原因" : "打回原因", humanNote });
   }
   for (const run of runs) {
-    if (!placed.has(run.run_id)) events.push({ at: run.claimed_at, title: "執行", tone: "info", extras: [], run });
+    if (!placed.has(run.run_id)) events.push({ at: run.claimed_at, title: run.phase === "review" ? "獨立審查" : "執行", tone: "info", extras: [], run });
   }
   events.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
-  if (!events.length) return h("div", { class: "panel" }, empty("history", "這張卡還沒有任何紀錄"));
-  return h(
-    "ol",
-    { class: "timeline" },
-    ...events.map((event) =>
-      h(
-        "li",
-        { class: cls("tl-item", `tone-${event.tone}`) },
-        h("div", { class: "tl-time" }, h("time", { "data-tip": full(event.at), tabindex: 0 }, clock(event.at))),
-        h("div", { class: "tl-dot", "aria-hidden": "true" }),
-        h(
-          "div",
-          { class: "tl-body" },
-          h("div", { class: "tl-title" }, event.title, ...event.extras.map((x) => [" ", x])),
-          event.note ? h("div", { class: "tl-note" }, event.note) : null,
-          event.reason ? h("blockquote", { class: "reason" }, h("div", { class: "reason-label" }, "打回原因"), h("div", { class: "reason-text" }, event.reason)) : null,
-          event.humanNote ? h("blockquote", { class: "reason is-note" }, h("div", { class: "reason-label" }, "解除時的備註"), h("div", { class: "reason-text" }, event.humanNote)) : null,
-          event.run ? runBlock(event.run, runIndex.get(event.run.run_id), event.run.recorded_at == null && (data.card.run_id === event.run.run_id || (event.run.phase === "review" && data.card.state === "in_review"))) : null,
-        ),
-      ),
-    ),
-  );
+  if (!events.length) return empty("history", "這張卡還沒有任何紀錄");
+  const isLive = (run) => run.recorded_at == null && (data.card.run_id === run.run_id || (run.phase === "review" && data.card.state === "in_review"));
+  const last = runs.at(-1)?.run_id;
+  // 預設只展開最後一次與失敗的執行；使用者開合過的以使用者為準。
+  const openByDefault = (run) => run.run_id === last || Boolean(run.error_kind) || (run.exit_code ?? 0) !== 0;
+  let day;
+  return h("ol", { class: "timeline" }, events.map((event) => {
+    const date = event.at == null ? "" : dayFormat.format(event.at * 1000);
+    const newDay = date !== day;
+    day = date;
+    return h("li", { class: cls("tl-item", `tone-${event.tone}`) },
+      h("time", { class: "tl-time", "data-tip": full(event.at) }, newDay ? h("span", null, date) : null, event.at == null ? "—" : hourFormat.format(event.at * 1000)),
+      h("span", { class: "tl-dot", "aria-hidden": "true" }),
+      h("div", { class: "tl-body" },
+        h("div", { class: "tl-title" }, event.title, event.note ? h("span", { class: "tl-note" }, event.note) : null, event.extras),
+        event.reason ? h("blockquote", { class: "reason" }, h("strong", null, event.reasonTitle), h("p", null, event.reason)) : null,
+        event.humanNote ? h("blockquote", { class: "reason is-note" }, h("strong", null, "解除時的備註"), h("p", null, event.humanNote)) : null,
+        event.run ? runBlock(event.run, runIndex.get(event.run.run_id), isLive(event.run), opened.get(event.run.run_id) ?? openByDefault(event.run), (open) => opened.set(event.run.run_id, open)) : null),
+    );
+  }));
 }
 
 function cardSummary(data) {
@@ -262,29 +246,23 @@ function cardSummary(data) {
   );
   const total = totalTokens(totals);
   const card = data.card;
-  return h(
-    "div",
-    { class: "stats" },
-    stat("執行次數", String(runs.length)),
-    stat("打回", String(card.rejection_count ?? 0), card.retry_count ? `重試 ${card.retry_count} 次` : null, card.rejection_count ? "warn" : null),
-    stat("Token 成本", total != null ? compact(total) : "—", total != null ? `${num(total)} tokens` : "尚無用量回報"),
-    stat("快取命中率", pct(cacheRate(totals)), totals.cached_input_tokens != null ? `快取 ${compact(totals.cached_input_tokens)} tokens` : null),
-    stat("累計執行時間", totals.seconds ? duration(totals.seconds) : "—"),
+  return figures(
+    { label: "執行次數", value: String(runs.length) },
+    { label: "打回", value: String(card.rejection_count ?? 0), note: card.retry_count ? `重試 ${card.retry_count} 次` : null, tone: card.rejection_count ? "warn" : null },
+    { label: "累計執行時間", value: totals.seconds ? duration(totals.seconds) : "—" },
+    { label: "Token", value: compact(total), note: total != null ? null : "尚無用量回報" },
+    { label: "快取命中率", value: pct(cacheRate(totals)) },
   );
 }
 
 function cardContent(card) {
   const acceptance = (card.acceptance ?? []).filter(Boolean);
   if (!card.description && !acceptance.length) return null;
-  return h(
-    "div",
-    { class: "panel pad content" },
-    card.description ? [h("div", { class: "content-label" }, "描述"), h("p", { class: "content-text" }, card.description)] : null,
+  return h("aside", { class: "card-aside" },
+    card.description ? h("section", null, h("h2", null, "描述"), h("p", { class: "card-text" }, card.description)) : null,
     acceptance.length
-      ? [
-          h("div", { class: "content-label" }, `驗收標準（${acceptance.length}）`),
-          h("ul", { class: "checklist" }, ...acceptance.map((item) => h("li", { class: card.state === "done" ? "is-done" : null }, h("span", { class: "check", "aria-hidden": "true" }), h("span", null, item)))),
-        ]
+      ? h("section", null, h("h2", null, "驗收標準"), h("ul", { class: "checklist" }, acceptance.map((item) =>
+          h("li", null, h("span", { class: cls("check", card.state === "done" && "is-done") }), h("span", null, item)))))
       : null,
   );
 }
@@ -297,60 +275,91 @@ function unblockPanel(card, keep) {
       tone: "quiet",
       confirm: {
         title: "把這張卡放回佇列？",
-        body: `Runner 會重新派工。打回次數不歸零（目前 ${card.retry_count ?? 0} 次），再被打回超過上限仍會封鎖。`,
+        body: `Runner 會重新派工；工作已完成、只差合併的卡則直接重新驗收。打回次數不歸零（目前 ${card.retry_count ?? 0} 次），再被打回超過上限仍會封鎖。`,
         okText: "放回佇列",
         tone: "warn",
       },
       fields: () => ({ note: noteField("備註（選填，記在時間軸與操作紀錄）", "例如：已補上測試資料，可以重跑") }),
       run: ({ note }) => post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note }),
-      success: () => `${card.id} 已放回佇列。`,
+      success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收與合併。` : `${card.id} 已放回佇列。`,
     }),
   );
-  return h(
-    "div",
-    { class: "panel blocked-panel" },
-    h("div", { class: "blocked-text" }, h("div", { class: "blocked-title" }, icon("alert", 16), "這張卡已封鎖，需要人處理"), h("div", { class: "blocked-desc" }, "看過時間軸的原因並處理好後，再放回佇列。")),
-    control,
-  );
+  return h("div", { class: "blocked" },
+    h("div", null, h("strong", null, icon("alert", 16), "這張卡已封鎖，需要人處理"),
+      h("p", { class: "blocked-reason" }, card.blocked_reason ?? "沒有記錄原因，請看時間軸裡最後一次執行。"),
+      h("p", null, "處理好之後再放回佇列，可以在備註裡告訴下一次執行該怎麼做。")),
+    control);
+}
+
+// 請人處理的卡沒有執行者，由人做完後結案。
+function requestPanel(card, keep) {
+  const control = keep(`resolve:${card.id}`, () => action({
+    text: "標為已處理",
+    iconName: "check",
+    tone: "quiet",
+    run: () => post(`/cards/${encodeURIComponent(card.id)}/resolve`),
+    success: () => `${card.id} 已結案。`,
+  }));
+  return h("div", { class: "blocked" },
+    h("div", null, h("strong", null, icon("alert", 16), card.kind === "human_action" ? "這張卡在等你動手" : "這是新職位的申請"),
+      h("p", null, card.kind === "human_action" ? "照描述處理好之後，把它標為已處理。" : "可以在對話裡請調度助理設計這個職位，或直接結案。")),
+    control);
 }
 
 function mountCard(root, route) {
   const keep = keeper();
+  const opened = new Map(); // run_id → 使用者選擇的開合狀態
   const head = h("div");
-  const body = h("div", { class: "page-body" });
-  const back = h("a", { class: "back", href: "#/history" }, icon("arrow", 15), "任務歷史");
-  root.append(back, head, body);
+  const body = h("div", { class: "page-body card-page" });
+  root.append(h("a", { class: "back", href: "#/history", onclick: goBack }, icon("arrow", 15), "任務歷史"), head, body);
+
+  // 從索引點進來的，返回時保留原本的篩選。
+  function goBack(event) {
+    if (route.from?.name !== "history" || route.from.param) return;
+    event.preventDefault();
+    window.history.back();
+  }
+
   const update = (data) => {
     const card = data.card;
-    const meta = [card.project, card.role_id, card.kind === "role_request" ? "職位申請" : "任務", card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null].filter(Boolean).join(" · ");
-    head.replaceChildren(pageHead(card.title ?? h("span", { class: "mono" }, card.id ?? route.param), h("span", null, card.title ? [h("span", { class: "mono id-chip" }, card.id), " "] : null, meta), statePill(card.state)));
     document.title = `${card.title ?? card.id} · 任務歷史 · Agent Org`;
-    const notes = [];
-    if (card.review_skipped) notes.push(tag("未審查", "muted"));
-    if (card.dispatch_hold) notes.push(tag("暫停派工：token 預算不足", "warn"));
-    if (card.waiting_capacity) notes.push(tag("等待 provider 額度", "warn"));
-    if (card.has_lesson) notes.push(tag("附有教訓", "muted"));
+    const facts = [
+      h("span", { class: "mono" }, card.id),
+      card.role_id ? roleCell(card.role_id, 22) : null,
+      card.project ? h("span", null, card.project) : null,
+      card.kind === "role_request" ? h("span", null, "職位申請") : null,
+      card.model_tier ? h("span", null, `${label(TIER_LABEL, card.model_tier)}等級`) : null,
+      card.review_skipped ? h("span", null, "未審查") : null,
+      card.has_lesson ? h("span", null, "附有教訓") : null,
+    ];
+    head.replaceChildren(h("header", { class: "card-head" },
+      h("h1", null, card.title ?? card.id ?? route.param),
+      h("div", { class: "card-facts" }, statePill(card.state), facts)));
+    const holds = [
+      card.dispatch_hold ? "token 預算不足，暫不派工。" : null,
+      card.waiting_capacity ? "正在等待額度恢復，恢復後會自動派工。" : null,
+    ].filter(Boolean);
     const content = cardContent(card);
-    const flow = section("時間軸", `${(data.transitions ?? []).length} 次狀態變更 · ${(data.runs ?? []).length} 次執行`, h("div", { class: "panel pad" }, timeline(data)));
-    body.replaceChildren(
-      ...[
-        card.state === "blocked" ? unblockPanel(card, keep) : null,
-        cardSummary(data),
-        notes.length ? h("div", { class: "note-row" }, ...notes) : null,
-        content ? h("div", { class: "card-layout" }, flow, h("aside", { class: "card-aside" }, section("卡片內容", null, content))) : flow,
-        h("p", { class: "footnote" }, "文字內容經讀取 API 過濾，疑似憑證的字串會顯示為 [redacted]。"),
-      ].filter(Boolean),
+    swap(body,
+      ["queued", "blocked"].includes(card.state) && ["human_action", "role_request"].includes(card.kind) ? requestPanel(card, keep)
+        : card.state === "blocked" ? unblockPanel(card, keep) : null,
+      holds.length ? h("div", { class: "banner tone-warn" }, icon("alert", 16), h("span", null, holds.join(""))) : null,
+      card.kind === "task" || data.runs?.length ? cardSummary(data) : null,
+      h("div", { class: cls("card-layout", !content && "is-single") },
+        section("時間軸", `${(data.transitions ?? []).length} 次狀態變更，${(data.runs ?? []).length} 次執行`, timeline(data, opened)),
+        content),
+      JSON.stringify(data).includes("[redacted]") ? h("p", { class: "footnote" }, "疑似憑證的字串與本機路徑會顯示為 [redacted]。") : null,
     );
   };
   update.notFound = () => {
-    head.replaceChildren(pageHead(h("span", { class: "mono" }, route.param), "找不到這張卡"));
-    body.replaceChildren(h("div", { class: "panel" }, empty("inbox", "找不到這張卡", "ID 可能打錯，或這張卡不在目前的看板上。")));
+    head.replaceChildren(pageHead(h("span", { class: "mono" }, route.param)));
+    body.replaceChildren(empty("inbox", "找不到這張卡", "ID 可能打錯，或這張卡不在目前的看板上。"));
   };
   return update;
 }
 
 export default {
   title: (route) => (route.param ? `${route.param} · 任務歷史` : "任務歷史"),
-  load: (route) => (route.param ? get(`/card_history/${encodeURIComponent(route.param)}`) : get("/board")),
-  mount: (root, route) => (route.param ? mountCard(root, route) : mountIndex(root)),
+  load: (route) => (route.param ? get(`/card_history/${encodeURIComponent(route.param)}`) : get("/board?done=all")),
+  mount: (root, route) => (route.param ? mountCard(root, route) : mountIndex(root, route)),
 };

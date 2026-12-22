@@ -36,10 +36,13 @@
 - 開啟 `lane_reuse` 時，同一 runtime 內的同名 lane 同時只允許一張卡執行或審查。不同 lane 可以平行，仍受路徑鎖與並發上限約束。
 - **session lease 必須由 Runner 強制執行**：有的 CLI 允許兩個 run 同時 resume 同一個 session，兩邊都回報成功，但歷史會分岔，其中一支的內容靜默遺失；有的 CLI 會拒絕第二個寫入者（各 CLI 行為見 [cli-adapters.md](cli-adapters.md) 的 `concurrent_writer_guard`）。被拒時 Runner 應視為「忙碌」，卡片回到 `queued`，不計入打回次數。
 
+- 卡片執行期間，Runner 會定期續租。Runner 中途結束後，下次啟動會清掉沒有人在執行的卡片留下的租約（見 [runner.md](runner.md#鎖與派工)）。
+- 對話持有自己 lane 的作業系統鎖，所以拿到鎖時還在的租約必定來自中途被結束的伺服器，直接清掉。Windows 上 CLI 會隨伺服器結束，可接續原 session。其他系統上 CLI 可能還在執行，改以交接摘要開新 session。
+
 ## 自動壓縮與輪替
 
 - `auto_compact_tokens` 由 Runner 透過 adapter 的 `auto_compact_threshold` 能力轉成 CLI 參數。CLI 不支援（或尚未驗證）`resume` 或 `auto_compact_threshold` 時，不重用 session，一律新 session ＋ 交接摘要。
-- 壓縮次數達到 `rotate_after_compactions` 時輪替：Runner 要求當前 session 寫一份**交接摘要 artifact** 回看板（進度、決策、相關檔案與符號），之後的工作從摘要開新 session。
+- 壓縮次數達到 `rotate_after_compactions` 時輪替：Runner 要求當前 session 寫一份**交接摘要 artifact** 回看板（進度、決策、相關檔案與符號），之後的工作從摘要開新 session。對話的摘要產生失敗時，改用最近幾輪的對話內容。
 - 換 provider 或換 profile 時同樣以「交接摘要 ＋ 新 session」接手。session 屬於某個 provider/profile（一組登入、一個訂閱），不跨 provider、也不跨同一 provider 的不同訂閱共用或搬移。因額度用盡而換 profile 時，原 session 已無法再寫摘要，改用看板上最近一次的提交摘要（見 [providers.md](providers.md#路由等級到實際模型)）。
 
 ## Fork（拆 lane 時使用，依量測開啟）

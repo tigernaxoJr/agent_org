@@ -3,15 +3,17 @@
 import re
 import sqlite3
 import subprocess
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from time import time
+from threading import Event, Thread
+from time import localtime, strftime, time
 from typing import Any
 
 from agent_org.adapters.base import Adapter, Capability, Quota, RunError, RunResult
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
-from agent_org.board import Board, Card
+from agent_org.board import Board, Card, InvalidTransition
 from agent_org.config import RunnerConfig, read_yaml
 from agent_org.runner.worktree import safe_component
 from agent_org.state import (
@@ -211,39 +213,132 @@ class ProviderRouter:
         self.models, self.quota_groups = load_model_catalog(root / "runner" / "providers.yaml")
         self.enabled: dict[str, tuple[str | None, frozenset[Capability]]] = {}
         self.degraded: set[tuple[str, str | None, Capability]] = set()
+        # Why a probed CLI cannot take work, for the person who has to fix it.
+        self.problems: dict[str, str] = {}
 
-    def refresh(self) -> None:
-        for provider in PROVIDERS:
+    def refresh(
+        self,
+        providers: Iterable[str] = PROVIDERS,
+        *,
+        max_age: float = 0,
+        wait_for_quota: bool = True,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """Probe the CLIs side by side. Safe to call from a background thread.
+
+        A usable result younger than max_age is reused, whichever process recorded it.
+        Once cancelled, this returns at once and no further probe starts.
+        """
+        failures: list[Exception] = []
+        waiting = []
+        for provider in providers:
             try:
                 adapter = self.registry.get(provider)
-                if adapter is not None and adapter.provider == provider:
-                    self._refresh(adapter)
             except _PROBE_FAILURES:
-                self.enabled[provider] = None, frozenset()
-                self.state.adapter_report(
-                    provider,
-                    None,
-                    None,
-                    {"version": "unknown", "run_headless": "unknown"},
-                )
+                self._report_missing(provider)
+                continue
+            if adapter is None or adapter.provider != provider or self._recall(adapter, max_age):
+                continue
+            ready = Event()
+            Thread(
+                target=self._probe, args=(adapter, ready, wait_for_quota, cancelled, failures),
+                name=f"org-probe-{provider}", daemon=True,
+            ).start()
+            waiting.append(ready)
+        for ready in waiting:
+            while not ready.wait(0.1):
+                if cancelled():
+                    return
+        if failures:
+            raise failures[0]
 
-    def _refresh(self, adapter: Adapter) -> None:
+    def _recall(self, adapter: Adapter, max_age: float) -> bool:
+        """Restore a recent probe that found this CLI usable and logged in."""
+        if max_age <= 0:
+            return False
+        provider, since = adapter.provider, time() - max_age
+        records = provider_records(self.config.runtime_root)
+        rows = {
+            row["capability"]: row for row in records["adapter_status"] if row["provider"] == provider
+        }
+        version = rows.get("version")
+        verified = _version_number(getattr(adapter, "manifest", {}).get("verified_with"))
+        if version is None or version["checked_at"] < since or version["verified_with"] != verified:
+            return False
+        capabilities = frozenset(
+            item for item in adapter.capabilities
+            if item.value in rows and rows[item.value]["state"] == "ok"
+        )
+        if Capability.RUN_HEADLESS not in capabilities or not any(
+            row["provider"] == provider and row["auth_status"] == "ok" for row in records["profiles"]
+        ):
+            return False
+        self.enabled[provider] = version["cli_version"], capabilities
+        self.problems.pop(provider, None)
+        return True
+
+    def _probe(
+        self, adapter: Adapter, ready: Event, wait_for_quota: bool,
+        cancelled: Callable[[], bool], failures: list[Exception],
+    ) -> None:
+        provider = adapter.provider
+        try:
+            try:
+                profiles = self._refresh(adapter, cancelled)
+            except _PROBE_FAILURES:
+                profiles = []
+                self._report_missing(provider)
+            if not wait_for_quota:
+                ready.set()
+            self._refresh_quota(adapter, profiles, cancelled)
+        except Exception as error:  # noqa: BLE001 - the waiting thread raises it again
+            failures.append(error)
+        finally:
+            ready.set()
+
+    def _report_missing(self, provider: str) -> None:
+        self.enabled[provider] = None, frozenset()
+        self.problems[provider] = f"{provider} 沒有正常回應。請在終端機執行 `{provider} --version` 確認。"
+        self.state.adapter_report(
+            provider,
+            None,
+            None,
+            {"version": "unknown", "run_headless": "unknown"},
+        )
+
+    def _refresh(self, adapter: Adapter, cancelled: Callable[[], bool]) -> list[str]:
+        """Check the version, the flags and the logins. Return the profiles to ask for quota."""
         provider = adapter.provider
         version = _version_number(adapter.version())
         manifest = getattr(adapter, "manifest", {})
         verified = _version_number(manifest.get("verified_with"))
         capabilities = adapter.capabilities
+        problem = None
+        if cancelled():
+            return []
         if version is None:
             capabilities = frozenset()
+            problem = f"找不到 {provider}，或它沒有回報版本。請安裝後在終端機執行 `{provider} --version` 確認。"
         elif verified is not None and version != verified:
-            offline = getattr(adapter, "offline_contract", None)
-            capabilities = capabilities & frozenset(offline() if offline else ())
+            if version.partition(".")[0] != verified.partition(".")[0]:
+                capabilities = frozenset()
+                problem = (
+                    f"{provider} 目前是 {version}，和驗證過的 {verified} 主版號不同，所以停用。"
+                    f"請改裝 {verified}，或更新 Agent Org。"
+                )
+            else:
+                offline = getattr(adapter, "offline_contract", None)
+                capabilities = capabilities & frozenset(offline() if offline else ())
+                if Capability.RUN_HEADLESS not in capabilities:
+                    problem = (
+                        f"{provider} 目前是 {version}，少了 Agent Org 需要的參數，所以停用。"
+                        f"請改裝驗證過的 {verified}，或更新 Agent Org。"
+                    )
         capabilities = frozenset(
             item
             for item in capabilities
             if (provider, version, item) not in self.degraded
         )
-        self.enabled[provider] = version, capabilities
         states = {
             item.value: "ok" if item in capabilities else "unknown"
             for item in adapter.capabilities
@@ -253,13 +348,13 @@ class ProviderRouter:
             if version is None
             else ("changed" if verified and version != verified else "ok")
         )
-        self.state.adapter_report(provider, version, verified, states)
-        if version is None:
-            return
-        accounts = self.state.accounts(provider)
-        if all(account["profile"] != "default" for account in accounts):
+        accounts = self.state.accounts(provider) if version is not None else []
+        if version is not None and all(account["profile"] != "default" for account in accounts):
             accounts.append({"profile": "default"})
+        profiles = []
         for account in accounts:
+            if cancelled():
+                return []
             profile = account["profile"]
             if profile != "default" and Capability.CONFIG_DIR not in capabilities:
                 continue
@@ -270,34 +365,72 @@ class ProviderRouter:
                 except _PROBE_FAILURES:
                     status = None
                 if status is None:
-                    self.state.adapter_report(
-                        provider, version, verified, {"auth_status": "unknown"}
-                    )
-                if status is None and account.get("auth_status") == "expired":
-                    self._request_login(provider, profile)
-                else:
+                    states["auth_status"] = "unknown"
+                # A probe that could not tell does not replace what the last one found.
+                if status is not None or account.get("auth_status") not in ("ok", "expired"):
                     self.state.auth(provider, profile, directory, status)
-                    if status is False:
-                        self._request_login(provider, profile)
+                if status is False or (status is None and account.get("auth_status") == "expired"):
+                    self._request_login(provider, profile)
+                elif status is True:
+                    self._resolve_login(provider, profile)
             elif profile == "default" and "auth_status" not in account:
                 self.state.auth(provider, profile, directory, None)
             if Capability.QUOTA_SNAPSHOT in capabilities:
-                try:
-                    observations = adapter.quota_snapshot(config_dir=directory)
-                except _PROBE_FAILURES:
-                    observations = ()
-                probe = manifest.get("capabilities", {}).get("quota_snapshot", {})
-                if isinstance(probe, dict) and "cmd" in probe and not observations:
-                    self.state.adapter_report(
-                        provider, version, verified, {"quota_snapshot": "unknown"}
-                    )
-                self.state.quota(
-                    provider,
-                    profile,
-                    observations,
-                    source="probe",
-                    low_at=self.config.quota_low_at,
+                profiles.append(profile)
+        self.enabled[provider] = version, capabilities
+        if problem:
+            self.problems[provider] = problem
+        else:
+            self.problems.pop(provider, None)
+        # Written last, because its time says how old the whole probe is.
+        self.state.adapter_report(provider, version, verified, states)
+        return profiles
+
+    def _refresh_quota(
+        self, adapter: Adapter, profiles: list[str], cancelled: Callable[[], bool]
+    ) -> None:
+        provider = adapter.provider
+        manifest = getattr(adapter, "manifest", {})
+        for profile in profiles:
+            if cancelled():
+                return
+            directory = profile_directory(self.config.runtime_root, provider, profile)
+            # A run may find the quota used up while this slow probe is still reading it.
+            asked = time()
+            try:
+                observations = adapter.quota_snapshot(config_dir=directory)
+            except _PROBE_FAILURES:
+                observations = ()
+            probe = manifest.get("capabilities", {}).get("quota_snapshot", {})
+            if isinstance(probe, dict) and "cmd" in probe and not observations:
+                self.state.adapter_report(
+                    provider, self.enabled[provider][0],
+                    _version_number(manifest.get("verified_with")), {"quota_snapshot": "unknown"},
                 )
+            self.state.quota(
+                provider,
+                profile,
+                observations,
+                source="probe",
+                low_at=self.config.quota_low_at,
+                observed_at=asked,
+            )
+
+    def unavailable(self, providers: Iterable[str], retry_at: float | None = None) -> str:
+        """Say why none of these probed CLIs can take work, and what to do about it."""
+        reasons = []
+        for provider in providers:
+            accounts = self.state.accounts(provider)
+            if problem := self.problems.get(provider):
+                reasons.append(problem)
+            elif provider in self.enabled and all(row["auth_status"] != "ok" for row in accounts):
+                reasons.append(f"{provider} 還沒登入或登入已失效，請到帳號頁登入。")
+        if retry_at is not None:
+            reasons.append(f"額度用完，預計 {strftime('%m/%d %H:%M', localtime(retry_at))} 之後恢復。")
+        return "目前沒有可用的服務。" + (
+            "\n" + "\n".join(f"- {reason}" for reason in reasons) if reasons
+            else "請到帳號頁確認登入狀態，並到職位頁確認服務與模型設定。"
+        )
 
     def select(
         self,
@@ -480,10 +613,30 @@ class ProviderRouter:
             return min(available, key=lambda pair: pair[0])[1], None
         return None, min(blocked_until, default=None)
 
+    def _resolve_login(self, provider: str, profile: str) -> None:
+        """Close the login request once the account works again."""
+        if self.store is None:
+            return
+        card_id = f"provider-login-{provider}-{profile}"
+        card = self.store.get(card_id)
+        if card is not None and card["state"] in ("queued", "blocked"):
+            try:
+                self.store.resolve_card(card_id, by="provider-probe")
+            except InvalidTransition:
+                pass  # Another process closed it first.
+
     def _request_login(self, provider: str, profile: str) -> None:
         if self.store is None:
             return
         card_id = f"provider-login-{provider}-{profile}"
+        existing = self.store.get(card_id)
+        if existing is not None:
+            if existing["state"] == "done":
+                try:
+                    self.store.reopen_card(card_id, reason="login_expired")
+                except InvalidTransition:
+                    pass  # Another process reopened it first.
+            return
         card: Card = {
             "id": card_id,
             "title": f"需要人類：重新登入 {provider}/{profile}",
@@ -497,8 +650,7 @@ class ProviderRouter:
             "context": {"related_cards": [], "lessons": []},
         }
         try:
-            if self.store.get(card_id) is None:
-                self.store.create_card(card)
+            self.store.create_card(card)
         except sqlite3.IntegrityError as exc:
             if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
                 raise

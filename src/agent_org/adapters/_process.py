@@ -2,10 +2,13 @@
 
 import ctypes
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryFile
 from threading import Thread
@@ -14,7 +17,36 @@ from typing import Any
 
 # Windows needs a suspended launch so descendants cannot escape before assignment.
 _CREATE_SUSPENDED = 0x00000004
+# Ctrl+C in our console must not reach the command. Only ``cancelled`` stops it.
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
 _PROCESS_JOB_RIGHTS = 0x0001 | 0x0100 | 0x0800
+_JOB_EXTENDED_LIMITS = 9
+_JOB_KILL_ON_CLOSE = 0x00002000
+# Whether a command also ends when this process is killed. POSIX has no equivalent of the job.
+ENDS_WITH_PARENT = os.name == "nt"
+# POSIX only: descriptors of the locks that a command keeps held if it outlives this process.
+HELD_LOCKS: ContextVar[tuple[int, ...]] = ContextVar("HELD_LOCKS", default=())
+_COMMAND_LINE_MAX = 32767
+_POSIX_ARGUMENT_MAX = 131072
+_NPM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:js|cjs|mjs|exe))"', re.IGNORECASE)
+
+
+class _BasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _ExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _BasicLimits), ("IoInfo", ctypes.c_uint64 * 6),
+        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
 
 
 class _WindowsJob:
@@ -29,12 +61,24 @@ class _WindowsJob:
         self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel.OpenProcess.restype = handle
         self.kernel.AssignProcessToJobObject.argtypes = [handle, handle]
+        self.kernel.SetInformationJobObject.argtypes = [
+            handle, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
         self.kernel.TerminateJobObject.argtypes = [handle, wintypes.UINT]
         self.kernel.CloseHandle.argtypes = [handle]
         self.resume.argtypes = [handle]
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
+        # Windows closes our handle however we end, and that ends the command too.
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+        if not self.kernel.SetInformationJobObject(
+            self.handle, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
 
     def start(self, pid: int) -> None:
         process = self.kernel.OpenProcess(_PROCESS_JOB_RIGHTS, False, pid)
@@ -57,20 +101,58 @@ class _WindowsJob:
         self.kernel.CloseHandle(self.handle)
 
 
+def program(argv: list[str], env: dict[str, str]) -> list[str]:
+    """Replace a CLI installed by npm with the program its .cmd shim starts.
+
+    CreateProcess finds only .exe files by name, and cmd.exe would reinterpret our arguments.
+    """
+    if os.name != "nt" or Path(argv[0]).suffix or os.path.dirname(argv[0]):
+        return argv
+    found = shutil.which(argv[0], path=env.get("PATH"))
+    if found is None or Path(found).suffix.lower() not in (".cmd", ".bat"):
+        return argv
+    shim = Path(found)
+    names = _NPM_TARGET.findall(shim.read_text(encoding="utf-8", errors="replace"))
+    target = shim.parent / next((name for name in names if name.lower() != "node.exe"), "")
+    if not target.is_file():
+        raise FileNotFoundError(f"Cannot tell which program {shim.name} starts; install the native CLI")
+    if target.suffix.lower() == ".exe":
+        return [str(target), *argv[1:]]
+    bundled = shim.with_name("node.exe")
+    node = str(bundled) if bundled.is_file() else shutil.which("node", path=env.get("PATH"))
+    if node is None:
+        raise FileNotFoundError(f"{shim.name} needs node, which is not on PATH")
+    return [node, str(target), *argv[1:]]
+
+
+def excess_length(argv: list[str]) -> int:
+    """How many characters too long the operating system would find this command."""
+    if os.name == "nt":
+        return max(0, len(subprocess.list2cmdline(argv)) + 1 - _COMMAND_LINE_MAX)
+    return max(0, *(len(os.fsencode(part)) + 1 - _POSIX_ARGUMENT_MAX for part in argv))
+
+
 def capture(
-    argv: list[str], cwd: Path, env: dict[str, str], timeout: float,
+    argv: list[str] | str, cwd: Path, env: dict[str, str], timeout: float,
     *,
+    stdin: str | None = None,
     on_stdout: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run a command, or a shell command line given as a string, and end its whole tree."""
     job = _WindowsJob() if os.name == "nt" else None
     try:
-        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        with TemporaryFile() as stdout, TemporaryFile() as stderr, TemporaryFile() as source:
+            source.write((stdin or "").encode("utf-8", errors="replace"))
+            source.seek(0)
             process = subprocess.Popen(
-                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE if on_stdout else stdout, stderr=stderr, shell=False,
-                creationflags=_CREATE_SUSPENDED if job else 0,
+                argv if isinstance(argv, str) else program(argv, env), cwd=cwd, env=env,
+                stdin=subprocess.DEVNULL if stdin is None else source,
+                stdout=subprocess.PIPE if on_stdout else stdout, stderr=stderr,
+                shell=isinstance(argv, str),
+                creationflags=_CREATE_SUSPENDED | _CREATE_NEW_PROCESS_GROUP if job else 0,
                 start_new_session=job is None,
+                pass_fds=() if job else HELD_LOCKS.get(),
             )
             lines: list[bytes] = []
             reader = None
@@ -124,7 +206,7 @@ def capture(
             stderr.seek(0)
             error = stderr.read().decode("utf-8", errors="replace")
             if timed_out:
-                error += f"\nCLI timed out after {timeout:g} seconds.\n"
+                error += f"\nCommand timed out after {timeout:g} seconds.\n"
             return subprocess.CompletedProcess(
                 argv, 130 if stopped else 124 if timed_out else process.returncode,
                 (b"".join(lines) if reader else stdout.read()).decode("utf-8", errors="replace"),

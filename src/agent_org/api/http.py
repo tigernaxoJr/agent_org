@@ -1,7 +1,9 @@
 """Loopback JSON views for the web UI."""
 
 import json
+import logging
 import math
+import os
 import re
 from datetime import UTC, datetime, tzinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,8 +14,10 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from agent_org import api
+from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.board import Board
 
+LOG = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _SECRET = re.compile(
     r"(?i)(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.|eyJ[A-Za-z0-9]{12}|AKIA[A-Z0-9]{16})"
@@ -26,11 +30,15 @@ _PRIVATE_TEXT = re.compile(
     r"|\bBearer[ \t]+\S+"
     r"|\b(?:org(?:anization)?(?:[ _-]name)?|session[ _-]?id|config(?:uration)?[ _-]?(?:dir(?:ectory)?|path)"
     r"|api[ _-]?key|password|(?:access[ _-]?)?token)\s*[:=]\s*[^\r\n]+"
-    r"|(?:\b[A-Z]:[/\\]|(?<![\w/])/(?:home|Users|var|etc|tmp|opt)/)[^\s\"'<>]+",
+    # A folder name may contain spaces when a separator follows it.
+    # Chinese punctuation ends a path, because no space follows it.
+    r"|(?:\b[A-Z]:|(?<![\w\\])\\{2}[\w.$-]+)\\+(?:[^\\/:*?\"<>|\r\n]+\\+)*[^\s\"'<>，。；：、）」]*"
+    r"|(?:\b[A-Z]:/|(?<![\w/])/(?=(?:home|Users|var|etc|tmp|opt|srv|root|mnt|media|Volumes)/))"
+    r"(?:(?:home|Users)/[^\s/\"'<>]+(?: [^\s/\"'<>]+){0,2}/[^\s\"'<>，。；：、）」]*|[^\s\"'<>，。；：、）」]+)",
     re.IGNORECASE,
 )
-_CHECK_FAILURE = re.compile(r"^(test|lint|check-\d+-\d+) failed \(exit (-?\d+)\):.*$")
-_CHECK_ERROR = re.compile(r"^(test|lint|check-\d+-\d+): ")
+_CHECK_FAILURE = re.compile(r"^(setup|test|lint|check-\d+-\d+) failed \(exit (-?\d+)\):.*$")
+_CHECK_ERROR = re.compile(r"^(setup|test|lint|check-\d+-\d+): ")
 _ENUMS = {
     "kind",
     "state",
@@ -76,8 +84,8 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
             "waiting_capacity capacity_reset_at dispatch_hold lease_expires_at review_skipped",
         ),
         "title": _public_text(row.get("title"), 120),
-        "rejection_count": len(row.get("rejections", [])),
-        "has_lesson": bool(row.get("lesson")),
+        "rejection_count": row.get("rejection_count", len(row.get("rejections", []))),
+        "has_lesson": row.get("has_lesson", bool(row.get("lesson"))),
     }
 
 
@@ -103,18 +111,26 @@ def _public_text(value: str | None, limit: int | None = None) -> str | None:
 
 def _rejection_reason(reason: str, run: dict[str, Any]) -> str | None:
     if run.get("exit_code") not in (None, 0) or run.get("error_kind"):
-        return "Executor failed before automatic checks."
+        return "執行失敗，沒有進入自動檢查。"
     summary = []
     for line in reason.splitlines():
         if match := _CHECK_FAILURE.fullmatch(line):
-            summary.append(f"{match[1]} failed (exit {match[2]})")
+            summary.append(f"{match[1]} 沒有通過（結束碼 {match[2]}）")
         elif match := _CHECK_ERROR.match(line):
-            summary.append(f"{match[1]} could not complete")
+            summary.append(f"{match[1]} 沒有跑完")
         elif line.lower().startswith(("fatal:", "error:")):
-            summary.append("Repository verification failed.")
+            summary.append("Git 檢查失敗。")
         else:
             summary.append(line)
     return _public_text("\n".join(summary), 500)
+
+
+def _blocked_reason(row: dict[str, Any], runs: dict[str, dict[str, Any]]) -> str | None:
+    if row["to_state"] != "blocked" or not row["reason"]:
+        return None
+    if row["from_state"] == "in_review":  # One rejection too many.
+        return _rejection_reason(row["reason"], runs.get(row["run_id"], {}))
+    return _public_text(row["reason"], 500)
 
 
 def _since(value: str, tz: tzinfo | None) -> float:
@@ -128,10 +144,13 @@ def _since(value: str, tz: tzinfo | None) -> float:
     return seconds
 
 
-def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
+def _response(
+    store: Board, root: Path, request: str, registry: AdapterRegistry | None = None,
+) -> tuple[int, object]:
     url = urlsplit(request)
     if url.path == "/board":
-        board = api.board(store)
+        every = parse_qs(url.query).get("done") == ["all"]
+        board = api.board(store, done_limit=None if every else 50)
         board["cards"] = {
             state: [_card(row) for row in rows]
             for state, rows in board["cards"].items()
@@ -139,7 +158,7 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
         board["active_runs"] = [
             _fields(
                 row,
-                "card_id run_id state role_id provider profile model elapsed_seconds phase",
+                "card_id run_id state role_id provider profile model started_at elapsed_seconds phase",
             )
             for row in board["active_runs"]
         ]
@@ -160,9 +179,11 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
             for row in history["transitions"]
             if row["from_state"] == "in_review" and row["reason"] and row["lesson"]
         ]
+        blocked = [reason for row in history["transitions"] if (reason := _blocked_reason(row, runs))]
         return 200, {
             "card": {
                 **_card(card),
+                "blocked_reason": blocked[-1] if blocked and card["state"] == "blocked" else None,
                 "merged_sha": card["merged_sha"],
                 "description": _public_text(card.get("description"), 2000),
                 "acceptance": [
@@ -174,10 +195,11 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
                 {
                     **_fields(row, "id card_id run_id from_state to_state occurred_at merged_sha"),
                     "has_reason": bool(row["reason"]),
+                    "reason": _blocked_reason(row, runs),
                     "has_lesson": bool(row["lesson"]),
                     # Only a person unblocks a card; that reason is their own note.
                     "note": _public_text(row["reason"], 500)
-                    if row["from_state"] == "blocked" and row["to_state"] == "queued"
+                    if row["from_state"] == "blocked" and row["to_state"] in ("queued", "in_review")
                     else None,
                 }
                 for row in history["transitions"]
@@ -228,14 +250,14 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
                 **_fields(row, "id version status model_tier preferred_cli"),
                 **{key: row[key] for key in ("routing", "resolved", "supports_effort") if key in row},
             }
-            for row in api.role_routing(root)
+            for row in api.role_routing(root, registry)
         ]
     if url.path == "/roles/defaults":
-        return 200, api.role_defaults(root)
+        return 200, api.role_defaults(root, registry)
     if url.path == "/roles/models":
         args = parse_qs(url.query, max_num_fields=4)
         return 200, api.model_options(
-            root, store.observed_models(), refresh=args.get("refresh", ["0"])[0] == "1",
+            root, store.observed_models(), refresh=args.get("refresh", ["0"])[0] == "1", registry=registry,
         )
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
@@ -262,7 +284,14 @@ def _response(store: Board, root: Path, request: str) -> tuple[int, object]:
     return 404, {"error": "endpoint not found"}
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    # On Windows this option lets a second instance take the same port without an error.
+    allow_reuse_address = os.name != "nt"
+
+
 def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
+    registry = default_registry()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             host = self.headers.get("Host", "").lower()
@@ -276,9 +305,12 @@ def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
                 self._reply(403, {"error": "invalid host"})
                 return
             try:
-                status, value = _response(store, root, self.path)
+                status, value = _response(store, root, self.path, registry)
             except (OverflowError, ValueError):
                 status, value = 400, {"error": "invalid request"}
+            except Exception:
+                LOG.exception("Request failed: GET %s", urlsplit(self.path).path)
+                status, value = 500, {"error": "internal error"}
             self._reply(status, value)
 
         def _reply(self, status: int, value: object) -> None:
@@ -296,4 +328,4 @@ def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return LoopbackServer(("127.0.0.1", port), Handler)

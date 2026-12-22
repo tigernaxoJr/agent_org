@@ -2,21 +2,25 @@
 
 import json
 import logging
+import os
 import sqlite3
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import asdict, replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep, time
-from typing import Any, TypedDict, cast
+from typing import Any, Literal, TypedDict, cast
 
 from jsonschema import ValidationError
 from yaml import YAMLError
 
 from agent_org import api
+from agent_org.adapters import _process
 from agent_org.adapters.base import (
     Capability,
     PhaseSplitMethod,
@@ -39,6 +43,7 @@ from agent_org.mcp_server import mcp_command
 from agent_org.runner.merge import (
     MergeBlocked,
     MergeConflict,
+    fast_forward,
     project_merge_lock,
     rebase,
     restore_branch,
@@ -51,20 +56,40 @@ from agent_org.runner.sessions import execute_session
 from agent_org.runner.verification import (
     REVIEW_INSTRUCTIONS,
     check_commands,
+    keep_artifacts,
+    restore_artifacts,
     review_evidence,
     review_input,
     review_result,
     validate_artifacts,
     verify_scope,
 )
-from agent_org.runner.worktree import Worktree, card_lock, git, safe_component
+from agent_org.runner.worktree import (
+    IncompleteCheckout,
+    Worktree,
+    card_lock,
+    git,
+    safe_component,
+    short_list,
+)
 from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 1
 SWEEP_SECONDS = 60
 CHECK_TIMEOUT = 600
+# A running card renews its leases, so they only need to outlast a stalled Runner.
+LEASE_SECONDS = 600
+RENEW_SECONDS = 30
+REVIEW_ATTEMPTS = 3
 ISOLATION = frozenset({Capability.WORKSPACE_WRITE_SANDBOX, Capability.MCP_STDIO})
+
+
+_EXPECTED = (OSError, ValueError, TypeError, YAMLError, sqlite3.Error, subprocess.SubprocessError)
+
+
+class _Interrupted(Exception):
+    """The user chose to close without waiting for running work."""
 
 
 class _PhaseLog(TypedDict):
@@ -125,15 +150,38 @@ def _summary(text: str) -> str:
     return " ".join(text[-4000:].split())[-1000:]
 
 
+def _wip(card: Card) -> str:
+    return f"WIP {card['id']}: {card['title']}"
+
+
 def _run_error(error: Exception) -> str:
+    if isinstance(error, FileNotFoundError) and error.filename:
+        return f"找不到檔案 {error.filename}"
     if isinstance(error, subprocess.CalledProcessError):
         return _summary(error.stderr or error.stdout or str(error))
     return _summary(str(error)) or type(error).__name__
 
 
 def _write_log(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", errors="replace")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", errors="replace")
+    except OSError as error:
+        # The result matters more than its log.
+        LOG.warning("Could not write %s: %s", path, error)
+
+
+def _persist[T](write: Callable[[], T]) -> T:
+    """Save a finished run even if another process holds the database for a while."""
+    for delay in (1, 2, 5, 10, 20):
+        try:
+            return write()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            LOG.warning("The database is busy; trying again in %s seconds", delay)
+        sleep(delay)
+    return write()
 
 
 def executor_handoff(past_runs: list[dict[str, Any]], route: Route) -> str | None:
@@ -150,7 +198,7 @@ def executor_handoff(past_runs: list[dict[str, Any]], route: Route) -> str | Non
         route.profile,
     ):
         return None
-    return previous["submission"]["summary"]
+    return cast(str, previous["submission"]["summary"])
 
 
 class Runner:
@@ -167,7 +215,13 @@ class Runner:
         self.config_path = config_path.resolve()
         self.config = config
         self.limits = config.limits
-        self._concurrency_error: str | None = None
+        self._interrupted = Event()
+        self._wake = Event()
+        self._errors: dict[str, str] = {}
+        self._running: dict[str, Card] = {}
+        # Runs whose executor has started, so that running them again is not free.
+        self._started: set[str] = set()
+        self._review_errors: dict[str, int] = {}
         self.store = Board.from_config(config)
         self.index = KnowledgeIndex(config.runtime_root)
         self.router = ProviderRouter(self.root, config, registry, store=self.store)
@@ -176,7 +230,6 @@ class Runner:
         self.projects_path = projects_path or projects_file(self.root, self.config_path)
         self.projects: dict[str, Project] = {}
         self._projects_stamp: int | None = None
-        self._projects_error: str | None = None
         if self.projects_path.is_file():
             self.projects = load_projects(self.projects_path)
             self._projects_stamp = self.projects_path.stat().st_mtime_ns
@@ -189,6 +242,30 @@ class Runner:
             check=False,
         )
         self.revision = revision.stdout.strip() if revision.returncode == 0 else None
+
+    def interrupt(self) -> None:
+        """Stop running commands now. Their cards go back in the queue without a penalty."""
+        self._interrupted.set()
+        self._wake.set()
+
+    def _log_once(self, topic: str, error: Exception, note: str = "") -> None:
+        """Log a repeating problem only when it is new or changes."""
+        detail = _run_error(error)
+        if self._errors.get(topic) != detail:
+            self._errors[topic] = detail
+            LOG.warning(
+                "%s%s: %s", topic, note, detail, exc_info=not isinstance(error, _EXPECTED)
+            )
+
+    def _attempt(self, topic: str, action: Callable[[], object]) -> bool:
+        """Keep one failure from ending the Runner or stopping unrelated work."""
+        try:
+            action()
+        except Exception as error:  # noqa: BLE001 - the next pass tries again
+            self._log_once(topic, error)
+            return False
+        self._errors.pop(topic, None)
+        return True
 
     def _cards(self, *, reconsider_capacity: bool = False) -> Iterable[Card]:
         for card in self.store.list(state="in_review"):
@@ -241,19 +318,53 @@ class Runner:
                 return True
         return False
 
-    def _cleanup(self, worktree: Worktree, merged_sha: str | None = None) -> None:
+    def _worktree(self, project: Project, card: Card) -> Worktree:
+        return Worktree.for_card(
+            project, self.config.runtime_root, card["id"], card.get("branch")
+        )
+
+    def _choose_branch(self, card: Card, worktree: Worktree) -> Worktree:
+        """Use org/<id>, unless the repository has that branch from an earlier runtime."""
+        card_id = card["id"]
+        if card.get("branch"):
+            return worktree
+        branch = worktree.branch
+        if not any(row["base_head"] for row in self.store.runs_for_card(card_id)):
+            if worktree.path.exists():
+                self._cleanup(worktree, save=f"WIP {card_id}: left by an earlier runtime")
+                if worktree.path.exists():
+                    raise ValueError(
+                        f"runtime 的 worktrees/{card_id} 還留著先前的工作，而且無法存進分支。"
+                        "請把這個資料夾移到別處，再解除封鎖。"
+                    )
+            if worktree.branch_exists():
+                created = self.store.history(card_id)[0]["occurred_at"]
+                code = sha256(f"{self.config.runtime_root}\n{created}".encode()).hexdigest()
+                branch = f"{branch}-{code[:6]}"
+        self.store.set_branch(card_id, card["run_id"], branch)
+        return replace(worktree, branch=branch)
+
+    def _cleanup(
+        self, worktree: Worktree, merged_sha: str | None = None, *, save: str | None = None
+    ) -> None:
+        """Remove a finished card's worktree, after committing unfinished work as ``save``."""
         if merged_sha and worktree.project.keep_merged_worktree:
             return
-        try:
+
+        def remove() -> None:
+            if save:
+                worktree.save_work(save)
             worktree.cleanup(sandbox_cleanup=self._sandbox_cleanup)
             if merged_sha and not worktree.project.keep_merged_branch:
                 worktree.delete_merged_branch(merged_sha)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            LOG.warning(
-                "Worktree cleanup will be retried for %s: %s",
-                worktree.path,
-                _run_error(error),
-            )
+
+        self._attempt(f"Worktree cleanup will be retried for {worktree.path}", remove)
+
+    def _block(self, card: Card, worktree: Worktree, reason: str) -> None:
+        """Hand a card in review to a person. The branch keeps all of its work."""
+        self.store.block_review(card["id"], card["run_id"], reason=reason)
+        self._index_card(card["id"])
+        self._cleanup(worktree, save=_wip(card))
 
     def _index_card(self, card_id: str) -> None:
         try:
@@ -261,60 +372,129 @@ class Runner:
         except Exception:
             LOG.warning("Knowledge index update failed for %s", card_id, exc_info=True)
 
-    def _maintenance(self) -> None:
-        self.router.refresh()
-        self.store.reclaim_expired_leases()
-        self.router.state.reclaim_expired_paths()
-        self.store.refresh_budget_holds(self.limits)
-        for state in ("done", "blocked"):
-            for card in self.store.list(state=state):
-                project = self.projects.get(card["project"])
-                if project is None:
-                    continue
-                try:
-                    worktree = Worktree.for_card(
-                        project, self.config.runtime_root, card["id"]
+    def _renew(self, card: Card) -> None:
+        until = time() + LEASE_SECONDS
+        self.store.renew_lease(card["id"], card["run_id"], until)
+        self.router.state.renew(card["run_id"], until)
+
+    @contextmanager
+    def _leases(self, card: Card) -> Iterator[None]:
+        """Renew the leases of a running card, whatever else the Runner is doing."""
+        run_id = card["run_id"]
+        done = Event()
+
+        def renew() -> None:
+            while not done.wait(RENEW_SECONDS):
+                self._attempt(
+                    f"Could not renew the lease of {card['id']}", partial(self._renew, card)
+                )
+
+        self._running[run_id] = card
+        Thread(target=renew, name=f"org-lease-{card['id']}", daemon=True).start()
+        try:
+            yield
+        finally:
+            done.set()
+            self._running.pop(run_id, None)
+            self._started.discard(run_id)
+
+    def _reclaim(self, *, starting: bool = False) -> None:
+        """Move on claimed cards that nobody runs. A running card holds its card lock."""
+        def reclaim(card: Card) -> None:
+            with card_lock(self.config.runtime_root, card["id"]) as locked:
+                if locked:
+                    self.router.state.release_run(card["run_id"])
+                    self.store.reclaim(
+                        card["id"], card["run_id"],
+                        reason="dispatch_interrupted" if starting else "lease_expired",
                     )
-                    if worktree.path.exists() or (
-                        state == "done"
-                        and project.auto_merge
-                        and not project.keep_merged_branch
-                    ):
-                        with card_lock(self.config.runtime_root, card["id"]) as locked:
-                            current = self.store.get(card["id"])
-                            if (
-                                locked
-                                and current
-                                and current["state"] in ("done", "blocked")
-                            ):
-                                merged = next(
-                                    (
-                                        row.get("merged_sha")
-                                        for row in reversed(
-                                            self.store.runs_for_card(card["id"])
-                                        )
-                                        if row.get("merged_sha")
-                                    ),
-                                    None,
-                                )
-                                self._cleanup(worktree, merged)
-                except ValueError as error:
-                    LOG.warning("Cannot locate worktree for %s: %s", card["id"], error)
+
+        for card in self.store.list(state="claimed"):
+            if starting or card["lease_expires_at"] <= time():
+                self._attempt(f"Could not requeue {card['id']}", partial(reclaim, card))
+
+    def _maintenance(self) -> None:
+        # After the computer slept, these leases look expired although the runs continue.
+        for card in list(self._running.values()):
+            self._attempt(
+                f"Could not renew the lease of {card['id']}", partial(self._renew, card)
+            )
+        self._attempt("Could not requeue abandoned cards", self._reclaim)
+        self._attempt("Could not release path locks", self.router.state.reclaim_expired_paths)
+        self._attempt(
+            "Could not check token budgets", lambda: self.store.refresh_budget_holds(self.limits)
+        )
+        self._attempt("Could not look for finished worktrees", self._sweep)
+
+    def _sweep(self) -> None:
+        """Clean up after finished cards.
+
+        Starts from what is still on disk and in the repositories, so that the cost does
+        not grow with the number of finished cards.
+        """
+        directory = self.config.runtime_root / "worktrees"
+        if directory.is_dir():
+            for name in os.listdir(directory):
+                self._attempt(f"Could not check worktree {name}", partial(self._finish, name))
+        for project in self.projects.values():
+            if project.auto_merge and not (
+                project.keep_merged_branch or project.keep_merged_worktree
+            ):
+                self._attempt(
+                    f"Could not list the card branches of {project.id}",
+                    partial(self._sweep_branches, project),
+                )
+
+    def _sweep_branches(self, project: Project) -> None:
+        listing = git(
+            project.repo, "for-each-ref", "--format=%(objectname) %(refname:lstrip=2)",
+            "refs/heads/org/",
+        ).stdout
+        for line in listing.splitlines():
+            tip, _, branch = line.partition(" ")
+            name = branch.removeprefix("org/")
+            for card_id in dict.fromkeys((name, name.rpartition("-")[0])):
+                card = self.store.get(card_id) if card_id else None
+                if card and (card.get("branch") or f"org/{card_id}") == branch:
+                    if card["state"] == "done" and self._merged_sha(card_id) == tip:
+                        self._finish(card_id)
+                    break
+
+    def _merged_sha(self, card_id: str) -> str | None:
+        return next(
+            (
+                row["merged_sha"] for row in reversed(self.store.runs_for_card(card_id))
+                if row["merged_sha"]
+            ),
+            None,
+        )
+
+    def _finish(self, card_id: str) -> None:
+        """Remove what a finished card left, unless something still uses it."""
+        card = self.store.get(card_id)
+        project = self.projects.get(card["project"]) if card else None
+        if card is None or project is None or card["state"] not in ("done", "blocked"):
+            return
+        with card_lock(self.config.runtime_root, card_id) as locked:
+            card = self.store.get(card_id)
+            if locked and card and card["state"] in ("done", "blocked"):
+                blocked = card["state"] == "blocked"
+                self._cleanup(
+                    self._worktree(project, card),
+                    None if blocked else self._merged_sha(card_id),
+                    save=_wip(card) if blocked else None,
+                )
 
     def _reload_concurrency(self) -> bool:
         try:
             maximum = load_max_concurrency(self.config_path)
         except (OSError, ValueError, TypeError, YAMLError) as error:
-            detail = _run_error(error)
-            if detail != self._concurrency_error:
-                LOG.warning(
-                    "Could not reload max_concurrency; keeping %s: %s",
-                    self.limits.max_concurrency,
-                    detail,
-                )
-                self._concurrency_error = detail
+            self._log_once(
+                "Could not reload max_concurrency", error,
+                f"; keeping {self.limits.max_concurrency}",
+            )
             return False
-        self._concurrency_error = None
+        self._errors.pop("Could not reload max_concurrency", None)
         if maximum == self.limits.max_concurrency:
             return False
         self.limits = replace(self.limits, max_concurrency=maximum)
@@ -323,6 +503,8 @@ class Runner:
     def run_once(self) -> None:
         self._reload_concurrency()
         self._reload_projects()
+        self._attempt("Could not check the providers", self.router.refresh)
+        self._reclaim(starting=True)
         self._maintenance()
         with ThreadPoolExecutor(max_workers=self.limits.max_concurrency) as pool:
             for _ in pool.map(
@@ -340,100 +522,160 @@ class Runner:
                 return False
             projects = load_projects(self.projects_path)
         except (OSError, ValueError, TypeError, YAMLError) as error:
-            detail = _run_error(error)
-            if detail != self._projects_error:
-                LOG.warning("Could not reload projects: %s", detail)
-            self._projects_error = detail
+            self._log_once("Could not reload projects", error)
             return False
         self.projects = projects
         self._projects_stamp = stamp
-        self._projects_error = None
+        self._errors.pop("Could not reload projects", None)
         return True
 
     def run(self, shutdown: Event | None = None) -> None:
         """Observe commits with data_version, with a periodic lease/retry sweep."""
-        active: dict[str, Future[None]] = {}
+        active: dict[str, Future[bool]] = {}
+        # Cards that could not start, with the state they were in. Looking again makes
+        # sense once a run ends, at the next sweep, or when the card itself changes.
+        deferred: dict[str, tuple[str, str | None]] = {}
         pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)
+        stopping, probed = Event(), Event()
+
+        def probe() -> None:
+            # A CLI that hangs must not hold up dispatch or closing.
+            self._attempt("Could not check the providers", lambda: self.router.refresh(
+                cancelled=lambda: stopping.is_set() or self._interrupted.is_set()
+            ))
+            probed.set()
+            self._wake.set()
+
+        probing: Thread | None = None
+        ready = False
+        version = -1
+        started_at = monotonic()
+        sweep_at = 0.0
+        self._attempt("Could not requeue abandoned cards", lambda: self._reclaim(starting=True))
         try:
             with self.store.watch() as watch:
-                version = -1
-                sweep_at = 0.0
                 while shutdown is None or not shutdown.is_set():
-                    reloaded = self._reload_concurrency()
-                    projects_changed = self._reload_projects()
-                    if reloaded:
-                        pool.shutdown(wait=False)
-                        pool = ThreadPoolExecutor(
-                            max_workers=self.limits.max_concurrency
-                        )
-                    finished = [
-                        card_id for card_id, future in active.items() if future.done()
-                    ]
-                    for card_id in finished:
-                        active.pop(card_id).result()
-                    revision = watch.execute("PRAGMA data_version").fetchone()[0]
-                    now = monotonic()
-                    sweep_due = now >= sweep_at
-                    if sweep_due:
-                        self._maintenance()
-                        sweep_at = now + SWEEP_SECONDS
-                    if revision != version or finished or sweep_due or reloaded or projects_changed:
-                        version = revision
-                        for card in self._cards(reconsider_capacity=sweep_due):
-                            if len(active) >= self.limits.max_concurrency or (
-                                shutdown is not None and shutdown.is_set()
-                            ):
-                                break
-                            card_id = card["id"]
-                            if card_id not in active:
-                                active[card_id] = pool.submit(
-                                    self._process_safely, card_id
-                                )
-                    if shutdown is not None:
-                        shutdown.wait(POLL_SECONDS)
-                    else:
-                        sleep(POLL_SECONDS)
+                    self._wake.clear()
+                    try:
+                        reloaded = self._reload_concurrency()
+                        projects_changed = self._reload_projects()
+                        if reloaded:
+                            pool.shutdown(wait=False)
+                            pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)
+                        now = monotonic()
+                        sweep_due = now >= sweep_at
+                        if sweep_due:
+                            sweep_at = now + SWEEP_SECONDS
+                            if probing is None or not probing.is_alive():
+                                probing = Thread(target=probe, name="org-probe", daemon=True)
+                                probing.start()
+                            self._maintenance()
+                        reconsider = sweep_due or probed.is_set()
+                        # Without any probe result, every card would seem to lack capacity.
+                        ready = ready or probed.is_set() or now >= started_at + SWEEP_SECONDS
+                        probed.clear()
+                        finished = [id for id, future in active.items() if future.done()]
+                        moved = [active.pop(card_id).result() for card_id in finished]
+                        if any(moved) or reconsider or reloaded or projects_changed:
+                            deferred.clear()
+                        revision = watch.execute("PRAGMA data_version").fetchone()[0]
+                        if ready and (
+                            revision != version or finished or reconsider
+                            or reloaded or projects_changed
+                        ):
+                            for card in self._cards(reconsider_capacity=reconsider):
+                                if len(active) >= self.limits.max_concurrency or (
+                                    shutdown is not None and shutdown.is_set()
+                                ):
+                                    break
+                                card_id, state = card["id"], (card["state"], card["run_id"])
+                                if card_id not in active and deferred.get(card_id) != state:
+                                    deferred[card_id] = state
+                                    active[card_id] = pool.submit(self._process_safely, card_id)
+                                    active[card_id].add_done_callback(lambda _: self._wake.set())
+                            version = revision
+                        self._errors.pop("Dispatch pass failed; trying again", None)
+                    except Exception as error:  # noqa: BLE001 - dispatch must go on
+                        version = -1
+                        self._log_once("Dispatch pass failed; trying again", error)
+                    self._pause()
         finally:
+            stopping.set()
             pool.shutdown()
             wait(active.values())
 
-    def _process_safely(self, card_id: str) -> None:
+    def _pause(self) -> None:
+        """Wait for a run to end, or look for changes from other processes again."""
+        self._wake.wait(POLL_SECONDS)
+
+    def _process_safely(self, card_id: str) -> bool:
+        """Process a card. Return whether it moved on, rather than having to wait."""
+        if self._interrupted.is_set():
+            return False
         try:
-            self._process(card_id)
+            moved = self._process(card_id)
+            self._review_errors.pop(card_id, None)
+            return moved
+        except _Interrupted:
+            LOG.info("Card %s was interrupted and will run again", card_id)
         except InvalidTransition as error:
             LOG.info("Card %s changed while processing: %s", card_id, error)
-        except (
-            OSError,
-            ValueError,
-            RuntimeError,
-            sqlite3.Error,
-            subprocess.SubprocessError,
-        ):
+        except Exception as error:
             LOG.exception("Could not dispatch card %s", card_id)
+            self._attempt(
+                f"Could not block {card_id}",
+                partial(self._give_up_review, card_id, _run_error(error)),
+            )
+        return False
 
-    def _process(self, card_id: str) -> None:
+    def _give_up_review(self, card_id: str, detail: str) -> None:
+        """A card whose review keeps failing would otherwise hold its slot forever."""
+        card = self.store.get(card_id)
+        if card is None or card["state"] != "in_review":
+            return
+        count = self._review_errors[card_id] = self._review_errors.get(card_id, 0) + 1
+        if count >= REVIEW_ATTEMPTS:
+            del self._review_errors[card_id]
+            self.store.block_review(
+                card_id, card["run_id"],
+                reason=f"驗收連續 {count} 次發生錯誤：{detail}。請排除原因後解除封鎖。",
+            )
+            self._index_card(card_id)
+
+    def _process(self, card_id: str) -> bool:
+        """Move a card on. Return False if it has to wait for something else."""
         try:
             safe_component(card_id)
-        except ValueError as error:
-            self.store.block(card_id, reason=str(error))
+        except ValueError:
+            self.store.block(card_id, reason="卡片編號不能當作目錄名稱。請用新的編號重新開卡。")
             self._index_card(card_id)
-            return
-        with card_lock(self.config.runtime_root, card_id) as locked:
+            return True
+        with card_lock(self.config.runtime_root, card_id, for_commands=True) as locked:
             card = self.store.get(card_id)
             if (
                 not locked
                 or card is None
                 or card["state"] not in ("queued", "in_review")
             ):
-                return
+                return False
             project = self.projects.get(card["project"])
             if project is None:
-                self.store.block(card_id, reason=f"Unknown project: {card['project']}")
+                self.store.block(
+                    card_id,
+                    reason=f"找不到專案 {card['project']}。請在「專案」頁登記它，再解除封鎖。",
+                )
                 self._index_card(card_id)
-                return
-            worktree = Worktree.for_card(project, self.config.runtime_root, card_id)
+                return True
+            try:
+                worktree = self._worktree(project, card)
+            except ValueError as error:
+                self.store.block(card_id, reason=str(error))
+                self._index_card(card_id)
+                return True
             try:
                 role_dir, role = api.role_package(self.root, card["role_id"])
+                # A missing file would fail every attempt in the same way.
+                fixed_prefix(self.root, role_dir, load_skills(self.root, role))
             except (
                 OSError,
                 TypeError,
@@ -441,18 +683,22 @@ class Runner:
                 ValidationError,
                 YAMLError,
             ) as error:
-                self.store.block(card_id, reason=_run_error(error))
+                self.store.block(
+                    card_id,
+                    reason=f"職位 {card['role_id']} 無法使用：{_run_error(error)}。"
+                    "請修正職位設定，再解除封鎖。",
+                )
                 self._index_card(card_id)
-                self._cleanup(worktree)
-                return
+                self._cleanup(worktree, save=_wip(card))
+                return True
             if card["state"] == "in_review":
                 self._review(card, worktree, role)
-                return
+                return True
             retry_at = card["capacity_reset_at"]
             if card["waiting_capacity"] and retry_at and retry_at > time():
                 history = self.store.history(card_id)
                 if history and history[-1]["reason"] == "session_busy":
-                    return
+                    return False
             lane = card.get("lane_id", "")
             first_lane_run = bool(
                 self.config.lane_reuse
@@ -466,17 +712,16 @@ class Runner:
             if route is None:
                 if not card["waiting_capacity"] or retry_at != reset_at:
                     self.store.waiting_capacity(card_id, reset_at=reset_at)
-                return
+                return False
             paths = card["scope"]["paths"]
             use_paths = bool(paths) or not route.read_only
             if use_paths and self.router.state.paths_busy(project.id, paths):
-                return
+                return False
             if card["waiting_capacity"]:
                 self.store.clear_waiting_capacity(card_id)
-            timeout = role["routing"]["timeout_seconds"]
             claimed = self.store.claim(
                 card_id,
-                lease_seconds=timeout * 2 + 120,
+                lease_seconds=LEASE_SECONDS,
                 limits=self.limits,
                 serialize_lane=self.config.lane_reuse,
                 provider=route.adapter.provider,
@@ -485,8 +730,10 @@ class Runner:
                 role_version=role["version"],
                 model_tier=card.get("model_tier", role["routing"]["model_tier"]),
             )
-            if claimed is not None:
-                self._run_claimed(claimed, worktree, role_dir, role, route, use_paths)
+            if claimed is None:
+                return False
+            with self._leases(claimed):
+                return self._run_claimed(claimed, worktree, role_dir, role, route, use_paths)
 
     def _run_claimed(
         self,
@@ -496,7 +743,7 @@ class Runner:
         role: dict[str, Any],
         route: Route,
         use_paths: bool,
-    ) -> None:
+    ) -> bool:
         card_id, run_id = card["id"], card["run_id"]
         project = worktree.project.id
         state = self.router.state
@@ -509,13 +756,25 @@ class Runner:
                 card["lease_expires_at"],
             ):
                 self.store.release_dispatch(card_id, run_id, reason="path_busy")
-                return
+                return False
             try:
+                try:
+                    worktree = self._choose_branch(card, worktree)
+                except InvalidTransition:
+                    raise
+                except ValueError as error:
+                    self.store.block(card_id, reason=str(error))
+                    self._index_card(card_id)
+                    return True
                 temporary = self._execute(card, worktree, role_dir, role, route)
             finally:
                 if use_paths:
                     state.release_paths(project, card_id, run_id)
-        except Exception:
+        except Exception as error:
+            if run_id in self._started and not isinstance(error, (_Interrupted, InvalidTransition)):
+                LOG.exception("Could not finish run %s of card %s", run_id, card_id)
+                self._fail_run(card, worktree, role, route, error)
+                return True
             try:
                 self.store.release_dispatch(
                     card_id, run_id, reason="dispatch_interrupted"
@@ -523,6 +782,9 @@ class Runner:
             except InvalidTransition:
                 pass
             raise
+        if temporary == "blocked":
+            self._cleanup(worktree, save=_wip(card))
+            return True
         if temporary is not None:
             queued = self.store.requeue_no_penalty(
                 card_id,
@@ -534,9 +796,21 @@ class Runner:
                 alternative, reset_at = self.router.select(role, queued, worktree.path)
                 if alternative is None:
                     self.store.waiting_capacity(card_id, reset_at=reset_at)
-            return
-        reviewed = self.store.complete(card_id, run_id)
+            return temporary != "session_busy"
+        reviewed = _persist(lambda: self.store.complete(card_id, run_id))
         self._review(reviewed, worktree, role)
+        return True
+
+    def _fail_run(
+        self, card: Card, worktree: Worktree, role: dict[str, Any], route: Route, error: Exception,
+    ) -> None:
+        """Count a run as rejected if the Runner itself failed after the executor started."""
+        card_id, run_id = card["id"], card["run_id"]
+        if (self.store.get_run(run_id) or {}).get("recorded_at") is None:
+            result = RunResult(exit_code=1, stderr=_run_error(error), error=RunError.OTHER)
+            _persist(lambda: self.store.record_run(run_id, headless_log(route, role, result)))
+        reviewed = _persist(lambda: self.store.complete(card_id, run_id))
+        self._reject(reviewed, worktree, [f"執行結束後，Runner 處理結果時發生錯誤：{_run_error(error)}"])
 
     def _execute(
         self,
@@ -545,7 +819,7 @@ class Runner:
         role_dir: Path,
         role: dict[str, Any],
         route: Route,
-    ) -> TemporaryFailure | None:
+    ) -> TemporaryFailure | Literal["blocked"] | None:
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
         key = route.session_key
@@ -569,24 +843,33 @@ class Runner:
             )
             return "session_busy"
         update: Session | None = None
+        interrupted = False
+        obstacle = None
         try:
-            baseline = worktree.prepare()
-            setup = worktree.project.setup
-            if setup and (failure := self._check(worktree, directory, "setup", setup)):
-                raise RuntimeError(failure)
+            baseline = worktree.prepare(sandbox_cleanup=self._sandbox_cleanup)
             if not route.read_only:
                 # Work committed by an earlier attempt still counts on a retry, for example
                 # when only the result submission was rejected.
-                baseline = worktree.original_base(
-                    baseline,
-                    (row["base_head"] for row in self.store.runs_for_card(card_id)),
+                earlier = [
+                    row for row in self.store.runs_for_card(card_id)
+                    if row["phase"] == "execute" and row["run_id"] != run_id
+                ]
+                baseline = worktree.own_base(
+                    next((row["base_head"] for row in earlier if row["base_head"]), None)
                 )
+                if earlier and earlier[-1]["merge_error"]:
+                    # It failed only together with the newest default branch.
+                    worktree.start_merge()
+            failure = self._setup(worktree, directory)
+            # A conflict in a manifest can break setup, and the executor has to resolve it.
+            if failure and not worktree.conflicts():
+                raise RuntimeError(failure)
             self.store.prepare_run(card_id, run_id, baseline)
             use_mcp = Capability.MCP_STDIO in route.capabilities
             if not use_mcp:
                 if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
                     raise ValueError(
-                        "The repository tracks the reserved .org-outbox directory"
+                        "這個 repo 追蹤了 Agent Org 保留的 .org-outbox 目錄。請把它移出版本控制。"
                     )
                 archive(worktree.path, directory / "previous-outbox")
             skills = load_skills(self.root, role)
@@ -600,7 +883,7 @@ class Runner:
                 prefix if Capability.SYSTEM_INSTRUCTIONS in route.capabilities else ""
             )
             settings = role["session"]
-            target_context = worktree.target_instructions(baseline)
+            instructions = target_context = worktree.target_instructions(baseline)
             past_runs = self.store.runs_for_card(card_id)
             handoff = executor_handoff(past_runs[:-1], route)
             if handoff:
@@ -610,7 +893,7 @@ class Runner:
                     event["reason"]
                     for event in reversed(self.store.history(card_id))
                     if event["from_state"] == "blocked"
-                    and event["to_state"] == "queued"
+                    and event["to_state"] in ("queued", "in_review")
                 ),
                 None,
             )
@@ -620,6 +903,7 @@ class Runner:
                     card,
                     target_context,
                     human_note=human_note,
+                    read_only=route.read_only,
                 ),
                 cwd=worktree.path,
                 timeout_seconds=role["routing"]["timeout_seconds"],
@@ -642,6 +926,8 @@ class Runner:
                 persistent_accounting=True,
                 read_only=route.read_only,
                 git_safe_dirs=(worktree.path,),
+                cancelled=self._interrupted.is_set,
+                shortenable=(instructions.rstrip(), (handoff or "").rstrip()),
             )
             parent_key = route.fork_parent
             state = self.router.state
@@ -658,6 +944,7 @@ class Runner:
                 and not self.store.lane_has_run(card["lane_id"])
                 else None
             )
+            self._started.add(run_id)
             try:
                 result, update = execute_session(
                     route,
@@ -672,14 +959,20 @@ class Runner:
             finally:
                 if parent_key and parent:
                     state.finish_fork(parent_key.provider, parent.session_id, run_id)
-            if not use_mcp and result.error not in {
+            # The computer may have slept past the leases, and the result needs them.
+            _persist(lambda: self._renew(card))
+            interrupted = self._interrupted.is_set() and result.exit_code != 0
+            if interrupted and saved:
+                # The CLI may have advanced its session without reporting usage.
+                update = replace(saved, usage_cumulative=None)
+            if not interrupted and not use_mcp and result.error not in {
                 RunError.AUTH,
                 RunError.QUOTA,
                 RunError.SESSION_BUSY,
             }:
                 try:
                     if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
-                        raise ValueError("The executor must not commit outbox files")
+                        raise ValueError(".org-outbox 只用來回報結果，不能提交進 repo。請從提交中移除它。")
                     ingest(self.store, worktree.path, directory, role, run_id, card_id)
                 except (OSError, ValueError, ValidationError) as error:
                     result = replace(
@@ -696,26 +989,36 @@ class Runner:
             RuntimeError,
             subprocess.SubprocessError,
         ) as error:
+            if isinstance(error, IncompleteCheckout):
+                obstacle = str(error)
             result = RunResult(
                 exit_code=1, stderr=_run_error(error), error=RunError.OTHER
             )
         finally:
             if key:
                 self.router.state.finish(key, run_id, update=update)
-        retry_at = time() + SWEEP_SECONDS
-        self.router.observe(route, run_id, result, retry_at=retry_at)
+        # First of all, so that the tokens count whatever happens next.
+        retrieval = _persist(lambda: self.store.get_run(run_id) or {}).get("retrieval", [])
+        log = headless_log(
+            route, role, result, model_tier=card.get("model_tier"),
+            revision=self.revision, directory=directory, retrieval=retrieval,
+        )
+        _persist(lambda: self.store.record_run(run_id, log))
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
-        retrieval = (self.store.get_run(run_id) or {}).get("retrieval", [])
-        self.store.record_run(
-            run_id,
-            headless_log(
-                route, role, result, model_tier=card.get("model_tier"),
-                revision=self.revision, directory=directory, retrieval=retrieval,
-            ),
-        )
+        if not interrupted:
+            self._observe(route, run_id, result)
+        if interrupted:
+            raise _Interrupted
         if (directory / "handoff.txt").is_file():
             self._index_card(card_id)
+        if result.error is RunError.TOO_LONG:
+            # The same prompt would not fit next time either.
+            obstacle = result.stderr
+        if obstacle:
+            self.store.block(card_id, reason=obstacle)
+            self._index_card(card_id)
+            return "blocked"
         temporary_errors: dict[RunError, TemporaryFailure] = {
             RunError.AUTH: "auth",
             RunError.QUOTA: "quota",
@@ -723,30 +1026,36 @@ class Runner:
         }
         return temporary_errors.get(result.error) if result.error is not None else None
 
+    def _observe(self, route: Route, run_id: str, result: RunResult) -> None:
+        self._attempt(
+            "Could not record the provider's quota",
+            lambda: self.router.observe(route, run_id, result, retry_at=time() + SWEEP_SECONDS),
+        )
+
+    def _setup(self, worktree: Worktree, directory: Path) -> str | None:
+        """Install the project's dependencies. What this writes is not the card's work."""
+        command = worktree.project.setup
+        if not command:
+            return None
+        with worktree.generating():
+            return self._check(worktree, directory, "setup", command)
+
     def _check(
         self, worktree: Worktree, directory: Path, name: str, command: str | list[str]
     ) -> str | None:
         try:
-            result = subprocess.run(
-                command,
-                shell=isinstance(command, str),
-                cwd=worktree.path,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=CHECK_TIMEOUT,
+            # Ends the whole process tree, so a server that a test left behind cannot
+            # keep the output open or the worktree in use.
+            result = _process.capture(
+                command, worktree.path, dict(os.environ), CHECK_TIMEOUT,
+                cancelled=self._interrupted.is_set,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            output = ""
-            if isinstance(error, subprocess.TimeoutExpired):
-                for part in (error.stdout, error.stderr):
-                    if part:
-                        output += part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+        except OSError as error:
             message = f"{name} failed (exit unavailable): {_run_error(error)}"
-            _write_log(directory / f"{name}.log", f"{output}\n{message}")
-            return f"{message}: {_summary(output)}"
+            _write_log(directory / f"{name}.log", message)
+            return message
+        if self._interrupted.is_set() and result.returncode:
+            raise _Interrupted
         output = f"{result.stdout}\n{result.stderr}"
         _write_log(directory / f"{name}.log", output)
         if result.returncode:
@@ -765,6 +1074,8 @@ class Runner:
     ) -> tuple[list[str], list[str]]:
         failures: list[str] = []
         passed: list[str] = []
+        head = None
+        own: dict[str, tuple[str, str]] = {}
         try:
             if (
                 not run
@@ -778,20 +1089,30 @@ class Runner:
                     if stderr.is_file()
                     else ""
                 )
-                raise ValueError(summary or "The executor did not finish successfully")
+                raise ValueError(summary or "執行者沒有正常結束，也沒有留下錯誤訊息。")
             baseline = run["base_head"]
             if run["read_only"]:
                 worktree.verify_read_only(baseline)
                 if not run["submission"]:
-                    raise ValueError("A read-only run must submit its result")
+                    raise ValueError("只能讀取的職位必須提交結果。請用 submit_result 回報。")
                 head = baseline
                 passed.append("Read-only worktree unchanged")
             else:
                 if not after_rebase:
-                    worktree.commit_pending(f"org({card['id']}): {card['title']}")
+                    worktree.rejoin()
+                    worktree.commit_pending(
+                        f"org({card['id']}): {card['title']}", run["run_id"],
+                        directory / "uncommitted",
+                    )
+                baseline = worktree.own_base(baseline)
                 head = worktree.verify_commit(baseline)
-                verify_scope(worktree, baseline, head, card["scope"]["paths"])
+                own = worktree.changes(baseline, head)
+                worktree.verify_content(own, baseline)
+                verify_scope(own, card["scope"]["paths"])
                 passed.append("New commit verified within card scope")
+            restore_artifacts(
+                worktree, run, self.config.runtime_root / "runs" / run["run_id"] / "artifacts"
+            )
             verify = role.get("verify")
             checks: list[dict[str, Any]] = (
                 [] if run["read_only"] else [{"project": ["test", "lint"]}]
@@ -823,12 +1144,22 @@ class Runner:
                             passed.append(
                                 f"Command check {index}, invocation {artifact} passed"
                             )
-            if run["read_only"]:
-                worktree.verify_read_only(baseline)
-            elif worktree.verify_commit(baseline) != head:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            failures.append(_run_error(error))
+        if head is None:
+            return failures, passed
+        try:
+            # Files that the checks wrote are not the card's work. But if they changed a file
+            # of this card, what passed is not what was committed.
+            written = worktree.pending()
+            if altered := [name for name in written if name in own]:
                 failures.append(
-                    "The branch changed while automatic checks were running"
+                    f"檢查指令改動了這張卡提交的檔案：{short_list(altered)}。"
+                    "請把改動後的內容一起提交，或讓檢查指令不要改檔案。"
                 )
+            worktree.discard([name for name in written if name not in own])
+            if worktree.head() != head:
+                failures.append("自動檢查執行期間，卡片分支被改動了。檢查指令不能自己提交。")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
         return failures, passed
@@ -848,7 +1179,7 @@ class Runner:
         try:
             evidence = review_evidence(worktree, run)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return unsure("Independent review could not read the submitted evidence")
+            return unsure("獨立審查讀不到提交的成果。請人工檢視卡片分支。")
         data = review_input(criteria, evidence, passed)
         prompt = f"{REVIEW_INSTRUCTIONS}\n\n{data}"
         input_id = sha256(prompt.encode("utf-8")).hexdigest()
@@ -876,7 +1207,7 @@ class Runner:
             review_avoid=(used_providers, used_models),
         )
         if route is None:
-            return unsure("Independent review has no available provider")
+            return unsure("獨立審查沒有可用的 AI 服務。請確認登入與額度，再解除封鎖。")
         log = RunLog(
             role_version=role["version"],
             skill_commit_sha=self.revision,
@@ -896,7 +1227,7 @@ class Runner:
             log=log,
         )
         if started is None:
-            return unsure("Independent review has no token budget remaining")
+            return unsure("獨立審查沒有剩餘的 token 額度。請等額度恢復或調高上限，再解除封鎖。")
         review_id, budget = started
         directory = self.config.runtime_root / "runs" / review_id
         cwd = directory / "review"
@@ -917,6 +1248,7 @@ class Runner:
                     persistent_accounting=True,
                     read_only=route.read_only,
                     allow_outbox=False,
+                    cancelled=self._interrupted.is_set,
                 ),
                 tools={"allow": [], "deny": []},
             )
@@ -930,6 +1262,8 @@ class Runner:
             result = RunResult(
                 exit_code=1, error=RunError.OTHER, stderr=_run_error(error)
             )
+        if self._interrupted.is_set() and result.exit_code:
+            raise _Interrupted  # The next start reviews the same submission again.
         usage = result.usage_cumulative or result.usage or Usage()
         verdict = (
             review_result(result.message or result.stdout, len(criteria))
@@ -937,7 +1271,7 @@ class Runner:
             and result.error is None
             and not (result.resumed or result.forked)
             else unsure(
-                "Independent review did not finish successfully in a fresh session"
+                "獨立審查沒有正常完成。請人工檢視卡片分支的成果，或解除封鎖再試一次。"
             )
         )
         self.store.record_run(
@@ -958,20 +1292,42 @@ class Runner:
             ),
             review_result=verdict,
         )
-        self.router.observe(route, review_id, result, retry_at=time() + SWEEP_SECONDS)
+        self._observe(route, review_id, result)
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
         return verdict
 
     def _review(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> None:
+        if self._interrupted.is_set():
+            return
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
         run = self.store.get_run(run_id) or {}
+        submission = run.get("submission") or {}
+        if worktree.path.exists() and submission:
+            keep_artifacts(worktree, run, directory / "artifacts")
+        if submission.get("outcome") == "blocked":
+            self._block(
+                card, worktree, submission.get("blocked_reason") or submission["summary"]
+            )
+            return
         if run.get("merge_progress"):
             progress = json.loads(run["merge_progress"])
             self._merge(card, worktree, role, run, directory, progress)
             return
+        if run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"]:
+            try:
+                # It is gone if a person had to unblock the merge.
+                if worktree.recover(sandbox_cleanup=self._sandbox_cleanup) and (
+                    failure := self._setup(worktree, directory)
+                ):
+                    raise ValueError(failure)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self._block_merge(card, worktree, f"無法重建工作目錄來驗收：{_run_error(error)}")
+                return
         failures, passed = self._automatic_checks(card, worktree, role, run, directory)
+        if not failures and not run["read_only"]:
+            run["base_head"] = worktree.own_base(run["base_head"])
         enabled = self.store.review_enabled()
         criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
         if not failures and enabled and criteria:
@@ -979,9 +1335,7 @@ class Runner:
                 card, worktree, role, run, criteria, passed
             )
             if verdict["status"] == "unsure":
-                self.store.block_review(card_id, run_id, reason=verdict["reason"])
-                self._index_card(card_id)
-                self._cleanup(worktree)
+                self._block(card, worktree, verdict["reason"])
                 return
             if verdict["status"] == "fail":
                 failures.append(verdict["reason"])
@@ -1021,7 +1375,12 @@ class Runner:
         )
         self._index_card(card_id)
         if final["state"] == "blocked":
-            self._cleanup(worktree)
+            self._cleanup(worktree, save=_wip(card))
+
+    def _block_merge(self, card: Card, worktree: Worktree, reason: str) -> None:
+        """Ask a person to remove an obstacle. Unblocking returns to checks and merge only."""
+        self.store.record_merge(card["id"], card["run_id"], error=reason)
+        self._block(card, worktree, reason)
 
     def _merge(
         self,
@@ -1033,92 +1392,93 @@ class Runner:
         progress: dict[str, Any],
     ) -> None:
         card_id, run_id = card["id"], run["run_id"]
-        project = worktree.project
-        with project_merge_lock(self.config.runtime_root, project):
-            candidate = progress.get("candidate")
-            default_ref = f"refs/heads/{project.default_branch}"
-            if (
-                not candidate
-                or git(
-                    project.repo,
-                    "merge-base",
-                    "--is-ancestor",
-                    candidate,
-                    default_ref,
-                    check=False,
-                ).returncode
-                != 0
-            ):
-                original = progress["original"]
+        original, keep = progress["original"], directory / "uncommitted"
+        with project_merge_lock(self.config.runtime_root, worktree.project):
+            # The Runner may have ended right after the merge, or a person merged the branch.
+            merged = next(
+                (
+                    commit for commit in (progress.get("candidate"), original)
+                    if commit and worktree.merged(commit)
+                ),
+                None,
+            )
+            if merged is None:
                 try:
-                    if run.get("merge_progress"):
-                        restore_branch(worktree, original)
-                    base = target_head(project)
-                    progress.pop("candidate", None)
-                    self.store.record_merge(card_id, run_id, progress=progress)
-                    rebase(worktree, run["base_head"], base)
-                    failures, _ = self._automatic_checks(
-                        card,
-                        worktree,
-                        role,
-                        {**run, "base_head": base},
-                        directory / "merge",
-                        after_rebase=True,
-                    )
-                    if failures:
-                        restore_branch(worktree, original)
-                        reason = "Post-rebase automatic checks failed"
-                        self.store.record_merge(
-                            card_id, run_id, error="\n".join([reason, *failures])
-                        )
-                        self._reject(card, worktree, [reason, *failures])
-                        return
-                    candidate = worktree.head()
-                    if target_head(project) != base:
-                        LOG.info(
-                            "Target branch advanced while checking %s; retrying merge on the next pass",
-                            card_id,
-                        )
-                        return
-                    self.store.record_merge(
-                        card_id, run_id, progress={**progress, "candidate": candidate}
-                    )
-                    result = git(
-                        project.repo,
-                        "merge",
-                        "--ff-only",
-                        "--no-autostash",
-                        candidate,
-                        check=False,
-                    )
-                    if (
-                        result.returncode
-                        and git(
-                            project.repo,
-                            "merge-base",
-                            "--is-ancestor",
-                            candidate,
-                            default_ref,
-                            check=False,
-                        ).returncode
-                        != 0
-                    ):
-                        raise MergeBlocked("Target repo refused the fast-forward merge")
-                except MergeBlocked as error:
-                    restore_branch(worktree, original)
-                    reason = str(error)
-                    self.store.record_merge(card_id, run_id, error=reason)
-                    self.store.block_review(card_id, run_id, reason=reason)
-                    self._index_card(card_id)
-                    self._cleanup(worktree)
-                    return
+                    merged = self._integrate(card, worktree, role, run, directory, progress)
+                except (InvalidTransition, _Interrupted):
+                    raise
                 except MergeConflict as error:
-                    reason = str(error)
-                    self.store.record_merge(card_id, run_id, error=reason)
-                    self._reject(card, worktree, [reason])
+                    self.store.record_merge(card_id, run_id, error=str(error))
+                    self._reject(card, worktree, [str(error)])
                     return
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    reason = str(error) if isinstance(error, MergeBlocked) else (
+                        f"合併時發生錯誤：{_run_error(error)}。成果仍在分支 {worktree.branch}；"
+                        "排除原因後解除封鎖，會直接重新驗收與合併。"
+                    )
+                    self._attempt(f"Could not restore {worktree.branch}", lambda: restore_branch(
+                        worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup
+                    ))
+                    self._block_merge(card, worktree, reason)
+                    return
+            if merged is None:
+                return
             self.store.finish_merge(
-                card_id, run_id, candidate, review_skipped=progress["review_skipped"]
+                card_id, run_id, merged, review_skipped=progress["review_skipped"]
             )
             self._index_card(card_id)
-            self._cleanup(worktree, candidate)
+            self._cleanup(worktree, merged)
+
+    def _integrate(
+        self,
+        card: Card,
+        worktree: Worktree,
+        role: dict[str, Any],
+        run: dict[str, Any],
+        directory: Path,
+        progress: dict[str, Any],
+    ) -> str | None:
+        """Merge the checked commit into the default branch and return what was merged.
+
+        Returns None if the card was rejected or has to try again on the next pass.
+        """
+        card_id, run_id = card["id"], run["run_id"]
+        project, original = worktree.project, progress["original"]
+        keep = directory / "uncommitted"
+        if run.get("merge_progress"):
+            restore_branch(worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup)
+        base = target_head(project)
+        progress.pop("candidate", None)
+        self.store.record_merge(card_id, run_id, progress=progress)
+        if not worktree.contains(base):
+            worktree.discard_generated()
+            rebase(worktree, worktree.own_base(run["base_head"]), base)
+            # The new base may need other dependencies.
+            failure = self._setup(worktree, directory / "merge")
+            failures = [failure] if failure else self._automatic_checks(
+                card,
+                worktree,
+                role,
+                {**run, "base_head": base},
+                directory / "merge",
+                after_rebase=True,
+            )[0]
+            if failures:
+                restore_branch(worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup)
+                reason = (
+                    f"整合最新的 {project.default_branch} 後，自動檢查沒有通過。下次執行開始時，"
+                    f"{project.default_branch} 會先合併進來，請在合併後的內容上修正。"
+                )
+                self.store.record_merge(card_id, run_id, error="\n".join([reason, *failures]))
+                self._reject(card, worktree, [reason, *failures])
+                return None
+        candidate = worktree.head()
+        if target_head(project) != base:
+            LOG.info(
+                "Target branch advanced while checking %s; retrying merge on the next pass",
+                card_id,
+            )
+            return None
+        self.store.record_merge(card_id, run_id, progress={**progress, "candidate": candidate})
+        fast_forward(worktree, candidate)
+        return candidate
