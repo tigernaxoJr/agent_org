@@ -323,5 +323,7 @@ def test_install_cli_endpoint_validates_provider_and_refreshes(tmp_path, monkeyp
     with pytest.raises(ActionError) as exc:
         actions.handle("/cli/install", {"provider": "unknown"})
     assert exc.value.status == 400
-    assert actions.handle("/cli/install", {"provider": "agy"}) == {"ok": True, "provider": "agy"}
+    assert actions.handle("/cli/install", {"provider": "agy"}) == {
+        "ok": True, "provider": "agy", "version": None,
+    }
     assert installed == ["agy"] and refreshed == [["agy"]]

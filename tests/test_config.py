@@ -59,21 +59,25 @@ def test_runtime_root_in_temp_is_rejected(tmp_path, child):
 
 
 def test_projects_load_placeholder_and_reject_duplicate(tmp_path):
-    sample = load_projects()
-    assert sample["example"].repo == (Path.cwd().parent / "example-test-repo").resolve()
-    assert sample["example"].default_branch == "main"
-    assert sample["example"].test == "uv run pytest"
-    assert sample["example"].lint == "uv run ruff check"
-    assert sample["example"].setup == "uv sync"
+    assert load_projects() == {}
 
     path = tmp_path / "projects.yaml"
     entry = {
         "id": "example",
         "repo": "./repo",
         "default_branch": "main",
-        "test": "test",
-        "lint": "lint",
+        "setup": "uv sync",
+        "test": "uv run pytest",
+        "lint": "uv run ruff check",
     }
+    path.write_text(yaml.safe_dump({"projects": [entry]}), encoding="utf-8")
+    loaded = load_projects(path)
+    assert loaded["example"].repo == (tmp_path / "repo").resolve()
+    assert loaded["example"].default_branch == "main"
+    assert loaded["example"].setup == "uv sync"
+    assert loaded["example"].test == "uv run pytest"
+    assert loaded["example"].lint == "uv run ruff check"
+
     path.write_text(yaml.safe_dump({"projects": [entry, entry]}), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate project"):
         load_projects(path)

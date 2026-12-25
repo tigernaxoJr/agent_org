@@ -32,7 +32,12 @@ function bucketCell(bucket, now) {
       "aria-valuenow": known ? Math.round(bucket.remaining * 100) : null,
       "aria-label": `${bucket.bucket} 剩餘 ${known ? pct(bucket.remaining) : "未知"}`,
     }, known ? h("span", { style: { width: `${Math.max(0, Math.min(1, bucket.remaining)) * 100}%` } }) : null),
-    h("div", { class: "bucket-note" }, bucket.resets_at != null ? [rel(bucket.resets_at, "重置時間："), "重置"] : "重置時間未知"),
+    bucket.resets_at != null
+      ? [
+          h("div", { class: "bucket-note" }, rel(bucket.resets_at, "重置時間："), "重置"),
+          h("div", { class: "bucket-note mono" }, clock(bucket.resets_at)),
+        ]
+      : h("div", { class: "bucket-note" }, "重置時間未知"),
     stale ? h("div", { class: "bucket-note is-stale" }, "數據過舊，", rel(bucket.observed_at, "觀察時間："), "觀察") : null,
   );
 }
@@ -300,8 +305,9 @@ function installControl(provider, installed) {
     error = null;
     draw();
     try {
-      await post("/cli/install", { provider });
-      toast(`${provider} CLI 已${installed ? "更新" : "安裝"}完成`);
+      const result = await post("/cli/install", { provider });
+      const ver = result?.version ? `（${result.version}）` : "";
+      toast(`${provider} CLI 已${installed ? "更新" : "安裝"}完成${ver}`);
       requestRefresh();
     } catch (failure) {
       error = failure;
@@ -326,8 +332,10 @@ function adapterSummary(adapters, provider, keep) {
   const headless = adapters.find((a) => a.capability === "run_headless");
   const any = version ?? headless ?? adapters[0];
   const installed = Boolean(any?.cli_version);
+  const checkedAt = any?.checked_at;
   return h("div", { class: "provider-meta" },
-    any ? h("span", { "data-tip": `manifest 驗證的版本：${any.verified_with ?? "未知"}` }, "CLI ", mono(any.cli_version ?? "未偵測到")) : null,
+    any ? h("span", { "data-tip": `manifest 驗證的版本：${any.verified_with ?? "未知"}` }, "目前版本 ", mono(any.cli_version ?? "未偵測到")) : null,
+    checkedAt != null ? h("span", { class: "provider-checked" }, "上次檢查 ", rel(checkedAt, "上次檢查／更新時間："), "（", clock(checkedAt), "）") : null,
     headless && headless.state !== "ok" ? tag("無法無頭執行", "bad") : null,
     keep(`install:${provider}:${installed}`, () => installControl(provider, installed)),
   );

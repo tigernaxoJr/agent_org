@@ -230,6 +230,13 @@ class SettingsStore:
             except sqlite3.IntegrityError as error:
                 raise FileExistsError("這個專案 ID 已被使用。") from error
 
+    def remove_project(self, project_id: str) -> bool:
+        if not self.path.is_file():
+            return False
+        with self._write() as db:
+            cursor = db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cursor.rowcount > 0
+
     # ---------- role routing overrides ----------
 
     def role_routing(self, role_id: str) -> dict[str, Any] | None:

@@ -114,16 +114,31 @@ export function relative(ts, now = Date.now() / 1000) {
   if (ts == null) return "—";
   const delta = ts - now;
   const abs = Math.abs(delta);
-  let text;
-  if (abs < 45) return delta < 0 ? "剛剛" : "即將";
-  if (abs < 3600) text = `${Math.round(abs / 60)} 分鐘`;
-  else if (abs < 86400) {
-    const totalMinutes = Math.round(abs / 60);
-    const hr = Math.floor(totalMinutes / 60);
+  if (delta >= 0) {
+    const totalSeconds = Math.ceil(abs);
+    if (totalSeconds <= 0) return "即將";
+    if (totalSeconds < 60) return `${totalSeconds} 秒後`;
+    if (totalSeconds < 3600) {
+      return `${Math.floor(totalSeconds / 60)} 分 ${String(totalSeconds % 60).padStart(2, "0")} 秒後`;
+    }
+    const totalMinutes = Math.ceil(abs / 60);
+    const d = Math.floor(totalMinutes / 1440);
+    const hr = Math.floor((totalMinutes % 1440) / 60);
     const m = totalMinutes % 60;
-    text = m && hr < 10 ? `${hr} 小時 ${m} 分` : `${hr} 小時`;
-  } else text = `${Math.round(abs / 86400)} 天`;
-  return delta < 0 ? `${text}前` : `${text}後`;
+    const parts = [];
+    if (d) parts.push(`${d} 天`);
+    if (hr) parts.push(`${hr} 小時`);
+    if (m) parts.push(`${m} 分`);
+    return `${parts.join(" ")}後`;
+  }
+  if (abs < 45) return "剛剛";
+  const totalMinutes = Math.round(abs / 60);
+  if (totalMinutes < 60) return `${totalMinutes} 分鐘前`;
+  const d = Math.floor(totalMinutes / 1440);
+  const hr = Math.floor((totalMinutes % 1440) / 60);
+  const m = totalMinutes % 60;
+  if (!d) return m ? `${hr} 小時 ${m} 分前` : `${hr} 小時前`;
+  return hr ? `${d} 天 ${hr} 小時前` : `${d} 天前`;
 }
 
 const clockFormat = new Intl.DateTimeFormat("zh-TW", {

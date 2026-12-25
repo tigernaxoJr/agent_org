@@ -1,4 +1,4 @@
-import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
+import { action, button, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { empty, h, icon } from "../lib/dom.js";
 import { publicText } from "../lib/public-text.js";
@@ -84,8 +84,9 @@ export function projectForm(onAdded) {
   return form;
 }
 
-export function projectList() {
+export function projectList(onRemoved) {
   const root = h("div", { class: "project-list" });
+  const keep = keeper();
   let json;
   return {
     root,
@@ -99,11 +100,26 @@ export function projectList() {
               h("strong", null, publicText(project.id)),
               h("span", { class: "muted small" }, publicText(project.repo_display), "，分支 ", mono(publicText(project.default_branch))),
               project.repo_exists === false ? tag("找不到目錄", "bad", "登記的儲存庫目錄不存在，派到這個專案的卡會失敗") : null,
-              project.auto_merge ? null : tag("不自動合併", "muted", "驗收通過後要自己合併分支")),
+              project.auto_merge ? null : tag("不自動合併", "muted", "驗收通過後要自己合併分支"),
+              keep(`delete:${project.id}`, () => action({
+                text: "刪除",
+                tone: "ghost",
+                confirm: {
+                  title: `刪除專案 ${project.id}？`,
+                  body: "只會移除登記紀錄，不會刪除儲存庫檔案。",
+                  okText: "刪除專案",
+                  tone: "bad",
+                },
+                run: () => post(`/projects/${encodeURIComponent(project.id)}/delete`),
+                success: () => {
+                  onRemoved?.(project.id);
+                  return `已刪除專案 ${project.id}`;
+                },
+              }))),
             h("dl", { class: "project-checks" }, [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
               .map(([label, command]) => h("div", null, h("dt", null, label), h("dd", null, command ? h("code", null, publicText(command)) : h("span", { class: "muted" }, "未設定"))))),
           )))
-        : empty("projects", "還沒有登記專案", "登記後，調度助理才能把工作派到這個儲存庫。"));
+        : empty("projects", "還沒有登記專案", "請從右側表單貼上 Git 網址或填寫本機路徑來登記第一個專案，登記後調度助理才能派工。"));
     },
   };
 }
@@ -113,7 +129,10 @@ export default {
   load: () => get("/projects"),
   mount(view) {
     let projects = [];
-    const list = projectList();
+    const list = projectList((removedId) => {
+      projects = projects.filter((item) => item.id !== removedId);
+      list.update(projects);
+    });
     const form = projectForm((project) => {
       projects = [...projects.filter((item) => item.id !== project.id), project];
       list.update(projects);

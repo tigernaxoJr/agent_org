@@ -32,6 +32,7 @@ from agent_org.api.projects import (
     pasted_path,
     public_project,
     register_project,
+    remove_project,
 )
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
@@ -81,6 +82,7 @@ _ACTIONS = {
     "login",
     "install_cli",
     "add_project",
+    "remove_project",
     "chat_send",
     "chat_stop",
     "chat_new",
@@ -391,6 +393,8 @@ class Actions:
                 return self.install_provider_cli(body.get("provider"))
             if parts == ["projects"]:
                 return self._add_project(body)
+            if len(parts) == 3 and parts[0] == "projects" and parts[2] == "delete":
+                return self._remove_project(parts[1], body)
             if parts[0] == "chat" and self.chat is not None:
                 return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")
@@ -436,6 +440,29 @@ class Actions:
             raise ActionError(409, "專案設定正在更新，請稍後再試。") from error
         except FileExistsError as error:
             raise ActionError(409, "這個專案 ID 已被使用。") from error
+        except (TypeError, ValueError) as error:
+            raise ActionError(400, str(error)) from error
+
+    def _remove_project(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._config_matches():
+            raise ActionError(409, "無法寫入專案設定。")
+        delete_workspace = body.get("delete_workspace", False)
+        if not isinstance(delete_workspace, bool):
+            raise ActionError(400, "delete_workspace 必須是布林值。")
+        try:
+            return remove_project(
+                self.root,
+                self.config_path,
+                self.store.path.parent,
+                project_id,
+                store=self.store,
+                who=self.who,
+                delete_workspace=delete_workspace,
+            )
+        except KeyError as error:
+            raise ActionError(404, str(error.args[0])) from error
+        except ProjectBusy as error:
+            raise ActionError(409, str(error)) from error
         except (TypeError, ValueError) as error:
             raise ActionError(400, str(error)) from error
 
@@ -718,13 +745,16 @@ class Actions:
         except ValueError as error:
             raise ActionError(400, str(error)) from error
         registry = self.registry or default_registry()
+        cli_version: str | None = None
         try:
             config = load_config(self.config_path)
-            ProviderRouter(self.root, config, registry, store=self.store).refresh([provider])
+            router = ProviderRouter(self.root, config, registry, store=self.store)
+            router.refresh([provider])
+            cli_version = router.enabled.get(provider, (None, frozenset()))[0]
         except Exception as error:  # noqa: BLE001 - install succeeded; probe can retry later
             LOG.warning("Could not refresh %s after CLI install: %s", provider, error)
         self._audit("install_cli", f"provider:{provider}")
-        return {"ok": True, "provider": provider}
+        return {"ok": True, "provider": provider, "version": cli_version}
 
     def login(
         self, provider: object, profile: object, *, mode: object = None,

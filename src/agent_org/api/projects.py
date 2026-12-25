@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from agent_org.board import Board
 from agent_org.config import PROJECT_ID, Project, load_effective_projects
 from agent_org.roles_admin import append_audit
 from agent_org.runner.worktree import git
@@ -38,8 +39,13 @@ def workspace_dir(runtime: Path) -> Path:
 
 
 def _clone_repo(url: str, destination: Path) -> Path:
-    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
-        raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案 ID 或改填本機路徑。")
+    if destination.exists():
+        if (destination / ".git").is_dir():
+            origin = git(destination, "remote", "get-url", "origin", check=False)
+            if origin.returncode == 0 and origin.stdout.strip() == url:
+                return destination.resolve()
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案 ID 或改填本機路徑。")
     destination.parent.mkdir(parents=True, exist_ok=True)
     existed = destination.exists()
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -218,3 +224,34 @@ def register_project(
     project = add_project(config_path, root, runtime, body)
     append_audit(runtime, who, "add_project", f"project:{project.id}")
     return public_project(project)
+
+
+def remove_project(
+    root: Path,
+    config_path: Path,
+    runtime: Path,
+    project_id: str,
+    *,
+    store: Board,
+    who: str,
+    delete_workspace: bool = False,
+) -> dict[str, Any]:
+    """Remove a project registered in settings.db and audit it as ``who``."""
+    if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
+        raise ValueError("專案 ID 格式不正確。")
+    entries = load_effective_projects(root, config_path)
+    project = entries.get(project_id)
+    if project is None:
+        raise KeyError("找不到這個專案。")
+    for run in store.active_runs():
+        card = store.get(run["card_id"])
+        if card is not None and card.get("project") == project_id:
+            raise ProjectBusy("這個專案目前有進行中的任務，請等任務完成後再刪除。")
+    if not SettingsStore.for_config(config_path).remove_project(project_id):
+        raise ProjectBusy("這個專案定義在 projects.yaml，請直接編輯該檔案移除。")
+    if delete_workspace:
+        managed = (workspace_dir(runtime) / project_id).resolve()
+        if project.repo.resolve() == managed and managed.is_dir():
+            shutil.rmtree(managed, ignore_errors=True)
+    append_audit(runtime, who, "remove_project", f"project:{project_id}")
+    return {"ok": True, "id": project_id}

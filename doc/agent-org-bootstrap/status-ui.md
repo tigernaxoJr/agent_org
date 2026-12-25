@@ -69,7 +69,8 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/onboarding` | `{steps:[{id,done}]}`，順序為 `login`、`project`、`chat`。登入須為職位允許的 provider，對話須完成至少一輪。 |
 | `GET /api/roles/models?refresh=1` | 各 CLI 可選的模型：`{<cli>:{source,supports_effort,models:[{model,label,efforts,default_effort}]}}`。`source` 為 `cli` 表示清單取自 CLI 的 `list_models`（伺服器快取 10 分鐘，取不到時快取 1 分鐘，`refresh=1` 重取），否則為 `catalog`，只含 `providers.yaml` 的等級模型與執行紀錄裡看過的模型。職位頁的模型與 effort 下拉選單用這份清單，另有「自訂」可輸入其他名稱。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
-| `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 要是本機 Git 工作目錄的絕對路徑，預設分支自動偵測。寫入本機 `settings.db`（不改寫 `projects.yaml`），回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
+| `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 可以是本機 Git 工作目錄的絕對路徑或 Git 網址（自動 clone 至工作區），預設分支自動偵測。寫入本機 `settings.db`（不改寫 `projects.yaml`），回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
+| `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案（不刪除本機儲存庫檔案）；若有進行中的任務或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
 | `GET /api/chat?after=N&limit=M` | `{busy,provider,earlier,messages}`。`limit` 只取最近 M 輪，`earlier` 表示還有更早的訊息沒有回傳。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。停止或失敗的那一輪保留已顯示的文字，回覆標 `partial:true`；失敗原因在使用者訊息的 `error`。由外部 agent 送出的訊息另含 `author`。未指定 `after` 時從頭回傳。 |
 | `POST /api/chat` | 接受 `{text,provider?}`，回傳 202 與 `{turn}`；已有一輪進行時回傳 409。省略 provider 時用職位路由。 |
 | `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。閒置約 5 秒送一行 SSE 註解，用來發現已關閉的連線。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |

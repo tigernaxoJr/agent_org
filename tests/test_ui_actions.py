@@ -241,6 +241,35 @@ def test_onboarding_and_project_registration(org, tmp_path):
         assert client.post("/projects", body)[0] == 409
         assert path.read_text(encoding="utf-8") == original
 
+        # Deleting a registered project removes it from settings.db without touching disk files.
+        assert client.post("/projects/missing/delete", {})[0] == 404
+        assert client.post("/projects/product/delete", {})[:2] == (200, {"ok": True, "id": "product"})
+        assert client.get("/projects") == (200, [])
+        assert not client.get("/onboarding")[1]["steps"][1]["done"]
+        assert target.is_dir()
+        assert any(
+            row["action"] == "remove_project" and row["target"] == "project:product"
+            for row in client.get("/audit")[1]
+        )
+
+
+def test_delete_project_rejects_active_run_and_yaml_only(org, card, tmp_path):
+    target = tmp_path / "product"
+    target.mkdir()
+    git(target, "init", "-b", "main")
+    git(target, "-c", "user.name=Tests", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "initial")
+    (org.root / "runner" / "projects.yaml").write_text(
+        f"projects:\n  - id: static-proj\n    repo: {target.as_posix()}\n    default_branch: main\n",
+        encoding="utf-8",
+    )
+    with running(org) as client:
+        assert client.post("/projects", {"id": "product", "repo": str(target)})[0] == 201
+        assert client.post("/projects/static-proj/delete", {})[0] == 409
+        org.store.create_card({**card, "id": "active-1", "project": "product"})
+        org.store.claim("active-1", lease_seconds=60, run_id="run-1", provider="codex", profile="default", model="m1")
+        assert client.post("/projects/product/delete", {})[0] == 409
+
 
 def test_chat_busy_resume_new_stop_and_sse(org, card):
     root = org.root
