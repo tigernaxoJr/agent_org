@@ -1,5 +1,6 @@
 // 外殼：導覽、徽章、當班名單、手機分頁列與主題。資料與各頁讀同一組 API。
 
+import { post } from "./api.js";
 import { attentionItems } from "./attention.js";
 import { cls, h, icon, swap } from "./dom.js";
 import { roughDuration } from "./format.js";
@@ -51,6 +52,20 @@ function themeButtons() {
   return THEMES.map(([value, text, name]) => h("button", {
     type: "button", class: "theme-btn", "data-value": value, "data-tip": text, "aria-label": text, onclick: () => setTheme(value),
   }, icon(name, 16)));
+}
+
+function logoutButton() {
+  return h("button", {
+    type: "button", class: "btn btn-ghost logout-btn",
+    onclick: async (event) => {
+      event.currentTarget.disabled = true;
+      try {
+        await post("/auth/logout");
+      } finally {
+        location.reload();
+      }
+    },
+  }, "登出");
 }
 
 function badge(items) {
@@ -106,10 +121,12 @@ export function createShell({ openPalette }) {
   const side = document.getElementById("roster");
   const sheetNav = h("div", { class: "nav-links" });
   const sheetRoster = h("section", { class: "roster", "aria-label": "當班" });
+  const authEnabled = document.querySelector('meta[name="org-auth"]')?.content === "1";
   const sheet = h("dialog", { class: "sheet", "aria-label": "更多" },
     h("div", { class: "sheet-head" }, "更多",
       h("button", { type: "button", class: "icon-btn", "aria-label": "關閉", onclick: () => sheet.close() }, icon("close", 18))),
     sheetNav, sheetRoster, h("div", { class: "theme", role: "group", "aria-label": "主題" }, themeButtons()),
+    authEnabled ? logoutButton() : null,
   );
   // 點背景或任何連結都會收起。
   sheet.addEventListener("click", (event) => {
@@ -117,6 +134,7 @@ export function createShell({ openPalette }) {
   });
   document.body.append(sheet);
   document.querySelector(".nav-foot .theme").append(...themeButtons());
+  if (authEnabled) document.querySelector(".nav-foot").append(logoutButton());
   setTheme(savedTheme());
 
   const jump = document.getElementById("jump");

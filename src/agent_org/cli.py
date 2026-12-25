@@ -45,6 +45,7 @@ from agent_org.runtime_admin import (
 )
 from agent_org.ui import UiServer
 from agent_org.ui import server as ui_server
+from agent_org.ui.auth import load_dotenv
 from agent_org.validation import validate_files
 
 LOG = logging.getLogger(__name__)
@@ -140,6 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     root = args.root.resolve()
+    load_dotenv(root / ".env")
     config_path = args.config or root / "runner" / "config.yaml"
     guards = ExitStack()
     try:

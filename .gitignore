@@ -10,3 +10,4 @@ __pycache__/
 /runner/settings.db-wal
 /runner/settings.db-shm
 /runner/settings.db-journal
+.env

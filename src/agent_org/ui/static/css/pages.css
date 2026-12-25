@@ -300,3 +300,36 @@ body[data-page="settings"] #view > * { max-width: 900px; }
   .routing-model legend { width: 100%; padding-top: 0; }
   .routing-model .field-hint { grid-column: 1; }
 }
+
+.login-page {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.login-card {
+  width: 100%;
+  max-width: 360px;
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lift);
+}
+
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: 14px;
+}
+
+.login-card h1 { font-size: 20px; margin: 0 0 18px; }
+.login-form { display: grid; gap: 14px; }
+.login-error { margin: 0; font-size: 13px; color: var(--bad-ink); }
+.login-submit { width: 100%; justify-content: center; }
+.logout-btn { margin-top: 8px; width: 100%; justify-content: center; }

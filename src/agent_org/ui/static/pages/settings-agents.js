@@ -6,8 +6,9 @@ import { h } from "../lib/dom.js";
 import { full, relative } from "../lib/format.js";
 
 function handover(token) {
+  const specUrl = new URL("api/v1/openapi.json", location.href).href;
   return `請透過 HTTP API 操作我的 Agent Org。
-先讀 ${location.origin}/api/v1/openapi.json 了解用法，每個請求都要帶這個標頭：
+先讀 ${specUrl} 了解用法，每個請求都要帶這個標頭：
 Authorization: Bearer ${token}`;
 }
 

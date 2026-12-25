@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>登入 · Agent Org</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <script type="module" src="login.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="login-brand">
+      <svg class="brand-mark" viewBox="0 0 22 22" aria-hidden="true"><rect x="1" y="2" width="5.5" height="18" rx="1.5"/><rect x="8.25" y="2" width="5.5" height="12" rx="1.5"/><rect x="15.5" y="2" width="5.5" height="7" rx="1.5"/></svg>
+      <span>Agent Org</span>
+    </div>
+    <h1>登入</h1>
+    <form id="login-form" class="login-form">
+      <div class="field">
+        <label class="field-label" for="username">帳號</label>
+        <input class="form-input" id="username" name="username" type="text" value="admin" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="password">密碼</label>
+        <input class="form-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      </div>
+      <p id="login-error" class="login-error" role="alert" hidden></p>
+      <button id="login-submit" type="submit" class="btn btn-primary login-submit">登入</button>
+    </form>
+  </main>
+</body>
+</html>

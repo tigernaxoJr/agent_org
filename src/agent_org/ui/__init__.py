@@ -19,9 +19,17 @@ from agent_org.api.http import LoopbackServer, _response
 from agent_org.board import Board
 from agent_org.dev import static_versions
 from agent_org.runner.chat import Chat
+from agent_org.ui.auth import AuthManager, WebConfig
 
 LOG = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
+_PUBLIC_STATIC = frozenset({
+    "login.html",
+    "login.js",
+    "favicon.svg",
+    "css/base.css",
+    "css/pages.css",
+})
 _TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -80,12 +88,16 @@ def server(
     runtime: RuntimeControl | None = None,
     closing: Event | None = None,
     dev: bool = False,
+    web_config: WebConfig | None = None,
 ) -> UiServer:
     """Serve the UI and the agent API.
 
     The page writes through POST /api/... with the per-process token from index.html.
     Everything under /api/v1 needs an access token issued by a person instead.
+    When ``ORG_ADMIN_PASSWORD`` is set, the web UI requires signing in first.
     """
+    web = web_config or WebConfig.from_env()
+    auth = AuthManager(web)
     token = secrets.token_urlsafe(32)
     generation = secrets.token_urlsafe(12)
     config_path = config_path or root / "runner" / "config.yaml"
@@ -97,25 +109,48 @@ def server(
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
         etag: str | None = None
+        extra_headers: tuple[tuple[str, str], ...] = ()
 
         def _origins(self) -> set[str]:
             port = cast(ThreadingHTTPServer, self.server).server_port
-            return {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
+            allowed = {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
+            if web.public_origin:
+                allowed.add(web.public_origin)
+            return allowed
 
         def _host_ok(self) -> bool:
             host = self.headers.get("Host", "").lower()
             port = cast(ThreadingHTTPServer, self.server).server_port
-            if host in {
+            allowed = {
                 "localhost",
                 "127.0.0.1",
                 f"localhost:{port}",
                 f"127.0.0.1:{port}",
-            }:
+            }
+            if web.public_host:
+                allowed.add(web.public_host)
+            if host in allowed:
                 return True
             self._json(403, {"error": "invalid host"})
             return False
 
+        def _is_https(self) -> bool:
+            proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+            return proto == "https" or web.secure_cookie_default
+
+        def _client_key(self) -> str:
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            return forwarded or str(self.client_address[0])
+
+        def _authenticated(self) -> bool:
+            return auth.is_authenticated(self.headers.get("Cookie"))
+
+        def _public_asset(self, request_path: str) -> bool:
+            name = request_path.lstrip("/") or "index.html"
+            return name in _PUBLIC_STATIC or name.startswith("fonts/")
+
         def do_POST(self) -> None:
+            self.extra_headers = ()
             url = urlsplit(self.path)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -143,16 +178,29 @@ def server(
             if origin not in self._origins() or site not in (None, "same-origin"):
                 self._json(403, {"error": "跨來源請求被拒絕。"})
                 return
-            supplied = self.headers.get("X-Org-Token", "")
-            if not hmac.compare_digest(supplied.encode(), token.encode()):
-                self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
-                return
             content_type = self.headers.get("Content-Type", "").split(";")[0].strip()
             if content_type != "application/json":
                 self._json(415, {"error": "需要 JSON 請求。"})
                 return
             if length != len(payload) or not url.path.startswith("/api/"):
                 self._json(400, {"error": "請求格式不正確。"})
+                return
+            if url.path.rstrip("/") == "/api/auth/login":
+                self._login(payload)
+                return
+            if not self._authenticated():
+                self._json(401, {"error": "請先登入。"})
+                return
+            supplied = self.headers.get("X-Org-Token", "")
+            if not hmac.compare_digest(supplied.encode(), token.encode()):
+                self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
+                return
+            if url.path.rstrip("/") == "/api/auth/logout":
+                auth.logout(self.headers.get("Cookie"))
+                self.extra_headers = (
+                    ("Set-Cookie", auth.cookie_header(None, secure=self._is_https())),
+                )
+                self._json(200, {"ok": True})
                 return
             try:
                 body: Any = json.loads(payload or b"{}")
@@ -172,14 +220,53 @@ def server(
                 status, value = 500, {"error": "寫入失敗，請查看 Agent Org 的終端機。"}
             self._json(status, value)
 
+        def _login(self, payload: bytes) -> None:
+            if not auth.enabled:
+                self._json(404, {"error": "沒有啟用帳號登入。"})
+                return
+            try:
+                body: Any = json.loads(payload or b"{}")
+            except ValueError:
+                self._json(400, {"error": "請求格式不正確。"})
+                return
+            if (
+                not isinstance(body, dict)
+                or not isinstance(body.get("username"), str)
+                or not isinstance(body.get("password"), str)
+            ):
+                self._json(400, {"error": "請輸入帳號與密碼。"})
+                return
+            session_id, limited = auth.login(
+                body["username"].strip(), body["password"], self._client_key()
+            )
+            if session_id is None:
+                if limited:
+                    self._json(429, {"error": "嘗試次數過多，請一分鐘後再試。"})
+                else:
+                    self._json(401, {"error": "帳號或密碼不正確。"})
+                return
+            self.extra_headers = (
+                ("Set-Cookie", auth.cookie_header(session_id, secure=self._is_https())),
+            )
+            self._json(200, {"ok": True})
+
         def do_GET(self) -> None:
+            self.extra_headers = ()
+            url = urlsplit(self.path)
+            if url.path == "/healthz":
+                self._json(200, {"ok": True})
+                return
             if not self._host_ok():
                 return
-            url = urlsplit(self.path)
             value: object
             if url.path in (PREFIX, f"{PREFIX}/", f"{PREFIX}/openapi.json"):
                 port = cast(ThreadingHTTPServer, self.server).server_port
-                self._json(200, openapi(f"http://127.0.0.1:{port}"))
+                origin = (
+                    f"{web.public_origin}{web.base_path}"
+                    if web.public_origin
+                    else f"http://127.0.0.1:{port}"
+                )
+                self._json(200, openapi(origin))
                 return
             if url.path.startswith(f"{PREFIX}/"):
                 self._agent("GET", url.path, url.query, b"")
@@ -189,6 +276,25 @@ def server(
                 None, "same-origin", "none",
             ):
                 self._json(403, {"error": "跨來源請求被拒絕。"})
+                return
+            if url.path == "/api" or url.path.startswith("/api/"):
+                if not self._authenticated():
+                    self._json(401, {"error": "請先登入。"})
+                    return
+            elif auth.enabled and not self._authenticated():
+                if url.path in ("/", "/index.html", "/login"):
+                    login_path = static_file(static, "/login.html")
+                    if login_path is None:
+                        self._send(404, b"Not found", "text/plain; charset=utf-8")
+                        return
+                    self._send(200, login_path.read_bytes(), _TYPES[".html"])
+                    return
+                if not self._public_asset(url.path):
+                    self._json(401, {"error": "請先登入。"})
+                    return
+            elif url.path == "/login":
+                self.extra_headers = (("Location", web.cookie_path),)
+                self._send(302, b"", "text/plain; charset=utf-8")
                 return
             self.etag = f'"{store.version()}"' if _BOARD_VIEW.fullmatch(url.path) else None
             if self.etag and self.headers.get("If-None-Match") == self.etag:
@@ -250,9 +356,11 @@ def server(
                 return
             data = path.read_bytes()
             if path.name == "index.html" and path.parent == static.resolve():
+                auth_meta = b'<meta name="org-auth" content="1">' if auth.enabled else b""
                 data = data.replace(
                     _TOKEN_META,
                     f'<meta name="org-token" content="{token}">'.encode()
+                    + auth_meta
                     + (_DEV_SCRIPT if dev else b""),
                 )
             self._send(200, data, _TYPES[path.suffix])
@@ -337,6 +445,8 @@ def server(
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy", _POLICY)
             self.send_header("X-Org-Generation", generation)
+            for name, value in self.extra_headers:
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
 

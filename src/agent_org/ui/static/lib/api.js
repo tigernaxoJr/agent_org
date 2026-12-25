@@ -66,6 +66,10 @@ export async function get(path) {
   } catch {
     // 非 JSON 回應交由下方狀態碼處理。
   }
+  if (response.status === 401) {
+    location.reload();
+    throw new ApiError(401, "請先登入");
+  }
   if (!response.ok) throw new ApiError(response.status, body?.error ?? `HTTP ${response.status}`);
   return body;
 }
@@ -89,6 +93,10 @@ export async function post(path, body = {}) {
     data = await response.json();
   } catch {
     // 非 JSON 回應交由下方狀態碼處理。
+  }
+  if (response.status === 401) {
+    location.reload();
+    throw new ApiError(401, "請先登入");
   }
   if (!response.ok) {
     const error = new ApiError(response.status, data?.error ?? `HTTP ${response.status}`);
