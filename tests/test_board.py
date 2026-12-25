@@ -223,22 +223,6 @@ def test_sqlite_settings_and_run_log(board, card):
     assert stored["model_tier"] == "medium"
 
 
-def test_board_migrates_effort_for_existing_runs(board, card):
-    run_id = board.claim(card["id"], lease_seconds=60)["run_id"]
-    turn, interactive_id = board.begin_chat("human:test", "hello")
-    with closing(sqlite3.connect(board.path)) as db, db:
-        db.execute("ALTER TABLE runs DROP COLUMN effort")
-        db.execute("ALTER TABLE interactive_runs DROP COLUMN effort")
-
-    migrated = Board(board.path)
-    assert migrated.runs_for_card(card["id"])[0]["effort"] is None
-    assert migrated.chat_turn("human:test", turn)["effort"] is None
-    migrated.record_run(run_id, RunLog(effort="low"))
-    migrated.chat_provider(interactive_id, "codex", profile="default", model="fixture", effort="high")
-    assert migrated.runs_for_card(card["id"])[0]["effort"] == "low"
-    assert migrated.chat_turn("human:test", turn)["effort"] == "high"
-
-
 def test_simultaneous_threads_claim_once(board, card):
     barrier = Barrier(8)
 
@@ -440,21 +424,12 @@ def test_spent_card_is_blocked_and_unblocking_gives_a_new_budget(board, card):
         assert board.get(card_id)["state"] == "blocked"
 
 
-def test_board_of_an_earlier_version_blocks_its_held_cards(tmp_path, card):
-    path = tmp_path / "old.db"
-    old = Board(path)
-    old.create_card(card)
-    _spend(old, card["id"], 100)
-    with closing(sqlite3.connect(path)) as db, db:
-        for index in ("cards_by_state", "runs_by_end", "finished_cards", "interactive_runs_by_end"):
-            db.execute(f"DROP INDEX {index}")
-        db.execute("ALTER TABLE cards DROP COLUMN budget_base")
-        db.execute("UPDATE cards SET dispatch_hold = 'card_token_budget'")
-    board = Board(path)
-    board.refresh_budget_holds(_limits())
-    assert board.get(card["id"])["state"] == "blocked"
-    board.unblock_by_human(card["id"])
-    assert board.claim(card["id"], lease_seconds=60, limits=_limits())["token_budget"] == 100
+def test_schema_includes_all_run_log_fields(board):
+    expected = set(RunLog.__dataclass_fields__)
+    with board._connect() as db:
+        for table in ("runs", "interactive_runs"):
+            columns = {row["name"] for row in db.execute(f"PRAGMA table_xinfo({table})")}
+            assert expected <= columns, f"{table} missing {sorted(expected - columns)}"
 
 
 def test_daily_limit_starts_again_at_local_midnight(board, card, monkeypatch):

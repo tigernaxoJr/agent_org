@@ -2,11 +2,20 @@ CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'in_review', 'done', 'blocked')),
     body TEXT NOT NULL,
+    title TEXT GENERATED ALWAYS AS (json_extract(body, '$.title')) VIRTUAL,
+    description TEXT GENERATED ALWAYS AS (json_extract(body, '$.description')) VIRTUAL,
+    acceptance TEXT GENERATED ALWAYS AS (json_extract(body, '$.acceptance')) VIRTUAL,
+    kind TEXT GENERATED ALWAYS AS (json_extract(body, '$.kind')) VIRTUAL,
     run_id TEXT,
     lease_expires_at REAL,
     waiting_capacity INTEGER NOT NULL DEFAULT 0 CHECK (waiting_capacity IN (0, 1)),
     capacity_reset_at REAL,
+    dispatch_hold TEXT,
+    -- Tokens used before a person last unblocked the card. They no longer count.
+    budget_base INTEGER NOT NULL DEFAULT 0,
     review_skipped INTEGER NOT NULL DEFAULT 0 CHECK (review_skipped IN (0, 1)),
+    -- Where the card's commits are. NULL means org/<id>, or that it never ran.
+    branch TEXT,
     CHECK ((run_id IS NOT NULL) = (state IN ('claimed', 'in_review'))),
     CHECK ((lease_expires_at IS NOT NULL) = (state = 'claimed')),
     CHECK (state = 'queued' OR waiting_capacity = 0),
@@ -30,6 +39,7 @@ CREATE TABLE IF NOT EXISTS runs (
     provider TEXT,
     profile TEXT,
     model TEXT,
+    effort TEXT,
     model_tier TEXT CHECK (model_tier IN ('high', 'medium', 'low')),
     cli_version TEXT,
     session_id TEXT,
@@ -39,14 +49,29 @@ CREATE TABLE IF NOT EXISTS runs (
     uncached_input_tokens INTEGER CHECK (uncached_input_tokens >= 0),
     output_tokens INTEGER CHECK (output_tokens >= 0),
     retrieval TEXT NOT NULL DEFAULT '[]',
+    submission TEXT,
+    base_head TEXT,
+    error_kind TEXT,
+    exploration_usage TEXT,
+    modification_usage TEXT,
+    explore_tokens TEXT,
+    modify_tokens TEXT,
+    first_edit_at REAL,
+    phase_split_method TEXT CHECK (phase_split_method IN ('exact', 'estimated', 'unavailable')),
+    read_only INTEGER NOT NULL DEFAULT 0,
     phase TEXT NOT NULL DEFAULT 'execute' CHECK (phase IN ('execute', 'review')),
     review_of TEXT REFERENCES runs(run_id),
     review_input TEXT,
-    review_result TEXT
+    review_result TEXT,
+    merge_progress TEXT,
+    merged_sha TEXT,
+    merge_error TEXT
 );
 
 CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, claimed_at);
 CREATE INDEX IF NOT EXISTS runs_by_end ON runs (recorded_at);
+CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor
+    ON runs (review_of) WHERE review_of IS NOT NULL AND recorded_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS transitions (
     id INTEGER PRIMARY KEY,
@@ -56,7 +81,8 @@ CREATE TABLE IF NOT EXISTS transitions (
     to_state TEXT NOT NULL,
     occurred_at REAL NOT NULL,
     reason TEXT,
-    lesson TEXT
+    lesson TEXT,
+    merged_sha TEXT
 );
 
 CREATE INDEX IF NOT EXISTS transitions_by_card ON transitions (card_id, id);
@@ -77,7 +103,30 @@ CREATE TABLE IF NOT EXISTS interactive_runs (
     started_at REAL NOT NULL,
     finished_at REAL,
     exit_code INTEGER,
-    skills TEXT NOT NULL DEFAULT '[]'
+    skills TEXT NOT NULL DEFAULT '[]',
+    role_version TEXT,
+    skill_commit_sha TEXT,
+    artifact_path TEXT,
+    profile TEXT,
+    model TEXT,
+    effort TEXT,
+    model_tier TEXT,
+    cli_version TEXT,
+    session_id TEXT,
+    resumed INTEGER,
+    forked INTEGER,
+    cached_input_tokens INTEGER,
+    uncached_input_tokens INTEGER,
+    output_tokens INTEGER,
+    retrieval TEXT NOT NULL DEFAULT '[]',
+    error_kind TEXT,
+    exploration_usage TEXT,
+    modification_usage TEXT,
+    read_only INTEGER,
+    explore_tokens TEXT,
+    modify_tokens TEXT,
+    first_edit_at REAL,
+    phase_split_method TEXT
 );
 
 CREATE INDEX IF NOT EXISTS interactive_runs_by_end ON interactive_runs (finished_at);
@@ -92,7 +141,11 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     reply_to INTEGER UNIQUE REFERENCES chat_messages(turn),
     status TEXT CHECK (status IN ('running', 'ok', 'stopped', 'error')),
     stop_requested INTEGER NOT NULL DEFAULT 0,
-    session_key TEXT
+    session_key TEXT,
+    -- Who sent the message when it was not the person: the name of an API token.
+    author TEXT,
+    -- Explains to the person why a turn failed.
+    error TEXT
 );
 
 CREATE INDEX IF NOT EXISTS chat_by_lane ON chat_messages (lane, turn);

@@ -101,75 +101,6 @@ class Board:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
-        with self._write() as db:
-            self._ensure_columns(
-                db,
-                "cards",
-                {
-                    field: f"TEXT GENERATED ALWAYS AS (json_extract(body, '$.{field}')) VIRTUAL"
-                    for field in ("title", "description", "acceptance", "kind")
-                }
-                | {
-                    "dispatch_hold": "TEXT",
-                    # Tokens used before a person last unblocked the card. They no longer count.
-                    "budget_base": "INTEGER NOT NULL DEFAULT 0",
-                    "review_skipped": "INTEGER NOT NULL DEFAULT 0 CHECK (review_skipped IN (0, 1))",
-                    # Where the card's commits are. NULL means org/<id>, or that it never ran.
-                    "branch": "TEXT",
-                },
-            )
-            self._ensure_columns(
-                db,
-                "runs",
-                {
-                    "submission": "TEXT",
-                    "effort": "TEXT",
-                    "base_head": "TEXT",
-                    "error_kind": "TEXT",
-                    "exploration_usage": "TEXT",
-                    "modification_usage": "TEXT",
-                    "explore_tokens": "TEXT",
-                    "modify_tokens": "TEXT",
-                    "first_edit_at": "REAL",
-                    "phase_split_method": "TEXT CHECK (phase_split_method IN ('exact', 'estimated', 'unavailable'))",
-                    "read_only": "INTEGER NOT NULL DEFAULT 0",
-                    "phase": "TEXT NOT NULL DEFAULT 'execute' CHECK (phase IN ('execute', 'review'))",
-                    "review_of": "TEXT REFERENCES runs(run_id)",
-                    "review_input": "TEXT",
-                    "review_result": "TEXT",
-                    "merge_progress": "TEXT",
-                    "merged_sha": "TEXT",
-                    "merge_error": "TEXT",
-                },
-            )
-            self._ensure_columns(
-                db,
-                "board_settings",
-                {"review_enabled": "INTEGER CHECK (review_enabled IN (0, 1))"},
-            )
-            # Who sent the message when it was not the person: the name of an API token.
-            # error explains to the person why a turn failed.
-            self._ensure_columns(db, "chat_messages", {"author": "TEXT", "error": "TEXT"})
-            db.execute(
-                """CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor
-                   ON runs (review_of) WHERE review_of IS NOT NULL AND recorded_at IS NULL"""
-            )
-            self._ensure_columns(db, "interactive_runs", {
-                field: "TEXT NOT NULL DEFAULT '[]'" if field == "retrieval" else "INTEGER" if field in {
-                    "exit_code", "resumed", "forked", "read_only",
-                    "cached_input_tokens", "uncached_input_tokens", "output_tokens",
-                } else "REAL" if field == "first_edit_at" else "TEXT"
-                for field in RunLog.__dataclass_fields__
-            })
-
-    @staticmethod
-    def _ensure_columns(
-        db: sqlite3.Connection, table: str, definitions: dict[str, str]
-    ) -> None:
-        columns = {row["name"] for row in db.execute(f"PRAGMA table_xinfo({table})")}
-        for name, definition in definitions.items():
-            if name not in columns:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
     @classmethod
     def from_config(cls, config: RunnerConfig) -> Self:
@@ -1462,7 +1393,6 @@ class Board:
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "in_review", run_id, now)
-            self._ensure_columns(db, "transitions", {"merged_sha": "TEXT"})
             db.execute("UPDATE cards SET review_skipped = ? WHERE id = ?", (review_skipped, card_id))
             db.execute(
                 "UPDATE runs SET merged_sha = ?, merge_progress = NULL, merge_error = NULL"
@@ -1486,9 +1416,6 @@ class Board:
                     raise PermissionError("Run belongs to another role")
                 table = "runs"
             else:
-                self._ensure_columns(
-                    db, "interactive_runs", {"retrieval": "TEXT NOT NULL DEFAULT '[]'"}
-                )
                 table = "interactive_runs"
             row = db.execute(
                 f"SELECT retrieval FROM {table} WHERE run_id = ? AND role_id = ? AND "
