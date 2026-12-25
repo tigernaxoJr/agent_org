@@ -22,20 +22,82 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+      initContainers:
+        - name: install-clis
+          image: ghcr.io/astral-sh/uv:python3.12-bookworm
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              mkdir -p /home/org/.local/bin /home/org/.local/node /home/org/.local/npm
+              if [ ! -x /home/org/.local/node/bin/node ]; then
+                echo "Installing Node.js 22 LTS into /home/org/.local/node..."
+                curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz \
+                  | tar -xJ -C /home/org/.local/node --strip-components=1
+              fi
+              export PATH="/home/org/.local/bin:/home/org/.local/npm/bin:/home/org/.local/node/bin:$PATH"
+              export npm_config_prefix="/home/org/.local/npm"
+              if ! command -v codex >/dev/null 2>&1; then
+                echo "Installing @openai/codex..."
+                npm install -g @openai/codex
+              fi
+              if ! command -v claude >/dev/null 2>&1; then
+                echo "Installing @anthropic-ai/claude-code..."
+                npm install -g @anthropic-ai/claude-code
+              fi
+              if ! command -v agy >/dev/null 2>&1; then
+                echo "Installing Antigravity CLI (agy)..."
+                curl -fsSL https://antigravity.google/cli/install.sh | bash
+              fi
+              echo "CLIs ready: $(codex --version || true) | $(claude --version || true) | $(agy --version || true)"
+          env:
+            - name: USER
+              value: org
+            - name: HOME
+              value: /home/org
+          volumeMounts:
+            - name: home
+              mountPath: /home/org
       containers:
         - name: agent-org
-          # Replace with your registry image (e.g. ghcr.io/<you>/agent-org:latest)
-          # or import the locally built image into k3s with `k3s ctr images import`.
-          image: agent-org:latest
+          # Uses official uv + Python 3.12 Debian bookworm (includes git & curl)
+          # with app source synced into /app on the PVC — no Docker daemon required.
+          image: ghcr.io/astral-sh/uv:python3.12-bookworm
           imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              export PATH="/home/org/.local/bin:/home/org/.local/npm/bin:/home/org/.local/node/bin:/app/.venv/bin:$PATH"
+              export npm_config_prefix="/home/org/.local/npm"
+              while [ ! -f /app/pyproject.toml ]; do
+                echo "Waiting for /app source sync..."
+                sleep 2
+              done
+              uv sync --frozen --no-dev
+              exec /app/.venv/bin/org start --root /app --host 0.0.0.0 --port 8766 --no-browser
           ports:
             - name: http
               containerPort: 8766
           env:
+            - name: USER
+              value: org
+            - name: HOME
+              value: /home/org
+            - name: UV_CACHE_DIR
+              value: /home/org/.cache/uv
+            - name: UV_LINK_MODE
+              value: copy
             - name: ORG_DATA_DIR
               value: /data
+            - name: ORG_WORKSPACE_DIR
+              value: /workspace
             - name: ORG_PUBLIC_ORIGIN
-              value: https://tigernaxo.com
+              value: https://home.tigernaxo.com
             - name: ORG_BASE_PATH
               value: /ai
             - name: TZ
@@ -47,17 +109,21 @@ spec:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 3
-            periodSeconds: 10
+            initialDelaySeconds: 5
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 10
+            initialDelaySeconds: 15
             periodSeconds: 30
           volumeMounts:
             - name: data
+              mountPath: /app
+              subPath: app
+            - name: data
               mountPath: /data
+              subPath: data
             - name: home
               mountPath: /home/org
             - name: workspace

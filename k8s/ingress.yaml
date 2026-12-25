@@ -1,4 +1,4 @@
-# Traefik (k3s default) middlewares for serving Agent Org under https://tigernaxo.com/ai/
+# Traefik (k3s default) middlewares for serving Agent Org under https://home.tigernaxo.com/ai/
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
@@ -6,8 +6,8 @@ metadata:
   namespace: agent-org
 spec:
   redirectRegex:
-    regex: ^https?://([^/]+)/ai$
-    replacement: https://${1}/ai/
+    regex: ^(https?://[^/]+/ai)(\?.*)?$
+    replacement: ${1}/${2}
     permanent: true
 ---
 apiVersion: traefik.io/v1alpha1
@@ -26,17 +26,16 @@ metadata:
   name: agent-org
   namespace: agent-org
   annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-dns
     traefik.ingress.kubernetes.io/router.middlewares: agent-org-redirect-slash@kubernetescrd,agent-org-strip-prefix@kubernetescrd
-    # If you use cert-manager, uncomment and match your ClusterIssuer name:
-    # cert-manager.io/cluster-issuer: letsencrypt-prod
 spec:
   ingressClassName: traefik
   tls:
     - hosts:
-        - tigernaxo.com
-      secretName: tigernaxo-com-tls
+        - home.tigernaxo.com
+      secretName: home-tigernaxo-com-tls
   rules:
-    - host: tigernaxo.com
+    - host: home.tigernaxo.com
       http:
         paths:
           - path: /ai
@@ -45,4 +44,4 @@ spec:
               service:
                 name: agent-org
                 port:
-                  number: 8766
+                  name: http

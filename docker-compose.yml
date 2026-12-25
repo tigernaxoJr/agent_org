@@ -14,6 +14,7 @@ services:
         required: false
     environment:
       ORG_DATA_DIR: /data
+      ORG_WORKSPACE_DIR: /workspace
       TZ: Asia/Taipei
     volumes:
       # Persistent settings.db, approved roles/, and runtime directories (board.db, state.db, worktrees, logs).

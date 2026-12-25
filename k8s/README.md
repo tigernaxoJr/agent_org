@@ -1,49 +1,41 @@
-# k3s 部署（`https://tigernaxo.com/ai/`）
+# k3s 部署（`https://home.tigernaxo.com/ai/`）
 
-## 1. 準備 `.env`（本機不進 Git）
-
-```bash
-cp .env.example .env
-# 編輯 .env，設定 ORG_ADMIN_USER（預設 admin）與強密碼 ORG_ADMIN_PASSWORD
-```
-
-## 2. 建置映像並推到 registry（或在 k3s 節點上建置 / import）
-
-> 若要在 Pod 內使用 `codex` / `claude` / `agy`，請先在 `Dockerfile` 補上對應 CLI 安裝步驟。
-
-```bash
-docker build -t agent-org:latest .
-# 方式 A：推送到自己的 registry 後更新 k8s/deployment.yaml 的 image
-# 方式 B：直接匯入 k3s 節點（透過 SSH）
-docker save agent-org:latest | ssh <k3s-host> sudo k3s ctr images import -
-```
-
-## 3. 建立 namespace 與 Secret（從 `.env` 匯入密碼）
+## 1. 建立 Namespace 與 Secret（設定 `admin` 密碼）
 
 ```bash
 kubectl apply -f k8s/namespace.yaml
 kubectl -n agent-org create secret generic agent-org-secret \
-  --from-env-file=.env \
+  --from-literal=ORG_ADMIN_USER=admin \
+  --from-literal=ORG_ADMIN_PASSWORD='<你的強密碼>' \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-## 4. 部署
-
-確認 `k8s/ingress.yaml` 的 TLS `secretName`（或 cert-manager ClusterIssuer）符合你的叢集設定後：
+## 2. 部署資源（使用官方 `uv` 映像，免 Docker daemon）
 
 ```bash
 kubectl apply -k k8s/
-kubectl -n agent-org rollout status deploy/agent-org
 ```
 
-## 5. 登入 AI CLI 與放入專案
+Ingress 已整合 k3s 預設的 Traefik（`/ai` → `/ai/` 轉址與去前綴）以及 `cert-manager` 的 `letsencrypt-dns` 自動 TLS。
+
+## 3. 同步原始碼到 `/app`
+
+等 Pod 進入 `Running` 後，將專案檔打包傳進 `/app`（啟動腳本會自動執行 `uv sync --frozen --no-dev` 並啟動 `org start`）：
 
 ```bash
-# 登入 CLI（憑證保存在 agent-org-home PVC）
-kubectl -n agent-org exec -it deploy/agent-org -- org login claude
-
-# 把目標專案 clone 到 /workspace（保存在 agent-org-workspace PVC），之後在網頁登記為 /workspace/<repo>
-kubectl -n agent-org exec -it deploy/agent-org -- git clone <repo-url> /workspace/<repo>
+# 更新程式後重新同步並重啟
+tar --exclude='__pycache__' --exclude='runner/settings.db*' -czf /tmp/app.tar.gz \
+  pyproject.toml uv.lock src schemas org-skills roles runner
+POD=$(kubectl -n agent-org get pod -l app=agent-org -o jsonpath='{.items[0].metadata.name}')
+kubectl -n agent-org cp /tmp/app.tar.gz "$POD:/tmp/app.tar.gz"
+kubectl -n agent-org exec "$POD" -- sh -c "tar -xzf /tmp/app.tar.gz -C /app && rm -f /tmp/app.tar.gz"
+kubectl -n agent-org rollout restart deploy/agent-org
 ```
 
-開啟 `https://tigernaxo.com/ai/`，使用 `.env` 設定的 `admin` 與密碼登入即可。
+## 4. 在網頁 UI 完成 CLI 登入與專案登記
+
+`initContainer`（`install-clis`）會在首次啟動時自動把 Node.js 22、`codex` 與 `claude` 安裝到持久化的 `/home/org/.local`（後續重啟直接略過）。
+
+開啟 `https://home.tigernaxo.com/ai/`，使用 `admin` 與 Secret 設定的密碼登入後，即可全部從網頁操作：
+- **登入 CLI**：到「帳號與額度」頁（或首次使用引導）按「登入」，網頁會直接顯示官方驗證連結與裝置驗證碼（必要時可貼回授權碼送出）。
+- **加入專案**：到「專案」頁直接貼上 Git 儲存庫網址（例如 `https://github.com/owner/repo.git`），系統會自動 `git clone` 到 `/workspace/<id>` 並偵測分支與指令。
