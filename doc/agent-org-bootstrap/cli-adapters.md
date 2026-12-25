@@ -65,8 +65,8 @@ capabilities:
 
 1. Runner 啟動時與定期、對話送出時（60 秒內的結果沿用），執行各 CLI 的版本指令，與 manifest 的 `verified_with` 比對。各 CLI 同時探測，結果寫進 runtime 的 `adapter_status`。
 2. 版本不同時不呼叫模型，只核對 `--help`：
-   - **主版號相同，用到的旗標都還在**：照常使用，標示「版本已變更」，並由人跑契約測試後更新 manifest 的 `verified_with`。
-   - **某個能力的旗標不見**：只停用該能力，依上表降級。
+   - **主版號相同，用到的旗標都還在**：照常使用且狀態為正常（`ok`），不顯示版本變更警告。
+   - **某個能力的旗標不見**：只停用該能力，依上表降級並標示警告。
    - **主版號不同，或每次執行都要用的旗標不見**：該 provider 停用，路由改派其他 provider。對話沒有可用服務時，會說明是哪個版本的問題與處理方式。
 3. 執行中解析失敗（例如輸出少了某個欄位）也記進 `adapter_status`，視同該能力失效。
 
@@ -127,3 +127,17 @@ capabilities:
 沙盒、工具限制、MCP 的細節與 Runner 建議：[提案 04](../../proposal/04-cli-sandbox-mcp/cli-sandbox-mcp.md)。
 
 實驗數據：[提案 01 附錄 A](../../proposal/01-roles-sessions-context/roles-sessions-context.md)、[提案 02 附錄 A](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)。
+
+## ACP 實測對照
+
+2026-12-26，Windows，ACP v1。Codex CLI 0.180.0 搭配 codex-acp 2.17.0，Claude Code 2.1.358 搭配 claude-agent-acp 0.118.1，Antigravity 1.6.4 使用原生 ACP。這是接入方式的實驗，詳細結果見[提案 10 實測紀錄](../../proposal/10-cli-compatibility/acp-live-results.md)。
+
+| 能力 | Codex | Claude Code | Antigravity |
+|---|---|---|---|
+| 低成本模型與 prompt | `gpt-6.1-terra`、`reasoning_effort=low`（實測） | `haiku`、`effort=low`（實測） | CLI 模型 `gemini-4-neon-low` 對應 ACP 的 `model=gemini-4-neon` 與 `thought_level=low`，可在建會話後設定（實測） |
+| 模型預覽 | 宣告 `sessionCapabilities.options`，`session/options` 回傳可選的 Terra（實測） | 同方式回傳可選的 Haiku（實測） | 未宣告 `options`，模型選項由建會話後回傳（實測）。現有 CLI 查詢可先提供模型清單 |
+| 額度 | ACP `quota/status` 在建會話前有資料。官方 App Server 的 `account/rateLimits/read` 也能在推論前取值（實測） | ACP `quota/status` 在建會話前回空清單，建會話後即有使用比例與重置時間，早於第一個 prompt（實測） | ACP 交握未宣告 `quota`。現有 `agy usage --json` 可取得結構化額度（實測） |
+| 串流與單輪用量 | 三家均回傳助手文字事件，且 ACP v1 的 `session/prompt` 結束回應有 `usage`，含輸入、輸出、cache read 與 cache write 欄位（實測）。 | 同左 | 同左 |
+| 工作區與 MCP | 跨行程續接可從新 cwd 讀檔，並實際呼叫新掛載的看板工具。測試中的工作區外寫入與唯讀寫入均被權限拒絕（實測） | 跨行程續接可從新 cwd 讀檔與讀新看板。工作區外檔案寫入遇到權限詢問，由 client 拒絕。Plan 模式下模型未發出寫入工具呼叫（實測） | 跨行程續接可從新 cwd 讀檔與讀新看板。`accept-edits` 實際寫到 cwd 外的測試檔。Plan 模式下模型未發出寫入工具呼叫（實測） |
+| 設定目錄與登入 | 現有 CLI 的空白 profile 回報未登入（實測） | 同左 | 指定空白 profile 後仍回報已登入。設定目錄隔離不能作為帳號隔離依據（實測） |
+| 錯誤碼 | 設定不存在的模型回 `-32602`，續接不存在的 session 回 `-32002`（實測） | 同左 | 不存在的模型回 `-32602`，`session/resume` 指定不存在的 session 回通用錯誤 `-32603`（實測） |

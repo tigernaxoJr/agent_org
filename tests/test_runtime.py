@@ -250,10 +250,11 @@ def test_profile_login_version_downgrade_and_capacity_routing(
     adapter.installed = "codex-cli 1.3.0"
     router.refresh()
     assert router.enabled["codex"][1] == adapter.capabilities and not router.problems
-    assert report()["version"] == "changed" and report()["resume"] == "ok"
+    assert report()["version"] == "ok" and report()["resume"] == "ok"
     adapter.missing = {Capability.RUN_HEADLESS}
     router.refresh()
     assert Capability.RUN_HEADLESS not in router.enabled["codex"][1]
+    assert report()["version"] == "changed"
     assert "1.3.0" in router.unavailable(["codex"]) and "少了" in router.unavailable(["codex"])
     adapter.missing = set()
     adapter.installed = "codex-cli 2.0.0"

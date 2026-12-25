@@ -343,10 +343,19 @@ class ProviderRouter:
             item.value: "ok" if item in capabilities else "unknown"
             for item in adapter.capabilities
         }
+        major_mismatch = bool(
+            version is not None
+            and verified is not None
+            and version.partition(".")[0] != verified.partition(".")[0]
+        )
         states["version"] = (
             "unknown"
             if version is None
-            else ("changed" if verified and version != verified else "ok")
+            else (
+                "changed"
+                if major_mismatch or (verified and version != verified and capabilities < adapter.capabilities)
+                else "ok"
+            )
         )
         accounts = self.state.accounts(provider) if version is not None else []
         if version is not None and all(account["profile"] != "default" for account in accounts):

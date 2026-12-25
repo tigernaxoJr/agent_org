@@ -3,6 +3,7 @@
 import getpass
 import json
 import logging
+import os
 import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack
@@ -85,7 +86,11 @@ class Chat:
         self.root = root
         self.config_path = config_path
         self.registry = registry
-        self.lane = f"human:{getpass.getuser()}"
+        try:
+            user = getpass.getuser()
+        except (KeyError, OSError):
+            user = os.environ.get("ORG_ADMIN_USER") or "user"
+        self.lane = f"human:{user}"
         self.lock_id = sha256(self.lane.encode()).hexdigest()
         username = re.sub(r"[^a-zA-Z0-9_-]", "_", getpass.getuser())[:64]
         self.workdir = store.path.parent / "runs" / f"human-{username}"
