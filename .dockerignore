@@ -1,0 +1,12 @@
+.git
+.venv
+.uv-cache
+.uv-python
+.mypy_cache
+.pytest_cache
+.ruff_cache
+__pycache__
+dist
+proposal
+tests
+runner/settings.db*
