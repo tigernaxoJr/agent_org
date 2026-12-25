@@ -24,9 +24,10 @@ export function projectForm(onAdded) {
       field("lint", "靜態檢查", { spellcheck: "false", placeholder: "例如 uv run ruff check" })),
   );
   const fields = h("fieldset", { class: "form-fields" },
-    field("repo", "本機 Git 儲存庫的完整路徑", {
-      required: true, "aria-describedby": "repo-hint", autocomplete: "off", spellcheck: "false", placeholder: "C:\\work\\my-project",
-    }, "Git 工作目錄的根資料夾。預設分支會自動偵測。", "repo-hint"),
+    field("repo", "Git 儲存庫（網址或本機路徑）", {
+      required: true, "aria-describedby": "repo-hint", autocomplete: "off", spellcheck: "false",
+      placeholder: "https://github.com/owner/repo.git 或 /workspace/my-project",
+    }, "貼上 Git 網址會自動 clone 到工作區，也可以填本機工作目錄的絕對路徑。預設分支會自動偵測。", "repo-hint"),
     field("id", "專案 ID", {
       required: true, maxlength: 64, pattern: "[a-z0-9][a-z0-9\\-]{0,63}", placeholder: "my-project",
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
@@ -40,6 +41,15 @@ export function projectForm(onAdded) {
     h("div", { class: "form-actions" }, submit),
   );
   const form = h("form", { class: "project-form", autocomplete: "off" }, fields);
+  const repoInput = form.elements.namedItem("repo");
+  const idInput = form.elements.namedItem("id");
+  repoInput?.addEventListener("blur", () => {
+    if (idInput.value.trim()) return;
+    const raw = repoInput.value.trim().replace(/^["']|["']$/g, "").replace(/[\\/]+$/, "");
+    const tail = raw.split(/[/:\\]/).pop()?.replace(/\.git$/i, "") ?? "";
+    const guessed = tail.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+    if (guessed && /^[a-z0-9]/.test(guessed)) idInput.value = guessed;
+  });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (fields.disabled) return;
@@ -50,7 +60,8 @@ export function projectForm(onAdded) {
       if (command) body[name] = command;
     }
     fields.disabled = true;
-    submit.lastChild.textContent = "登記中…";
+    const isUrl = /^(?:https?:\/\/|ssh:\/\/|git@)/i.test(body.repo);
+    submit.lastChild.textContent = isUrl ? "Clone 並登記中…" : "登記中…";
     error.replaceChildren();
     try {
       const project = await post("/projects", body);

@@ -1,0 +1,421 @@
+"""Interactive CLI login sessions relayed to the web UI for headless/container deployments.
+
+The server never handles passwords or stores OAuth tokens: it runs the provider's official
+login command with browser launch suppressed, streams the verification URL and device code
+to the authenticated web UI, and checks ``auth_status`` when the command exits.
+"""
+
+import logging
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock, Thread
+from time import monotonic
+from typing import Any
+from uuid import uuid4
+
+from agent_org.adapters.base import Adapter, Capability
+from agent_org.runner.providers import profile_directory
+from agent_org.state import RuntimeState
+
+LOG = logging.getLogger(__name__)
+LOGIN_TIMEOUT_SECONDS = 600.0
+INSTALL_TIMEOUT_SECONDS = 180.0
+_INSTALL_COMMANDS: dict[str, list[str]] = {
+    "codex": ["npm", "install", "-g", "@openai/codex"],
+    "claude": ["npm", "install", "-g", "@anthropic-ai/claude-code"],
+    "agy": ["/bin/sh", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
+}
+
+
+def install_cli(provider: str) -> str:
+    """Install or update a supported provider CLI using its official command."""
+    argv = _INSTALL_COMMANDS.get(provider)
+    if argv is None:
+        raise ValueError(f"不支援安裝 {provider} CLI。")
+    if os.name == "nt" and provider == "agy":
+        raise ValueError("Windows 請直接依照官方安裝說明安裝 agy CLI。")
+    env = dict(os.environ)
+    if os.name != "nt":
+        home = env.get("HOME", "")
+        if home:
+            local_bins = f"{home}/.local/bin:{home}/.local/npm/bin:{home}/.local/node/bin"
+            env["PATH"] = f"{local_bins}:{env.get('PATH', '')}"
+            env.setdefault("npm_config_prefix", f"{home}/.local/npm")
+    try:
+        result = subprocess.run(
+            argv,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=INSTALL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"安裝 {provider} CLI 逾時，請稍後再試。") from error
+    except OSError as error:
+        raise ValueError(f"無法執行安裝工具（{argv[0]}），請確認執行環境已安裝對應工具。") from error
+    output = clean_terminal_text((result.stdout or "") + "\n" + (result.stderr or ""))
+    if result.returncode != 0:
+        tail = output.splitlines()[-1] if output.splitlines() else f"exit {result.returncode}"
+        raise ValueError(f"安裝 {provider} CLI 失敗：{tail[:300]}")
+    return output
+_OUTPUT_LIMIT = 4000
+_ANSI = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+_URL = re.compile(r"https://[^\s\"'<>)\]]+")
+_DEVICE_CODE = re.compile(
+    r"(?:code|enter|代碼|驗證碼)[^\r\n:：]{0,24}[:：\s]+([A-Z0-9]{3,5}-[A-Z0-9]{3,5})\b"
+    r"|\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b",
+    re.IGNORECASE,
+)
+_PATH_REDACT = re.compile(
+    r"(?:(?<![\w/])/(?:home|Users|root|tmp|var|app|data)/[^\s\"'<>]+|[A-Z]:\\[^\s\"'<>]+)"
+)
+
+
+def clean_terminal_text(raw: str) -> str:
+    """Strip ANSI escape codes and collapse carriage-return spinner overwrites."""
+    text = _ANSI.sub("", raw).replace("\r\n", "\n")
+    lines = []
+    for line in text.split("\n"):
+        if "\r" in line:
+            parts = [part for part in line.split("\r") if part.strip()]
+            line = parts[-1] if parts else ""
+        lines.append(line)
+    cleaned = "\n".join(lines).strip()
+    return _PATH_REDACT.sub("[path]", cleaned)[- _OUTPUT_LIMIT :]
+
+
+def extract_urls(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _URL.findall(text):
+        url = match.rstrip(".,;:!?")
+        if url and url not in found:
+            found.append(url)
+    return found
+
+
+def extract_device_code(text: str) -> str | None:
+    for match in _DEVICE_CODE.finditer(text):
+        candidate = (match.group(1) or match.group(2) or "").upper()
+        if any(char.isdigit() for char in candidate) or match.group(1):
+            return candidate
+    return None
+
+
+def login_command(adapter: Adapter) -> list[str]:
+    manifest = getattr(adapter, "manifest", {})
+    capabilities = manifest.get("capabilities", {}) if isinstance(manifest, dict) else {}
+    spec = capabilities.get("login")
+    if isinstance(spec, dict):
+        cmd = spec.get("web_cmd") or spec.get("cmd")
+        if isinstance(cmd, list) and all(isinstance(part, str) for part in cmd) and cmd:
+            return list(cmd)
+    raise ValueError(f"{adapter.provider} 沒有可用的登入指令。")
+
+
+def _profile_env(adapter: Adapter, config_dir: Path | None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["NO_BROWSER"] = "1"
+    env["BROWSER"] = "true"
+    env["TERM"] = "dumb"
+    env["FORCE_COLOR"] = "0"
+    if config_dir is not None:
+        manifest = getattr(adapter, "manifest", {})
+        spec = manifest.get("capabilities", {}).get("config_dir") if isinstance(manifest, dict) else None
+        if isinstance(spec, dict) and isinstance(spec.get("env"), str):
+            env[spec["env"]] = str(config_dir)
+    return env
+
+
+@dataclass
+class _LoginSession:
+    id: str
+    provider: str
+    profile: str
+    runtime: Path
+    config_dir: Path | None
+    adapter: Adapter
+    started_at: float
+    status: str = "running"
+    chunks: list[str] = field(default_factory=list)
+    error: str | None = None
+    process: subprocess.Popen[bytes] | None = None
+    master_fd: int | None = None
+    lock: Lock = field(default_factory=Lock)
+
+    def append(self, text: str) -> None:
+        with self.lock:
+            self.chunks.append(text)
+            if sum(len(part) for part in self.chunks) > _OUTPUT_LIMIT * 4:
+                joined = "".join(self.chunks)[-_OUTPUT_LIMIT * 2 :]
+                self.chunks = [joined]
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            raw = "".join(self.chunks)
+            status = self.status
+            error = self.error
+        cleaned = clean_terminal_text(raw)
+        return {
+            "id": self.id,
+            "provider": self.provider,
+            "profile": self.profile,
+            "status": status,
+            "urls": extract_urls(cleaned),
+            "code": extract_device_code(cleaned),
+            "output": cleaned,
+            "error": error,
+        }
+
+    def send_input(self, text: str) -> None:
+        payload = (text.rstrip("\r\n") + "\n").encode("utf-8")
+        with self.lock:
+            if self.status != "running":
+                raise ValueError("這個登入流程已經結束。")
+            if self.master_fd is not None:
+                os.write(self.master_fd, payload)
+                return
+            if self.process is not None and self.process.stdin is not None:
+                self.process.stdin.write(payload)
+                self.process.stdin.flush()
+                return
+        raise ValueError("目前無法傳送輸入給這個登入流程。")
+
+    def terminate(self, *, reason: str | None = None) -> None:
+        with self.lock:
+            proc = self.process
+            if reason and self.status == "running":
+                self.status = "error"
+                self.error = reason
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if sys.platform != "win32":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                if sys.platform != "win32":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+
+
+class WebLoginManager:
+    """Manage background CLI login sessions for the web UI."""
+
+    def __init__(self, *, timeout_seconds: float = LOGIN_TIMEOUT_SECONDS) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._lock = Lock()
+        self._sessions: dict[str, _LoginSession] = {}
+
+    def start(
+        self,
+        runtime: Path,
+        adapter: Adapter,
+        profile: str,
+        *,
+        command: list[str] | None = None,
+    ) -> dict[str, Any]:
+        directory = profile_directory(runtime, adapter.provider, profile)
+        if directory is not None:
+            if Capability.CONFIG_DIR not in adapter.capabilities:
+                raise ValueError(f"{adapter.provider} 只能使用 default profile。")
+            directory.mkdir(parents=True, exist_ok=True)
+        argv = command or login_command(adapter)
+        env = _profile_env(adapter, directory)
+        session = _LoginSession(
+            id=uuid4().hex,
+            provider=adapter.provider,
+            profile=profile,
+            runtime=runtime,
+            config_dir=directory,
+            adapter=adapter,
+            started_at=monotonic(),
+        )
+        # Cancel any previous running login for the same provider/profile.
+        with self._lock:
+            previous = [
+                item
+                for item in self._sessions.values()
+                if (item.provider, item.profile) == (adapter.provider, profile)
+                and item.status == "running"
+            ]
+            self._sessions[session.id] = session
+            if len(self._sessions) > 32:
+                oldest = sorted(self._sessions.values(), key=lambda item: item.started_at)[:8]
+                for item in oldest:
+                    if item.id != session.id and item.status != "running":
+                        self._sessions.pop(item.id, None)
+        for item in previous:
+            item.terminate(reason="已開啟新的登入流程。")
+
+        try:
+            self._spawn(session, argv, env)
+        except OSError as error:
+            with session.lock:
+                session.status = "error"
+                session.error = f"找不到或無法啟動 {argv[0]}，請確認容器內已安裝該 CLI。"
+            LOG.warning("Could not start web login for %s: %s", adapter.provider, error)
+            return session.snapshot()
+
+        Thread(target=self._watch, args=(session,), name=f"org-login-{adapter.provider}", daemon=True).start()
+        return session.snapshot()
+
+    def status(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        return session.snapshot() if session is not None else None
+
+    def send_input(self, session_id: str, text: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.send_input(text)
+        return session.snapshot()
+
+    def cancel(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.terminate(reason="已取消登入。")
+        return session.snapshot()
+
+    def close(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.terminate(reason="伺服器關閉。")
+
+    @staticmethod
+    def _spawn(session: _LoginSession, argv: list[str], env: dict[str, str]) -> None:
+        if sys.platform != "win32":
+            import pty
+
+            master_fd, slave_fd = pty.openpty()
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    env=env,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            except BaseException:
+                os.close(master_fd)
+                os.close(slave_fd)
+                raise
+            os.close(slave_fd)
+            with session.lock:
+                session.process = proc
+                session.master_fd = master_fd
+            return
+
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            env=env,
+        )
+        with session.lock:
+            session.process = proc
+
+    def _watch(self, session: _LoginSession) -> None:
+        proc = session.process
+        assert proc is not None
+        deadline = session.started_at + self.timeout_seconds
+        try:
+            if session.master_fd is not None:
+                import select
+
+                fd = session.master_fd
+                while True:
+                    if monotonic() > deadline:
+                        session.terminate(reason="登入逾時，請重新再試。")
+                        break
+                    ready, _, _ = select.select([fd], [], [], 0.25)
+                    if ready:
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        session.append(chunk.decode("utf-8", errors="replace"))
+                    elif proc.poll() is not None:
+                        # Drain any remaining buffered bytes after exit.
+                        while select.select([fd], [], [], 0.05)[0]:
+                            try:
+                                chunk = os.read(fd, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            session.append(chunk.decode("utf-8", errors="replace"))
+                        break
+            elif proc.stdout is not None:
+                for chunk in iter(lambda: proc.stdout.read(1024) if proc.stdout else b"", b""):
+                    session.append(chunk.decode("utf-8", errors="replace"))
+                    if monotonic() > deadline:
+                        session.terminate(reason="登入逾時，請重新再試。")
+                        break
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            session.terminate(reason="登入逾時，請重新再試。")
+        finally:
+            with session.lock:
+                fd_to_close = session.master_fd
+                session.master_fd = None
+            if fd_to_close is not None:
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+
+        with session.lock:
+            if session.status != "running":
+                return
+        code = proc.returncode
+        auth_ok: bool | None = None
+        try:
+            auth_ok = session.adapter.auth_status(config_dir=session.config_dir)
+            RuntimeState(session.runtime).auth(
+                session.provider, session.profile, session.config_dir, auth_ok
+            )
+        except (OSError, ValueError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            LOG.warning("Could not check auth_status after web login: %s", error)
+        with session.lock:
+            if code == 0 and auth_ok is not False:
+                session.status = "ok"
+            else:
+                session.status = "error"
+                session.error = (
+                    "登入沒有完成，請確認已在瀏覽器完成授權後再試一次。"
+                    if code == 0
+                    else f"登入指令結束（退出碼 {code}）。"
+                )

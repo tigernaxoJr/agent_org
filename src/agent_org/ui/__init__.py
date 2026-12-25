@@ -103,7 +103,7 @@ def server(
     config_path = config_path or root / "runner" / "config.yaml"
     registry = registry or default_registry()
     chat = Chat(store, root, config_path, registry)
-    actions = Actions(store, root, config_path, launcher, chat, runtime)
+    actions = Actions(store, root, config_path, launcher, chat, runtime, registry=registry)
     agents = AgentApi(store, root, actions, chat, closing)
 
     class Handler(BaseHTTPRequestHandler):
@@ -324,6 +324,14 @@ def server(
                 except Exception:
                     LOG.exception("Request failed: GET %s", url.path)
                     self._json(500, {"error": "internal error"})
+                return
+            if url.path == "/api/login/status":
+                session_id = parse_qs(url.query, max_num_fields=4).get("id", [""])[0]
+                status_data = actions.login_status(session_id) if session_id else None
+                if status_data is None:
+                    self._json(404, {"error": "找不到這個登入流程。"})
+                else:
+                    self._json(200, status_data)
                 return
             if url.path in ("/api/settings", "/api/audit"):
                 try:

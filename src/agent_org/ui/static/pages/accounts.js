@@ -1,7 +1,7 @@
 // 帳號與額度：各 provider/profile 的登入狀態、額度桶、可用等級與 adapter 狀態。
 // 只顯示觀察值、來源與觀察時間；不顯示 email、組織名稱或憑證（API 本身也不提供）。
 
-import { button, commandLine, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
+import { button, commandLine, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { AUTH_LABEL, BUCKET_LABEL, CAPABILITY_LABEL, clock, label, pct, shortId, TIER_LABEL, TIER_STATE_LABEL } from "../lib/format.js";
@@ -37,19 +37,158 @@ function bucketCell(bucket, now) {
   );
 }
 
-// 登入一律交給 CLI 的官方流程：UI 只請 Runner 開新的終端機視窗，或給出要執行的指令。
+// 登入一律交給 CLI 的官方流程：本機開新終端機視窗，容器／遠端則由網頁中繼驗證連結與裝置碼。
 export function loginControl(provider, profile, authStatus, providerLabel = "") {
   const root = h("div", { class: "login" });
   let busy = false;
+  let sending = false;
   let result = null;
+  let session = null;
+  let lastSessionJson = "";
   let error = null;
+  let timer = null;
+
+  // 持久保留輸入框與送出表單，輪詢更新輸出時不會清空文字或搶走焦點。
+  const codeInput = h("input", {
+    class: "form-input mono", type: "text", autocomplete: "off", spellcheck: "false",
+    "data-key": `login-input:${provider}/${profile}`,
+    placeholder: "若驗證頁要求貼回授權碼或網址，貼在這裡送出",
+  });
+  const sendBtn = button("送出", { tone: "quiet" });
+  sendBtn.type = "submit";
+  const inputForm = h("form", {
+    class: "login-input-row",
+    onsubmit: (event) => {
+      event.preventDefault();
+      sendCode();
+    },
+  }, codeInput, sendBtn);
+
+  const webNote = h("div", { class: "login-note" });
+  const webLinks = h("div", { class: "login-links" });
+  const webCode = h("div", { class: "login-code" });
+  const webOutput = h("pre", { class: "login-output mono" });
+  const webDismiss = h("button", { type: "button", class: "login-dismiss", onclick: () => cancel() }, icon("close", 14));
+  const webBox = h("div", { class: "login-result login-web" }, webNote, webLinks, webCode, webOutput, inputForm, webDismiss);
+  let lastUrlsJson = "";
+  let lastCode = null;
+
+  const stopPolling = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  function syncWebBox() {
+    if (!session) return;
+    if (session.status === "ok") {
+      webNote.className = "login-note";
+      webNote.textContent = "已完成官方驗證並更新登入狀態。";
+    } else if (session.status === "error") {
+      webNote.className = "login-note bad-text";
+      webNote.textContent = session.error || "登入沒有完成，請再試一次。";
+    } else {
+      webNote.className = "login-note";
+      webNote.textContent = session.urls?.length
+        ? "請點下方連結在官方頁面完成授權，完成後這裡會自動更新："
+        : "正在啟動官方登入流程，請稍候…";
+    }
+    const urls = session.urls ?? [];
+    const urlsJson = JSON.stringify(urls);
+    if (urlsJson !== lastUrlsJson) {
+      lastUrlsJson = urlsJson;
+      webLinks.hidden = !urls.length;
+      webLinks.replaceChildren(...urls.map((url, idx) => h("a", {
+        class: "btn btn-primary", href: url, target: "_blank", rel: "noopener noreferrer",
+      }, icon("login", 14), h("span", null, idx === 0 ? "開啟官方驗證頁面" : `開啟連結 ${idx + 1}`))));
+    }
+    const code = session.code ?? null;
+    if (code !== lastCode) {
+      lastCode = code;
+      webCode.hidden = !code;
+      if (code) {
+        const labelEl = h("span", null, "複製代碼");
+        webCode.replaceChildren(
+          h("span", { class: "muted small" }, "裝置驗證碼"),
+          h("strong", { class: "mono" }, code),
+          h("button", {
+            type: "button", class: "btn btn-ghost",
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(code);
+                labelEl.textContent = "已複製";
+              } catch {
+                labelEl.textContent = "請手動選取";
+              }
+              setTimeout(() => (labelEl.textContent = "複製代碼"), 1500);
+            },
+          }, icon("copy", 13), labelEl),
+        );
+      } else {
+        webCode.replaceChildren();
+      }
+    }
+    const output = session.output ?? "";
+    webOutput.hidden = !output;
+    if (webOutput.textContent !== output) {
+      webOutput.textContent = output;
+      webOutput.scrollTop = webOutput.scrollHeight;
+    }
+    inputForm.hidden = session.status !== "running";
+    sendBtn.disabled = sending;
+    sendBtn.lastChild.textContent = sending ? "送出中…" : "送出";
+    webDismiss.setAttribute("aria-label", session.status === "running" ? "取消登入" : "關閉提示");
+  }
+
+  const poll = async () => {
+    if (!session || session.status !== "running" || !root.isConnected) {
+      stopPolling();
+      return;
+    }
+    try {
+      const next = await get(`/login/status?id=${encodeURIComponent(session.id)}`);
+      const nextJson = JSON.stringify(next);
+      if (nextJson === lastSessionJson) return;
+      const wasRunning = session.status === "running";
+      session = next;
+      lastSessionJson = nextJson;
+      syncWebBox();
+      if (next.status !== "running") {
+        stopPolling();
+        if (wasRunning && next.status === "ok") {
+          toast(`${provider} 登入完成`);
+          requestRefresh();
+        }
+      }
+    } catch {
+      // Transient polling errors are retried on the next tick.
+    }
+  };
+
   const start = async () => {
+    stopPolling();
     busy = true;
     error = null;
+    session = null;
+    lastSessionJson = "";
+    lastUrlsJson = "";
+    lastCode = null;
+    codeInput.value = "";
     draw();
     try {
       result = await post("/login", { provider, profile });
-      requestRefresh();
+      if (result.mode === "web" && result.session) {
+        session = result.session;
+        lastSessionJson = JSON.stringify(session);
+        if (session.status === "running") timer = setInterval(poll, 1500);
+        else if (session.status === "ok") {
+          toast(`${provider} 登入完成`);
+          requestRefresh();
+        }
+      } else {
+        requestRefresh();
+      }
     } catch (failure) {
       error = failure;
     } finally {
@@ -57,18 +196,56 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
       draw();
     }
   };
+
+  const sendCode = async () => {
+    const text = codeInput.value.trim();
+    if (!text || !session || sending) return;
+    sending = true;
+    error = null;
+    syncWebBox();
+    try {
+      session = await post("/login/input", { id: session.id, text });
+      lastSessionJson = JSON.stringify(session);
+      codeInput.value = "";
+    } catch (failure) {
+      error = failure;
+      draw();
+    } finally {
+      sending = false;
+      syncWebBox();
+    }
+  };
+
+  const cancel = async () => {
+    stopPolling();
+    if (session?.status === "running") {
+      try {
+        session = await post("/login/cancel", { id: session.id });
+      } catch {
+        // Ignore cancel errors and dismiss the panel.
+      }
+    }
+    result = null;
+    session = null;
+    lastSessionJson = "";
+    draw();
+  };
+
+  const startBtn = button("", { tone: authStatus === "ok" ? "ghost" : "quiet", iconName: "login", onclick: start });
+  const row = h("div", { class: "login-row" }, startBtn);
+  const errorHolder = h("div");
+  const panelHolder = h("div");
+  root.append(row, errorHolder, panelHolder);
+
   function draw() {
-    const text = busy ? "開啟中…" : providerLabel ? `登入 ${providerLabel}` : authStatus === "ok" ? "重新登入" : "登入";
-    const children = [
-      h(
-        "div",
-        { class: "login-row" },
-        button(text, { tone: authStatus === "ok" ? "ghost" : "quiet", iconName: "login", disabled: busy, onclick: start }),
-      ),
-    ];
-    if (error) children.push(errorBlock(error));
-    if (result) {
-      children.push(
+    startBtn.disabled = busy;
+    startBtn.lastChild.textContent = busy ? "開啟中…" : providerLabel ? `登入 ${providerLabel}` : authStatus === "ok" ? "重新登入" : "登入";
+    errorHolder.replaceChildren(error ? errorBlock(error) : "");
+    if (session) {
+      syncWebBox();
+      if (panelHolder.firstChild !== webBox) panelHolder.replaceChildren(webBox);
+    } else if (result) {
+      panelHolder.replaceChildren(
         h(
           "div",
           { class: "login-result" },
@@ -81,8 +258,9 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
           h("button", { type: "button", class: "login-dismiss", "aria-label": "關閉提示", onclick: () => ((result = null), draw()) }, icon("close", 14)),
         ),
       );
+    } else {
+      panelHolder.replaceChildren();
     }
-    root.replaceChildren(...children);
   }
   draw();
   return root;
@@ -113,21 +291,53 @@ function profileRow(provider, profile, buckets, active, now, keep) {
   );
 }
 
-function adapterSummary(adapters) {
+function installControl(provider, installed) {
+  const root = h("div", { class: "cli-install" });
+  let busy = false;
+  let error = null;
+  const run = async () => {
+    busy = true;
+    error = null;
+    draw();
+    try {
+      await post("/cli/install", { provider });
+      toast(`${provider} CLI 已${installed ? "更新" : "安裝"}完成`);
+      requestRefresh();
+    } catch (failure) {
+      error = failure;
+    } finally {
+      busy = false;
+      draw();
+    }
+  };
+  function draw() {
+    const labelText = busy ? (installed ? "更新中…" : "安裝中…") : (installed ? "更新 CLI" : "安裝 CLI");
+    root.replaceChildren(
+      button(labelText, { tone: installed ? "ghost" : "primary", disabled: busy, onclick: run }),
+      error ? errorBlock(error) : null,
+    );
+  }
+  draw();
+  return root;
+}
+
+function adapterSummary(adapters, provider, keep) {
   const version = adapters.find((a) => a.capability === "version");
   const headless = adapters.find((a) => a.capability === "run_headless");
   const any = version ?? headless ?? adapters[0];
-  if (!any) return null;
+  const installed = Boolean(any?.cli_version);
   return h("div", { class: "provider-meta" },
-    h("span", { "data-tip": `manifest 驗證的版本：${any.verified_with ?? "未知"}` }, "CLI ", mono(any.cli_version ?? "未偵測到")),
-    headless && headless.state !== "ok" ? tag("無法無頭執行", "bad") : null);
+    any ? h("span", { "data-tip": `manifest 驗證的版本：${any.verified_with ?? "未知"}` }, "CLI ", mono(any.cli_version ?? "未偵測到")) : null,
+    headless && headless.state !== "ok" ? tag("無法無頭執行", "bad") : null,
+    keep(`install:${provider}:${installed}`, () => installControl(provider, installed)),
+  );
 }
 
 function adapterWarning(adapters) {
   const version = adapters.find((a) => a.capability === "version");
   const failing = adapters.filter((a) => a.capability !== "version" && a.state !== "ok");
   const lines = [];
-  if (version?.state === "changed") lines.push(`CLI 版本 ${version.cli_version ?? "?"} 尚未驗證（manifest 驗證的是 ${version.verified_with ?? "?"}），只啟用離線契約內的能力。`);
+  if (version?.state === "changed") lines.push(`CLI 版本 ${version.cli_version ?? "?"} 與相容版本（${version.verified_with ?? "?"}）有差異，部分或全部能力已降級。`);
   else if (version?.state === "unknown") lines.push("偵測不到 CLI 版本，這個 provider 暫時不會被派工。");
   if (failing.length) lines.push(`未啟用的能力：${failing.map((a) => label(CAPABILITY_LABEL, a.capability)).join("、")}`);
   if (!lines.length) return null;
@@ -190,7 +400,7 @@ export default {
           const trouble = (name) => (accounts.get(name)?.auth_status === "expired" ? 0 : quota.some((b) => b.profile === name && b.state === "exhausted") ? 1 : 2);
           const names = [...new Set([...accounts.keys(), ...quota.map((b) => b.profile), ...runs])].sort((x, y) => trouble(x) - trouble(y) || x.localeCompare(y));
           return h("section", { class: "provider" },
-            h("header", { class: "provider-head" }, h("h2", null, provider), adapterSummary(mine)),
+            h("header", { class: "provider-head" }, h("h2", null, provider), adapterSummary(mine, provider, keep)),
             adapterWarning(mine),
             names.length
               ? names.map((name) => profileRow(

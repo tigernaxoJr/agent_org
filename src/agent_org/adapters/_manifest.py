@@ -259,8 +259,8 @@ class ManifestAdapter:
 
     @staticmethod
     def _flags(spec: object) -> set[str]:
-        """The flags a capability adds to a headless run. ``cmd`` is a command of its own."""
-        lists = [value for key, value in spec.items() if key != "cmd"] if isinstance(spec, dict) else []
+        """The flags a capability adds to a headless run. ``cmd`` / ``web_cmd`` are commands of their own."""
+        lists = [value for key, value in spec.items() if key not in ("cmd", "web_cmd")] if isinstance(spec, dict) else []
         return {
             part for value in lists if isinstance(value, list)
             for part in value if isinstance(part, str) and _HELP_FLAG.fullmatch(part)

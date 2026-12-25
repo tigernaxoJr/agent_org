@@ -28,7 +28,7 @@ capabilities:
     cumulative: false
   quota_snapshot: {source: rate_limit_event}
   auth_status: {cmd: [claude, auth, status, --json], ok_exit: 0, test: tests/test_live.py}
-  login: {cmd: [claude, auth, login]}
+  login: {cmd: [claude, auth, login], web_cmd: [claude, auth, login]}
   config_dir: {env: CLAUDE_CONFIG_DIR}
   # The Agent SDK's supportedModels() request. It makes no model call. The answer also holds
   # account data, of which only the model fields below are read.

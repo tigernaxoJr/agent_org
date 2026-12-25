@@ -26,7 +26,7 @@ from jsonschema import ValidationError
 
 from agent_org import api
 from agent_org.adapters.base import Capability
-from agent_org.adapters.registry import PROVIDERS, default_registry
+from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api.projects import (
     ProjectBusy,
     pasted_path,
@@ -43,7 +43,8 @@ from agent_org.roles_admin import (
     role_registry_lock,
 )
 from agent_org.runner.chat import Chat, ChatBusy, ChatRefused
-from agent_org.runner.providers import profile_directory
+from agent_org.runner.providers import ProviderRouter, profile_directory
+from agent_org.runner.web_login import WebLoginManager, install_cli
 from agent_org.runtime_admin import (
     RuntimeAction,
     RuntimeOperation,
@@ -78,6 +79,7 @@ _ACTIONS = {
     "set_max_concurrency",
     "set_review",
     "login",
+    "install_cli",
     "add_project",
     "chat_send",
     "chat_stop",
@@ -215,6 +217,8 @@ class Actions:
         launcher: Launcher | None = None,
         chat: Chat | None = None,
         runtime: RuntimeControl | None = None,
+        registry: AdapterRegistry | None = None,
+        web_login: WebLoginManager | None = None,
     ) -> None:
         self.store = store
         self.root = root.resolve()
@@ -224,6 +228,8 @@ class Actions:
         self.launcher = launcher or _console_launcher
         self.chat = chat
         self.runtime = runtime
+        self.registry = registry
+        self.web_login = web_login or WebLoginManager()
         self.lock = threading.Lock()
         self.who = WHO  # Set for each write while holding the lock.
         self.closing = False
@@ -232,6 +238,7 @@ class Actions:
         """Refuse new writes; returns once a write that already started is done."""
         with self.lock:
             self.closing = True
+        self.web_login.close()
 
     @property
     def audit_path(self) -> Path:
@@ -371,7 +378,17 @@ class Actions:
             if len(parts) == 3 and parts[0] == "tokens" and parts[2] == "revoke":
                 return self.revoke_token(parts[1])
             if parts == ["login"]:
-                return self.login(body.get("provider"), body.get("profile", "default"))
+                return self.login(
+                    body.get("provider"),
+                    body.get("profile", "default"),
+                    mode=body.get("mode"),
+                )
+            if parts == ["login", "input"]:
+                return self.login_input(body.get("id"), body.get("text"))
+            if parts == ["login", "cancel"]:
+                return self.login_cancel(body.get("id"))
+            if parts == ["cli", "install"]:
+                return self.install_provider_cli(body.get("provider"))
             if parts == ["projects"]:
                 return self._add_project(body)
             if parts[0] == "chat" and self.chat is not None:
@@ -668,16 +685,61 @@ class Actions:
         self._audit("token_revoke", f"token:{name}")
         return {"ok": True}
 
-    def login(self, provider: object, profile: object) -> dict[str, Any]:
+    def login_status(self, session_id: str) -> dict[str, Any] | None:
+        return self.web_login.status(session_id)
+
+    def login_input(self, session_id: object, text: object) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id:
+            raise ActionError(400, "缺少登入工作階段 ID。")
+        if not isinstance(text, str) or not text.strip() or len(text) > 2000 or "\0" in text:
+            raise ActionError(400, "請輸入有效的授權碼或回應內容。")
+        try:
+            return self.web_login.send_input(session_id, text.strip())
+        except KeyError as error:
+            raise ActionError(404, "找不到這個登入流程。") from error
+        except (OSError, ValueError) as error:
+            raise ActionError(409, str(error)) from error
+
+    def login_cancel(self, session_id: object) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id:
+            raise ActionError(400, "缺少登入工作階段 ID。")
+        try:
+            return self.web_login.cancel(session_id)
+        except KeyError as error:
+            raise ActionError(404, "找不到這個登入流程。") from error
+
+    def install_provider_cli(self, provider: object) -> dict[str, Any]:
+        if not isinstance(provider, str) or provider not in PROVIDERS:
+            raise ActionError(400, "不支援這個 provider。")
+        if not self._config_matches():
+            raise ActionError(409, "目前無法從網頁安裝這個環境的 CLI。")
+        try:
+            install_cli(provider)
+        except ValueError as error:
+            raise ActionError(400, str(error)) from error
+        registry = self.registry or default_registry()
+        try:
+            config = load_config(self.config_path)
+            ProviderRouter(self.root, config, registry, store=self.store).refresh([provider])
+        except Exception as error:  # noqa: BLE001 - install succeeded; probe can retry later
+            LOG.warning("Could not refresh %s after CLI install: %s", provider, error)
+        self._audit("install_cli", f"provider:{provider}")
+        return {"ok": True, "provider": provider}
+
+    def login(
+        self, provider: object, profile: object, *, mode: object = None,
+    ) -> dict[str, Any]:
         if not isinstance(provider, str) or provider not in PROVIDERS:
             raise ActionError(400, "不支援這個 provider。")
         if not isinstance(profile, str):
             raise ActionError(400, "profile 名稱不正確。")
+        if mode is not None and mode not in ("console", "web"):
+            raise ActionError(400, "不支援這個登入模式。")
         try:
             directory = profile_directory(self.store.path.parent, provider, profile)
         except ValueError as error:
             raise ActionError(400, "profile 名稱不正確。") from error
-        adapter = default_registry().get(provider)
+        adapter = (self.registry or default_registry()).get(provider)
         if (
             adapter is None
             or not {
@@ -690,6 +752,22 @@ class Actions:
         if directory is not None and Capability.CONFIG_DIR not in adapter.capabilities:
             raise ActionError(409, f"{provider} 只能使用 default profile。")
         command = f"org login {provider} --profile {profile}"
+        use_web = mode == "web" or (mode is None and self.launcher is _console_launcher and os.name != "nt")
+        if use_web and self._config_matches():
+            try:
+                session = self.web_login.start(self.store.path.parent, adapter, profile)
+            except ValueError as error:
+                raise ActionError(409, str(error)) from error
+            self._audit("login", f"profile:{provider}/{profile}", launched=True)
+            return {
+                "ok": True,
+                "mode": "web",
+                "provider": provider,
+                "profile": profile,
+                "launched": False,
+                "command": command,
+                "session": session,
+            }
         launched = False
         if self._config_matches():
             argv = [

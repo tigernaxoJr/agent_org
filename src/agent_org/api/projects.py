@@ -1,6 +1,8 @@
 """Read and register local Git projects into settings.db."""
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,63 @@ from agent_org.config import PROJECT_ID, Project, load_effective_projects
 from agent_org.roles_admin import append_audit
 from agent_org.runner.worktree import git
 from agent_org.settings import SettingsStore
+
+_GIT_URL = re.compile(r"^(?:https?://\S+|ssh://\S+|git@[a-zA-Z0-9._-]+:\S+)$")
+_URL_CREDS = re.compile(r"(https?://|ssh://)[^/\s@]+@")
+_CLONE_TIMEOUT_SECONDS = 180
+
+
+def is_git_url(value: str) -> bool:
+    return bool(
+        value
+        and not value.startswith("-")
+        and "\0" not in value
+        and "\n" not in value
+        and "\r" not in value
+        and _GIT_URL.fullmatch(value)
+    )
+
+
+def workspace_dir(runtime: Path) -> Path:
+    raw = os.environ.get("ORG_WORKSPACE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (runtime.resolve().parent / "workspace").resolve()
+
+
+def _clone_repo(url: str, destination: Path) -> Path:
+    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+        raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案 ID 或改填本機路徑。")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    existed = destination.exists()
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        result = subprocess.run(
+            ["git", "clone", "--", url, str(destination)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_CLONE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        if not existed and destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
+        raise ValueError("git clone 逾時，請確認網路連線或儲存庫大小。") from error
+    except OSError as error:
+        if not existed and destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
+        raise ValueError("無法執行 git clone，請確認環境已安裝 Git。") from error
+    if result.returncode != 0:
+        if not existed and destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
+        raw_error = (result.stderr or result.stdout or "").strip()
+        safe = _URL_CREDS.sub(r"\1[redacted]@", raw_error)
+        first_line = next((line.strip() for line in safe.splitlines() if line.strip()), f"exit {result.returncode}")
+        raise ValueError(f"git clone 失敗：{first_line[:300]}")
+    return destination.resolve()
 
 
 def pasted_path(value: str) -> str:
@@ -97,26 +156,33 @@ def add_project(config_path: Path, root: Path, runtime: Path, body: dict[str, An
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
         raise ValueError("專案 ID 須使用小寫英文字母、數字或連字號。")
     repo = pasted_path(repo) if isinstance(repo, str) else ""
-    if "\0" in repo or not Path(repo).is_absolute():
-        raise ValueError("請輸入本機 Git 儲存庫的絕對路徑，例如 C:\\code\\app。")
+    remote = is_git_url(repo)
+    if not remote and ("\0" in repo or not Path(repo).is_absolute()):
+        raise ValueError("請輸入本機 Git 儲存庫的絕對路徑，或有效的 Git 儲存庫網址（https:// 或 ssh://）。")
     if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge"}:
         raise ValueError("專案表單含有未知欄位。")
     auto_merge = body.get("auto_merge", True)
     if not isinstance(auto_merge, bool):
         raise TypeError("auto_merge 必須是布林值。")
-    target = Path(repo).resolve()
-    if target.is_relative_to(runtime) or runtime.is_relative_to(target):
-        raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
-    try:
-        branch = _default_branch(target)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError("請選擇可存取的本機 Git 工作目錄。") from error
     try:
         entries = load_effective_projects(root, config_path)
     except (TypeError, ValueError, yaml.YAMLError) as error:
         raise ValueError("現有的 projects.yaml 內容不正確，請先修正它再登記專案。") from error
     if project_id in entries:
         raise FileExistsError("這個專案 ID 已被使用。")
+    if remote:
+        destination = (workspace_dir(runtime) / project_id).resolve()
+        if destination.is_relative_to(runtime) or runtime.is_relative_to(destination):
+            raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
+        target = _clone_repo(repo, destination)
+    else:
+        target = Path(repo).resolve()
+        if target.is_relative_to(runtime) or runtime.is_relative_to(target):
+            raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
+    try:
+        branch = _default_branch(target)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("請選擇可存取的本機 Git 工作目錄。") from error
     detected = detect_commands(target)
     commands = {
         name: value if (value := _command_field(body, name)) is not None else detected.get(name, "")

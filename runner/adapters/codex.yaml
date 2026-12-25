@@ -40,7 +40,7 @@ capabilities:
     cumulative: true
   quota_snapshot: {source: rollout_token_count}
   auth_status: {cmd: [codex, login, status], ok_exit: 0, test: tests/test_live.py}
-  login: {cmd: [codex, login]}
+  login: {cmd: [codex, login], web_cmd: [codex, login, --device-auth]}
   config_dir: {env: CODEX_HOME}
   list_models:
     cmd: [codex, debug, models]

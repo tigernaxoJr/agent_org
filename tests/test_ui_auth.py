@@ -172,3 +172,156 @@ def test_auth_gate_login_logout_public_origin_and_healthz(org):
         )
         assert status == 200 and "Max-Age=0" in headers["Set-Cookie"]
         assert request(conn, "GET", "/api/board", headers={**pub, "Cookie": session_cookie})[0] == 401
+
+
+def test_project_registration_clones_git_url_and_redacts_creds(tmp_path, monkeypatch):
+    from agent_org.api import projects as projects_mod
+    from agent_org.config import load_effective_projects
+    from agent_org.runner.worktree import git
+
+    assert projects_mod.is_git_url("https://github.com/org/repo.git")
+    assert projects_mod.is_git_url("git@github.com:org/repo.git")
+    assert not projects_mod.is_git_url("-uext::sh")
+    assert not projects_mod.is_git_url("C:\\work\\repo")
+
+    source = tmp_path / "upstream"
+    source.mkdir()
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    git(source, "init", "-b", "main")
+    git(source, "add", "uv.lock")
+    git(source, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "init")
+
+    workspace = tmp_path / "workspace"
+    monkeypatch.setenv("ORG_WORKSPACE_DIR", str(workspace))
+
+    cloned_urls: list[str] = []
+
+    def fake_clone(url, destination):
+        cloned_urls.append(url)
+        git(tmp_path, "clone", str(source), str(destination))
+        return destination.resolve()
+
+    monkeypatch.setattr(projects_mod, "_clone_repo", fake_clone)
+    root = tmp_path / "org"
+    (root / "runner").mkdir(parents=True)
+    config_path = root / "runner" / "config.yaml"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+
+    project = projects_mod.add_project(
+        config_path, root, runtime, {"id": "demo-app", "repo": "https://github.com/acme/demo-app.git"},
+    )
+    assert cloned_urls == ["https://github.com/acme/demo-app.git"]
+    assert project.repo == (workspace / "demo-app").resolve()
+    assert project.default_branch == "main"
+    assert project.setup == "uv sync"
+    assert load_effective_projects(root, config_path)["demo-app"].repo == project.repo
+
+    monkeypatch.undo()
+    with pytest.raises(ValueError) as exc:
+        projects_mod._clone_repo("https://user:topsecret@127.0.0.1:1/nope.git", tmp_path / "bad-clone")
+    assert "topsecret" not in str(exc.value)
+
+
+def test_web_login_relays_url_code_input_and_updates_auth(tmp_path, monkeypatch):
+    import sys
+    from time import sleep
+
+    from agent_org.adapters.base import Capability
+    from agent_org.adapters.fake import FakeAdapter
+    from agent_org.adapters.registry import AdapterRegistry
+    from agent_org.runner.web_login import (
+        WebLoginManager,
+        clean_terminal_text,
+        extract_device_code,
+        extract_urls,
+    )
+    from agent_org.state import provider_records
+
+    sample = "\x1b[32mOpen https://auth.example.com/device.\x1b[0m\nEnter code: WXYZ-9876\n"
+    cleaned = clean_terminal_text(sample)
+    assert extract_urls(cleaned) == ["https://auth.example.com/device"]
+    assert extract_device_code(cleaned) == "WXYZ-9876"
+
+    script = tmp_path / "fake_login.py"
+    script.write_text(
+        "import sys\n"
+        "print('\\x1b[1mVisit https://auth.example.com/login and enter code: ABCD-1234\\x1b[0m', flush=True)\n"
+        "line = sys.stdin.readline().strip()\n"
+        "sys.exit(0 if line == 'verify-ok' else 2)\n",
+        encoding="utf-8",
+    )
+
+    class LoginAdapter(FakeAdapter):
+        provider = "codex"
+        capabilities = frozenset({Capability.LOGIN, Capability.AUTH_STATUS})
+
+        def __init__(self):
+            super().__init__([])
+            self.manifest = {"capabilities": {"login": {"web_cmd": [sys.executable, str(script)]}}}
+            self.logged_in = False
+
+        def auth_status(self, *, config_dir=None):
+            return self.logged_in
+
+    adapter = LoginAdapter()
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: adapter)
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    manager = WebLoginManager(timeout_seconds=15)
+    try:
+        started = manager.start(runtime, adapter, "default")
+        assert started["status"] == "running"
+        for _ in range(40):
+            snap = manager.status(started["id"])
+            assert snap is not None
+            if snap["urls"] and snap["code"]:
+                break
+            sleep(0.05)
+        assert snap["urls"] == ["https://auth.example.com/login"]
+        assert snap["code"] == "ABCD-1234"
+        adapter.logged_in = True
+        manager.send_input(started["id"], "verify-ok")
+        for _ in range(40):
+            snap = manager.status(started["id"])
+            assert snap is not None
+            if snap["status"] != "running":
+                break
+            sleep(0.05)
+        assert snap["status"] == "ok"
+        profiles = provider_records(runtime)["profiles"]
+        assert any(row["provider"] == "codex" and row["auth_status"] == "ok" for row in profiles)
+    finally:
+        manager.close()
+
+
+def test_install_cli_endpoint_validates_provider_and_refreshes(tmp_path, monkeypatch):
+    from agent_org.api.actions import ActionError, Actions
+    from agent_org.config import load_config
+
+    monkeypatch.setattr("agent_org.config._temp_roots", lambda: set())
+    root = tmp_path / "org"
+    (root / "runner").mkdir(parents=True)
+    config_path = root / "runner" / "config.yaml"
+    config_path.write_text(
+        f"runtime_root: {(tmp_path / 'runtime').as_posix()}\n"
+        "limits:\n  tokens_per_card: 1000\n  tokens_per_day: 5000\n  max_concurrency: 2\n",
+        encoding="utf-8",
+    )
+    store = Board.from_config(load_config(config_path))
+    installed: list[str] = []
+    refreshed: list[list[str]] = []
+    monkeypatch.setattr("agent_org.api.actions.install_cli", lambda p: installed.append(p) or "ok")
+    monkeypatch.setattr(
+        "agent_org.api.actions.ProviderRouter.refresh",
+        lambda self, providers=None, **kw: refreshed.append(list(providers or [])),
+    )
+
+    actions = Actions(store, root, config_path)
+    with pytest.raises(ActionError) as exc:
+        actions.handle("/cli/install", {"provider": "unknown"})
+    assert exc.value.status == 400
+    assert actions.handle("/cli/install", {"provider": "agy"}) == {"ok": True, "provider": "agy"}
+    assert installed == ["agy"] and refreshed == [["agy"]]

@@ -333,3 +333,31 @@ body[data-page="settings"] #view > * { max-width: 900px; }
 .login-error { margin: 0; font-size: 13px; color: var(--bad-ink); }
 .login-submit { width: 100%; justify-content: center; }
 .logout-btn { margin-top: 8px; width: 100%; justify-content: center; }
+
+.login-web { display: grid; gap: 10px; }
+.login-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.login-code {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.login-code strong { font-size: 18px; letter-spacing: 0.08em; }
+.login-output {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 160px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 8px;
+  background: var(--sunk);
+  color: var(--text-2);
+}
+.login-input-row { display: flex; gap: 8px; align-items: center; }
+.login-input-row .form-input { flex: 1; min-width: 0; }

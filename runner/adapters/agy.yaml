@@ -26,7 +26,7 @@ capabilities:
     cumulative: true
   quota_snapshot: {cmd: [agy, usage, --json]}
   auth_status: {cmd: [agy, login, --status], ok_exit: 0, test: tests/test_live.py}
-  login: {cmd: [agy, login]}
+  login: {cmd: [agy, login], web_cmd: [agy, login, --no-browser]}
   config_dir: {env: USERPROFILE}
   list_models: {cmd: [agy, models], format: tsv}
   system_instructions: {strategy: first_message, interactive_file: AGENTS.md}
