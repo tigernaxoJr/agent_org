@@ -237,10 +237,9 @@ def test_onboarding_and_project_registration(org, tmp_path):
         assert str(target).encode() not in raw and "repo" not in created
         assert client.get("/projects") == (200, [created])
         assert client.get("/onboarding")[1]["steps"][1]["done"]
-        before = path.read_bytes()
-        assert b"# Keep this comment" in before and b"# and this one" in before
+        assert path.read_text(encoding="utf-8") == original
         assert client.post("/projects", body)[0] == 409
-        assert path.read_bytes() == before
+        assert path.read_text(encoding="utf-8") == original
 
 
 def test_chat_busy_resume_new_stop_and_sse(org, card):
@@ -584,15 +583,11 @@ def test_approve_role_refuses_when_validation_fails(org, tmp_path):
     assert audit(org) == []
 
 
-def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
+def test_role_routing_updates_in_settings_db_without_editing_yaml(org):
     role_path = org.root / "roles" / "reviewer" / "role.yaml"
     registry_path = org.root / "roles" / "registry.yaml"
-    original = ROLE.replace(
-        "allowed_cli: [codex, claude]",
-        "allowed_cli: # allowed\n    - codex # first\n    - claude",
-    ).replace("timeout_seconds: 600", "timeout_seconds: 600 # time limit")
-    role_path.write_bytes(original.replace("\n", "\r\n").encode())
-    registry_path.write_text(REGISTRY.replace("preferred_cli: codex", "preferred_cli: codex # mirror"), encoding="utf-8")
+    role_before = role_path.read_bytes()
+    registry_before = registry_path.read_bytes()
     (org.root / "runner" / "providers.yaml").write_text(
         "tiers: [low, medium, high]\nproviders:\n"
         "  codex: {tiers: {low: {model: tier-low, effort: low}}}\n"
@@ -609,16 +604,12 @@ def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
         })
         assert status == 200
         assert body["routing"]["model_tier"] == "low"
-        written = role_path.read_bytes()
-        assert b'# allowed\r\n  # first\r\n' in written
-        assert b'version: "0.1.0"\r\n' in written
-        assert b"timeout_seconds: 600 # time limit\r\n  models: {" in written
-        registry = registry_path.read_text(encoding="utf-8")
-        assert 'preferred_cli: "claude" # mirror' in registry
-        old, draft = yaml.safe_load(registry)["roles"]
-        assert (old["preferred_cli"], old["model_tier"]) == ("codex", "medium")
-        assert (draft["preferred_cli"], draft["model_tier"]) == ("claude", "low")
+        # Tracked YAML files stay untouched.
+        assert role_path.read_bytes() == role_before
+        assert registry_path.read_bytes() == registry_before
         roles = {entry["id"]: entry for entry in client.get("/roles")[1]}
+        assert (roles["orchestrator"]["preferred_cli"], roles["orchestrator"]["model_tier"]) == ("codex", "medium")
+        assert (roles["reviewer"]["preferred_cli"], roles["reviewer"]["model_tier"]) == ("claude", "low")
         assert roles["reviewer"]["resolved"] == {
             "codex": {"model": "custom/model", "effort": "high", "source": "override"},
             "claude": {"model": "haiku", "effort": "high", "source": "override"},
@@ -633,6 +624,9 @@ def test_role_routing_updates_draft_and_active_and_keeps_comments(org):
             "claude": {"effort": "high"}, "agy": {"effort": "high"},
         }
         assert client.post("/roles/orchestrator/routing", {"model_tier": "high"})[0] == 200
+        from agent_org import api as org_api
+        _, orch = org_api.role_package(org.root, "orchestrator")
+        assert orch["routing"]["model_tier"] == "high"
     assert validate_files(org.root, []) == []
     assert [(row["action"], row["target"]) for row in audit(org)] == [
         ("set_role_routing", "role:reviewer"),
@@ -655,40 +649,6 @@ def test_role_routing_rejects_invalid_updates(org, body):
     with running(org) as client:
         assert client.post("/roles/reviewer/routing", body)[0] == 400
     assert role_path.read_bytes() == before
-    assert audit(org) == []
-
-
-def test_role_routing_reports_validation_errors_from_staged_copy(org, tmp_path):
-    other_role = org.root / "roles" / "orchestrator" / "role.yaml"
-    other_role.write_text("broken", encoding="utf-8")
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
-    registry_path = org.root / "roles" / "registry.yaml"
-    before = role_path.read_bytes(), registry_path.read_bytes()
-    with running(org) as client:
-        status, body, raw = client.post("/roles/reviewer/routing", {"model_tier": "high"})
-        assert status == 422
-        assert any(line.startswith("roles/orchestrator/role.yaml") for line in body["details"])
-        assert str(tmp_path).encode() not in raw and b"org-role-" not in raw
-    assert (role_path.read_bytes(), registry_path.read_bytes()) == before
-    assert audit(org) == []
-
-
-def test_role_routing_rolls_back_when_registry_write_fails(org, monkeypatch):
-    from agent_org.api.actions import atomic_write
-
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
-    registry_path = org.root / "roles" / "registry.yaml"
-    before = role_path.read_bytes(), registry_path.read_bytes()
-
-    def fail_registry(path, text):
-        if path == registry_path:
-            raise OSError("simulated registry write failure")
-        atomic_write(path, text)
-
-    monkeypatch.setattr("agent_org.api.actions.atomic_write", fail_registry)
-    with running(org) as client:
-        assert client.post("/roles/reviewer/routing", {"model_tier": "low"})[0] == 500
-    assert (role_path.read_bytes(), registry_path.read_bytes()) == before
     assert audit(org) == []
 
 
@@ -791,8 +751,9 @@ def test_unblock_without_note_and_retry_count_is_kept(org, card, lesson):
     assert board.history(card["id"])[-1]["reason"] is None
 
 
-def test_concurrency_updates_config_and_keeps_comments(org):
+def test_concurrency_updates_in_settings_db_without_editing_yaml(org):
     config = org.root / "runner" / "config.yaml"
+    before = config.read_bytes()
     with running(org) as client:
         status, settings = client.get("/settings")
         assert status == 200
@@ -800,9 +761,7 @@ def test_concurrency_updates_config_and_keeps_comments(org):
         assert settings["config_writable"] is True
         status, body, _ = client.post("/settings/concurrency", {"max_concurrency": 4})
         assert (status, body["changed"]) == (200, True)
-        assert "max_concurrency: 4   # 同時執行的卡片數" in config.read_text(
-            encoding="utf-8"
-        )
+        assert config.read_bytes() == before
         assert load_config(config).limits.max_concurrency == 4
         assert client.get("/settings")[1]["max_concurrency"] == 4
         for value in (0, 33, "3", True, None, 2.5):

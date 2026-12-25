@@ -34,8 +34,8 @@ from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFai
 from agent_org.config import (
     Project,
     RunnerConfig,
+    load_effective_projects,
     load_max_concurrency,
-    load_projects,
     projects_file,
 )
 from agent_org.index import KnowledgeIndex
@@ -72,6 +72,7 @@ from agent_org.runner.worktree import (
     safe_component,
     short_list,
 )
+from agent_org.settings import SettingsStore
 from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
@@ -228,11 +229,14 @@ class Runner:
         # A projects.yaml beside an alternate --config lets deployments keep
         # their own (private) project paths outside the org repo.
         self.projects_path = projects_path or projects_file(self.root, self.config_path)
-        self.projects: dict[str, Project] = {}
-        self._projects_stamp: int | None = None
-        if self.projects_path.is_file():
-            self.projects = load_projects(self.projects_path)
-            self._projects_stamp = self.projects_path.stat().st_mtime_ns
+        self._settings = SettingsStore.for_config(self.config_path)
+        self.projects: dict[str, Project] = load_effective_projects(
+            self.root, self.config_path, projects_path=self.projects_path,
+        )
+        self._projects_stamp: tuple[int | None, tuple[int, int, int, int] | None] = (
+            self.projects_path.stat().st_mtime_ns if self.projects_path.is_file() else None,
+            self._settings.stamp(),
+        )
         revision = git(
             self.root,
             "-c",
@@ -515,13 +519,16 @@ class Runner:
 
     def _reload_projects(self) -> bool:
         try:
-            if self._projects_stamp is None and not self.projects_path.is_file():
-                return False
-            stamp = self.projects_path.stat().st_mtime_ns
+            yaml_stamp = (
+                self.projects_path.stat().st_mtime_ns if self.projects_path.is_file() else None
+            )
+            stamp = (yaml_stamp, self._settings.stamp())
             if stamp == self._projects_stamp:
                 return False
-            projects = load_projects(self.projects_path)
-        except (OSError, ValueError, TypeError, YAMLError) as error:
+            projects = load_effective_projects(
+                self.root, self.config_path, projects_path=self.projects_path,
+            )
+        except (OSError, ValueError, TypeError, YAMLError, sqlite3.Error) as error:
             self._log_once("Could not reload projects", error)
             return False
         self.projects = projects
@@ -673,7 +680,9 @@ class Runner:
                 self._index_card(card_id)
                 return True
             try:
-                role_dir, role = api.role_package(self.root, card["role_id"])
+                role_dir, role = api.role_package(
+                    self.root, card["role_id"], config_path=self.config_path,
+                )
                 # A missing file would fail every attempt in the same way.
                 fixed_prefix(self.root, role_dir, load_skills(self.root, role))
             except (

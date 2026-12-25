@@ -2,9 +2,10 @@
 
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
-分成兩塊：**org repo** 放有版控的定義，**runtime 目錄**放執行期狀態。兩者分開，是為了：
+分成三塊：**org repo** 放有版控的程式與預設定義，**本機設定（`settings.db`）** 放這台機器或容器透過 UI／API 調整的設定，**runtime 目錄**放執行期狀態。三者分開，是為了：
 
-- 搬卡、寫 session 表不會在 git 裡產生變動。
+- 搬卡、寫 session 表、調整 UI 設定或登記本機專案都不會在 git 裡產生變動。
+- 刪除或切換 runtime 不會遺失已登記的專案清單、並發上限或職位路由覆寫。
 - 職位執行時的 cwd 不在 org repo 內，不會讀到或改到職位定義與 repo 的 `AGENTS.md`（見 [runner.md](runner.md)）。
 
 ## Org repo（本 repo，有版控）
@@ -36,7 +37,8 @@
 │       ├── soul.md
 │       └── skills/              # （可選）只屬於這個職位的 skill
 └── runner/                      # 看板派工器（事件觸發 + Cron 兜底）與對人入口
-    ├── config.yaml              # 並發上限、timeout、額度門檻、runtime 目錄路徑
+    ├── config.yaml              # 預設並發上限、timeout、額度門檻、預設 runtime 目錄路徑
+    ├── projects.yaml            # 預設專案清單範本（UI／API 登記的專案存於 settings.db）
     ├── providers.yaml           # 模型目錄（政策）：允許的模型、等級對應（見 providers.md）
     ├── adapters/                # 供應商差異只放這裡（見 cli-adapters.md）
     │   ├── <cli>.yaml           # 能力 manifest：指令、解析方式、驗證版本
@@ -44,7 +46,20 @@
     └── README.md
 ```
 
-## Runtime 目錄（repo 外，路徑由 `runner/config.yaml` 指定，不進版控）
+## 本機設定資料庫（`settings.db`，不進版控）
+
+存放跨 runtime 共用的本機動態設定（SQLite WAL，首次寫入時建立）：
+
+- `settings`：目前啟用的 `runtime_root`、並發上限（`max_concurrency`）。
+- `projects`：透過 UI、外部 agent API 或 orchestrator 登記的本機專案（讀取時與 `projects.yaml` 合併）。
+- `role_routing`：透過 UI 調整的職位路由與模型覆寫（讀取時疊加於 `roles/*/role.yaml` 之上，不改寫版控檔）。
+
+位置規則：
+
+- 設定環境變數 `ORG_DATA_DIR`（例如 Docker 掛載 `/data`）時，位於 `<ORG_DATA_DIR>/settings.db`，預設 runtime 為 `<ORG_DATA_DIR>/runtime`（此時即使沒有 `config.yaml` 也可啟動），可寫職位目錄也會自動初始化於 `<ORG_DATA_DIR>/roles`（由 repo 的 `roles/` 複製種子職位），重建容器不遺失核准的新職位。
+- 未設定 `ORG_DATA_DIR` 時，位於 `--config` 同目錄的 `settings.db`（預設為 `runner/settings.db`，已由 `.gitignore` 忽略）。
+
+## Runtime 目錄（repo 外，路徑由 `settings.db`、`ORG_DATA_DIR` 或 `runner/config.yaml` 決定，不進版控）
 
 ```text
 <runtime_root>/

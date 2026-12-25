@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from agent_org.board import Card
+from agent_org.settings import roles_dir
 
 
 @dataclass(frozen=True)
@@ -33,9 +34,11 @@ def _read_under(root: Path, path: Path) -> str:
 
 def load_skills(root: Path, role: dict[str, Any]) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
+    roles_root = roles_dir(root)
     for entry in role["skills"]:
         path = Path(entry["path"])
-        text = _read_under(root, root / path / "SKILL.md")
+        base = roles_root.parent if path.parts[:1] == ("roles",) else root
+        text = _read_under(base, base / path / "SKILL.md")
         opening, delimiter, body = text.partition("\n")
         header, closing, _ = body.partition("\n---\n")
         if opening != "---" or not delimiter or not closing:
@@ -62,7 +65,7 @@ def load_skills(root: Path, role: dict[str, Any]) -> dict[str, Skill]:
 
 
 def fixed_prefix(root: Path, role_dir: Path, skills: dict[str, Skill]) -> str:
-    soul = _read_under(root, role_dir / "soul.md")
+    soul = _read_under(role_dir, role_dir / "soul.md")
     catalog = "\n".join(
         f"- {skill.name}: {skill.description}" for skill in skills.values()
     )
@@ -73,13 +76,15 @@ def fixed_prefix(root: Path, role_dir: Path, skills: dict[str, Skill]) -> str:
         if skill.preload
     )
     architecture = role_dir / "architecture.md"
-    if not architecture.is_file():
+    if architecture.is_file():
+        map_text = _read_under(role_dir, architecture).rstrip()
+    else:
         architecture = root / "doc" / "agent-org-bootstrap" / "agent-org-bootstrap.md"
-    map_text = (
-        _read_under(root, architecture).rstrip()
-        if architecture.is_file()
-        else "Use the board MCP tools to exchange task state and artifacts."
-    )
+        map_text = (
+            _read_under(root, architecture).rstrip()
+            if architecture.is_file()
+            else "Use the board MCP tools to exchange task state and artifacts."
+        )
     sections.append(f"## Architecture map\n\n{map_text}")
     return "\n\n".join(sections) + "\n"
 

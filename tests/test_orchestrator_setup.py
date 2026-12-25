@@ -9,7 +9,7 @@ import pytest
 from agent_org import api
 from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
 from agent_org.board import Board
-from agent_org.config import load_projects, read_yaml
+from agent_org.config import load_effective_projects, read_yaml
 from agent_org.mcp_server import create_server
 from agent_org.runner.outbox import ingest
 from agent_org.runner.worktree import git
@@ -54,9 +54,9 @@ def test_orchestrator_registers_project_over_mcp(org, repo):
     server = create_server(store, root, "orchestrator", "chat")
     assert "register_project" in server.tools
     server.call("register_project", {"id": "home-prism", "repo": str(repo)})
-    projects = load_projects(root / "runner" / "projects.yaml")
+    projects = load_effective_projects(root, root / "runner" / "config.yaml")
     assert projects["home-prism"].repo == repo.resolve()
-    assert (root / "runner" / "projects.yaml").read_text(encoding="utf-8").startswith("# keep")
+    assert (root / "runner" / "projects.yaml").read_text(encoding="utf-8") == "# keep\nprojects: []\n"
     row = audit_rows(store)[-1]
     assert (row["who"], row["action"], row["target"]) == (
         "orchestrator", "add_project", "project:home-prism",

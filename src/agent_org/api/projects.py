@@ -1,17 +1,16 @@
-"""Read and register local Git projects without rewriting existing YAML."""
+"""Read and register local Git projects into settings.db."""
 
-import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from agent_org.config import PROJECT_ID, Project, load_projects, projects_file
-from agent_org.roles_admin import append_audit, atomic_write
-from agent_org.runner.worktree import card_lock, git
+from agent_org.config import PROJECT_ID, Project, load_effective_projects
+from agent_org.roles_admin import append_audit
+from agent_org.runner.worktree import git
+from agent_org.settings import SettingsStore
 
 
 def pasted_path(value: str) -> str:
@@ -49,30 +48,6 @@ def _default_branch(repo: Path) -> str:
     raise ValueError("Git 儲存庫的本機預設分支須至少有一筆提交。")
 
 
-def _append(original: str, entry: dict[str, Any]) -> str:
-    document = yaml.compose(original)
-    if document is None:  # Empty, or only comments.
-        return _append(f"{original.rstrip()}\nprojects: []\n".lstrip("\n"), entry)
-    if not isinstance(document, yaml.MappingNode):
-        raise TypeError("projects.yaml 的最外層必須是對應表。")
-    node = next((value for key, value in document.value if key.value == "projects"), None)
-    if not isinstance(node, yaml.SequenceNode):
-        raise TypeError("projects.yaml 需要 projects 清單。")
-    end = node.end_mark.index
-    if node.flow_style:
-        end -= 1  # insert before the closing bracket
-        tail = original[node.value[-1].end_mark.index:end] if node.value else ""
-        separator = ", " if node.value and not re.sub(r"#[^\r\n]*", "", tail).strip().endswith(",") else ""
-        dumped = yaml.safe_dump(entry, sort_keys=False, default_flow_style=True, width=10**6).strip()
-        return original[:end] + separator + dumped + original[end:]
-    dumped = yaml.safe_dump([entry], sort_keys=False, allow_unicode=True)
-    indent = " " * node.start_mark.column
-    extra = "".join(indent + line for line in dumped.splitlines(keepends=True))
-    prefix = original[:end]
-    newline = "\r\n" if "\r\n" in original else "\n"
-    return prefix + (newline if prefix and not prefix.endswith("\n") else "") + extra.replace("\n", newline) + original[end:]
-
-
 def detect_commands(repo: Path) -> dict[str, str]:
     """Guess setup, test and lint commands from the project's own files.
 
@@ -108,7 +83,16 @@ def detect_commands(repo: Path) -> dict[str, str]:
     return {}
 
 
-def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> Project:
+def _command_field(body: dict[str, Any], name: str) -> str | None:
+    if name not in body or body[name] is None:
+        return None
+    value = body[name]
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError(f"{name} 必須是指令字串。")
+    return value.strip() or None
+
+
+def add_project(config_path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> Project:
     project_id, repo = body.get("id"), body.get("repo")
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
         raise ValueError("專案 ID 須使用小寫英文字母、數字或連字號。")
@@ -117,6 +101,9 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
         raise ValueError("請輸入本機 Git 儲存庫的絕對路徑，例如 C:\\code\\app。")
     if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge"}:
         raise ValueError("專案表單含有未知欄位。")
+    auto_merge = body.get("auto_merge", True)
+    if not isinstance(auto_merge, bool):
+        raise TypeError("auto_merge 必須是布林值。")
     target = Path(repo).resolve()
     if target.is_relative_to(runtime) or runtime.is_relative_to(target):
         raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
@@ -124,44 +111,34 @@ def add_project(path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> 
         branch = _default_branch(target)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("請選擇可存取的本機 Git 工作目錄。") from error
-    if path.is_file():
-        with path.open(encoding="utf-8", newline="") as file:
-            original = file.read()
-        try:
-            entries = load_projects(path)
-        except (TypeError, ValueError, yaml.YAMLError) as error:
-            raise ValueError("現有的 projects.yaml 內容不正確，請先修正它再登記專案。") from error
-    else:
-        original, entries = "projects: []\n", {}
+    try:
+        entries = load_effective_projects(root, config_path)
+    except (TypeError, ValueError, yaml.YAMLError) as error:
+        raise ValueError("現有的 projects.yaml 內容不正確，請先修正它再登記專案。") from error
     if project_id in entries:
         raise FileExistsError("這個專案 ID 已被使用。")
-    entry: dict[str, Any] = {
-        "id": project_id, "repo": str(target), "default_branch": branch,
-        "auto_merge": body.get("auto_merge", True),
-    }
-    # A blank field means "work it out"; the result is written to projects.yaml where
-    # the user can see and change it.
+    detected = detect_commands(target)
     commands = {
-        name: body[name] for name in ("setup", "test", "lint")
-        if isinstance(body.get(name), str) and body[name].strip()
+        name: value if (value := _command_field(body, name)) is not None else detected.get(name, "")
+        for name in ("setup", "test", "lint")
     }
-    entry.update({**detect_commands(target), **commands})
-    updated = _append(original, entry)
-    handle, candidate = tempfile.mkstemp(prefix=f".{path.name}.check-", dir=path.parent)
-    copy = Path(candidate)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
-            file.write(updated)
-        try:
-            validated = load_projects(copy)
-        except (TypeError, ValueError, yaml.YAMLError) as error:
-            raise ValueError("這樣登記的話 projects.yaml 會不合格式，請檢查欄位。") from error
-        if {key: value for key, value in validated.items() if key != project_id} != entries:
-            raise ValueError("無法安全更新專案設定。")
-        atomic_write(path, updated)
-        return validated[project_id]
-    finally:
-        copy.unlink(missing_ok=True)
+    entry: dict[str, Any] = {
+        "id": project_id,
+        "repo": str(target),
+        "default_branch": branch,
+        "auto_merge": auto_merge,
+        **commands,
+    }
+    SettingsStore.for_config(config_path).add_project(entry)
+    return Project(
+        id=project_id,
+        repo=target,
+        default_branch=branch,
+        test=commands["test"],
+        lint=commands["lint"],
+        setup=commands["setup"],
+        auto_merge=auto_merge,
+    )
 
 
 class ProjectBusy(ValueError):
@@ -171,11 +148,7 @@ class ProjectBusy(ValueError):
 def register_project(
     root: Path, config_path: Path, runtime: Path, body: dict[str, Any], *, who: str,
 ) -> dict[str, Any]:
-    """Register a project under the configuration lock and audit it as ``who``."""
-    path = projects_file(root, config_path)
-    with card_lock(runtime / "projects", "configuration") as locked:
-        if not locked:
-            raise ProjectBusy("專案設定正在更新，請稍後再試。")
-        project = add_project(path, root, runtime, body)
+    """Register a project in settings.db and audit it as ``who``."""
+    project = add_project(config_path, root, runtime, body)
     append_audit(runtime, who, "add_project", f"project:{project.id}")
     return public_project(project)

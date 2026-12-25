@@ -5,6 +5,7 @@ import errno
 import json
 import logging
 import os
+import signal
 import sqlite3
 import sys
 import webbrowser
@@ -15,7 +16,7 @@ from datetime import datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread, main_thread
 from time import monotonic, sleep
 
 from jsonschema import ValidationError
@@ -94,8 +95,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("provider", choices=PROVIDERS)
             sub.add_argument("--profile", default="default")
         elif command == "api":
+            sub.add_argument("--host", default="127.0.0.1")
             sub.add_argument("--port", type=int, default=8765)
         elif command in ("ui", "start"):
+            sub.add_argument("--host", default="127.0.0.1")
             sub.add_argument("--port", type=int, default=8766)
             if command == "start":
                 sub.add_argument("--no-browser", action="store_true")
@@ -147,7 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dispatch = args.command == "start"
             return _serve_ui(
                 root, config_path, config, args.port,
-                dispatch=dispatch, open_browser=dispatch and not args.no_browser,
+                host=args.host, dispatch=dispatch, open_browser=dispatch and not args.no_browser,
                 reload=dispatch and args.reload,
             )
         guards.enter_context(runtime_lock(config.runtime_root))
@@ -198,8 +201,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "api":
             if not 0 <= args.port <= 65535:
                 raise ValueError("port must be between 0 and 65535")
-            with server(store, root, args.port) as http:
-                print(f"http://127.0.0.1:{http.server_port}", flush=True)
+            with server(store, root, args.port, host=args.host, config_path=config_path) as http:
+                print(f"http://{args.host}:{http.server_port}", flush=True)
                 http.serve_forever()
     except KeyboardInterrupt:
         return 130
@@ -231,7 +234,7 @@ def _serve(
 ) -> int:
     own_run = run_id is None and card_id is None
     if own_run:
-        api.role_package(root, role_id)
+        api.role_package(root, role_id, config_path=config_path)
         run_id = store.start_interactive(role_id, "mcp")
     elif run_id is None and card_id is not None:
         card = api.get_card(store, card_id)
@@ -382,7 +385,8 @@ def _drain(
 def _ui_session(
     root: Path, config_path: Path, config: RunnerConfig, store: Board,
     registry: AdapterRegistry, runtime: RuntimeControl, port: int,
-    *, dispatch: bool, first: bool, open_browser: bool, reload: Event | None,
+    *, host: str = "127.0.0.1", dispatch: bool, first: bool, open_browser: bool,
+    reload: Event | None,
 ) -> int:
     shutdown = Event()
     closed = Event()
@@ -393,7 +397,7 @@ def _ui_session(
         runner_thread = Thread(target=_run_dispatch, args=(runner, shutdown, errors), name="org-runner")
     with _bind_ui(
         lambda: ui_server(
-            store, root, port, config_path=config_path, registry=registry,
+            store, root, port, host=host, config_path=config_path, registry=registry,
             runtime=runtime, closing=closed, dev=reload is not None,
         ),
         port, retry=not first or reload is not None,
@@ -444,7 +448,7 @@ def _wait_for_supervisor(reload: Event) -> None:
 
 def _serve_ui(
     root: Path, config_path: Path, config: RunnerConfig, port: int,
-    *, dispatch: bool, open_browser: bool, reload: bool = False,
+    *, host: str = "127.0.0.1", dispatch: bool, open_browser: bool, reload: bool = False,
 ) -> int:
     logging.basicConfig(level=logging.INFO)
     registry = default_registry()
@@ -452,46 +456,56 @@ def _serve_ui(
     restart = Event() if reload else None
     if restart is not None:
         Thread(target=_wait_for_supervisor, args=(restart,), daemon=True).start()
-    first = True
-    while True:
-        with runtime_lock(config.runtime_root):
-            if config.runtime_root != load_config(config_path).runtime_root:
-                raise RuntimeBusy("設定檔裡的 runtime 剛剛換了，請重新啟動 Agent Org。")
-            store = Board.from_config(config)
-            if runtime.result and runtime.result["ok"]:
-                append_audit(store.path.parent, "human-ui", f"runtime_{runtime.result['action']}", "runner:runtime")
-            port = _ui_session(
-                root, config_path, config, store, registry, runtime, port,
-                dispatch=dispatch, first=first, open_browser=open_browser, reload=restart,
-            )
-            review = store.review_enabled()
-            store.close()
-            first = False
-        if runtime.pending is None:
-            return RELOAD if restart is not None and restart.is_set() else 0
+    previous_term = None
+    if current_thread() is main_thread():
+        def _on_sigterm(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt
 
-        identifier, operation = runtime.pending
-        runtime.pending = None
-        # A runtime that already exists keeps its own review setting.
-        carried = None if operation.action == "switch" else review
-        failure = None
-        try:
-            destination = operation.target()
-            operation.apply(prepare=partial(prepare_runtime, review=carried))
-            if operation.action == "delete" and destination == runtime.previous:
-                runtime.previous = None
-        except RuntimeRefused as error:
-            LOG.warning("Runtime operation refused: %s", error, exc_info=error.__cause__)
-            failure = failure_text(error)
-        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error, YAMLError) as error:
-            LOG.exception("Runtime operation failed")
-            failure = failure_text(error)
-        config = load_config(config_path)
-        if config.runtime_root != operation.current and (failure or operation.action != "delete"):
-            runtime.previous = operation.current
-        runtime.result = {"id": identifier, "ok": failure is None, "action": operation.action}
-        if failure:
-            runtime.result["error"] = failure
+        previous_term = signal.signal(signal.SIGTERM, _on_sigterm)
+    first = True
+    try:
+        while True:
+            with runtime_lock(config.runtime_root):
+                if config.runtime_root != load_config(config_path).runtime_root:
+                    raise RuntimeBusy("設定檔裡的 runtime 剛剛換了，請重新啟動 Agent Org。")
+                store = Board.from_config(config)
+                if runtime.result and runtime.result["ok"]:
+                    append_audit(store.path.parent, "human-ui", f"runtime_{runtime.result['action']}", "runner:runtime")
+                port = _ui_session(
+                    root, config_path, config, store, registry, runtime, port,
+                    host=host, dispatch=dispatch, first=first, open_browser=open_browser, reload=restart,
+                )
+                review = store.review_enabled()
+                store.close()
+                first = False
+            if runtime.pending is None:
+                return RELOAD if restart is not None and restart.is_set() else 0
+
+            identifier, operation = runtime.pending
+            runtime.pending = None
+            # A runtime that already exists keeps its own review setting.
+            carried = None if operation.action == "switch" else review
+            failure = None
+            try:
+                destination = operation.target()
+                operation.apply(prepare=partial(prepare_runtime, review=carried))
+                if operation.action == "delete" and destination == runtime.previous:
+                    runtime.previous = None
+            except RuntimeRefused as error:
+                LOG.warning("Runtime operation refused: %s", error, exc_info=error.__cause__)
+                failure = failure_text(error)
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error, YAMLError) as error:
+                LOG.exception("Runtime operation failed")
+                failure = failure_text(error)
+            config = load_config(config_path)
+            if config.runtime_root != operation.current and (failure or operation.action != "delete"):
+                runtime.previous = operation.current
+            runtime.result = {"id": identifier, "ok": failure is None, "action": operation.action}
+            if failure:
+                runtime.result["error"] = failure
+    finally:
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
 
 
 def _chat(

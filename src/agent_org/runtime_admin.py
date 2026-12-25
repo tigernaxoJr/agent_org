@@ -1,27 +1,22 @@
 """Manage the runtime directories used by Agent Org."""
 
-import json
 import os
 import shutil
 import sqlite3
-import stat
-import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import SubprocessError
 from typing import Literal
 from uuid import uuid4
 
-import yaml
-from yaml.nodes import MappingNode, ScalarNode
-
 import agent_org.config as settings
 from agent_org.board import Board
-from agent_org.config import RunnerConfig, load_config, load_projects, projects_file
+from agent_org.config import RunnerConfig, load_config, load_effective_projects
 from agent_org.index import KnowledgeIndex
 from agent_org.runner.worktree import _retry_readonly, git
+from agent_org.settings import SettingsStore, settings_path
 from agent_org.state import RuntimeState
 
 DELETE_MARKER = ".agent-org-deleting-runtime"
@@ -91,30 +86,6 @@ def runtime_lock(runtime: Path, *, exclusive: bool = False) -> Iterator[None]:
         yield
 
 
-def _runtime_yaml(source: str, value: str) -> str:
-    node = yaml.compose(source, Loader=yaml.SafeLoader)
-    if not isinstance(node, MappingNode):
-        raise TypeError("Runner configuration must be a YAML mapping")
-    entries = [
-        entry
-        for key, entry in node.value
-        if isinstance(key, ScalarNode) and key.value == "runtime_root"
-    ]
-    if len(entries) != 1 or not isinstance(entries[0], ScalarNode):
-        raise ValueError("Define runtime_root once as a top-level YAML scalar")
-    entry = entries[0]
-    start, end = entry.start_mark.index, entry.end_mark.index
-    replacement = json.dumps(value, ensure_ascii=False)
-    if entry.style in ("|", ">") and source[start:end].endswith("\n"):
-        replacement += "\r\n" if source[start:end].endswith("\r\n") else "\n"
-    updated = source[:start] + replacement + source[end:]
-    expected = yaml.safe_load(source)
-    expected["runtime_root"] = value
-    if yaml.safe_load(updated) != expected:
-        raise ValueError("Editing runtime_root would also change other Runner settings")
-    return updated
-
-
 def _change_runtime(
     config: Path,
     value: Path,
@@ -123,31 +94,20 @@ def _change_runtime(
     create: bool,
     prepare: Callable[[RunnerConfig], object] | None,
 ) -> None:
-    source = config.read_bytes()
-    updated = _runtime_yaml(source.decode("utf-8"), value.as_posix())
-    with tempfile.NamedTemporaryFile(dir=config.parent, delete=False) as file:
-        staged = Path(file.name)
+    current = load_config(config)
+    staged_config = replace(current, runtime_root=destination)
     created = False
     try:
-        staged.write_bytes(updated.encode("utf-8"))
-        staged_config = load_config(staged)
-        if staged_config.runtime_root != destination:
-            raise ValueError(
-                "The updated configuration does not resolve to the requested directory"
-            )
-        if os.name != "nt":
-            staged.chmod(stat.S_IMODE(config.stat().st_mode))
         if create:
             destination.mkdir()
             created = True
         if prepare is not None:
             prepare(staged_config)
-        if config.read_bytes() != source:
+        if load_config(config).runtime_root != current.runtime_root:
             raise ValueError("Runner configuration changed during the operation")
-        staged.replace(config)
+        SettingsStore.for_config(config).set_setting("runtime_root", destination.as_posix())
         created = False
     finally:
-        staged.unlink(missing_ok=True)
         if created:
             shutil.rmtree(destination, ignore_errors=True)
 
@@ -161,6 +121,7 @@ def _runtime_target(repo: Path, config: Path, current: Path, value: Path) -> Pat
         destination.is_relative_to(repo)
         or repo.is_relative_to(destination)
         or config.is_relative_to(destination)
+        or settings_path(config).is_relative_to(destination)
     ):
         raise RuntimeRefused("runtime 必須和 Agent Org 的程式與設定檔分開。請換一個路徑。")
     if destination != current and (
@@ -171,8 +132,7 @@ def _runtime_target(repo: Path, config: Path, current: Path, value: Path) -> Pat
 
 
 def _projects(repo: Path, config: Path) -> dict[str, Path]:
-    path = projects_file(repo, config)
-    return {name: project.repo for name, project in load_projects(path).items()} if path.is_file() else {}
+    return {name: project.repo for name, project in load_effective_projects(repo, config).items()}
 
 
 def _check_usable(repo: Path, config: Path, runtime: Path) -> None:

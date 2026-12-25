@@ -22,6 +22,7 @@ from agent_org.runner.providers import (
     resolve_model,
     supports_effort,
 )
+from agent_org.settings import SettingsStore, roles_dir
 from agent_org.state import QUOTA_RECHECK_SECONDS, provider_records
 from agent_org.validation import validate_role
 
@@ -90,22 +91,38 @@ def card_history(store: Board, card_id: str) -> dict[str, Any]:
 
 
 def roles(root: Path) -> list[dict[str, Any]]:
-    registry = read_yaml(root / "roles" / "registry.yaml")
+    registry = read_yaml(roles_dir(root) / "registry.yaml")
     if not isinstance(registry, dict) or not isinstance(registry.get("roles"), list):
         raise TypeError("Role registry must contain a roles list")
     return cast(list[dict[str, Any]], registry["roles"])
 
 
-def role_definition(root: Path, entry: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
-    path = (root / entry["path"] / "role.yaml").resolve()
-    if not path.is_relative_to((root / "roles").resolve()):
+def _settings_store(root: Path, config_path: Path | None) -> SettingsStore:
+    return SettingsStore.for_config(config_path or root / "runner" / "config.yaml")
+
+
+def _apply_routing(role: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
+    if not override:
+        return role
+    merged = {**role, "routing": {**role["routing"], **override}}
+    validate_role(merged)
+    return merged
+
+
+def role_definition(
+    root: Path, entry: dict[str, Any], *, config_path: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    base = roles_dir(root)
+    path = (base.parent / entry["path"] / "role.yaml").resolve()
+    if not path.is_relative_to(base):
         raise ValueError("Role package is outside roles/")
     definition = read_yaml(path)
     validate_role(definition)
     role = cast(dict[str, Any], definition)
     if role["id"] != entry["id"]:
         raise ValueError("Role definition does not match the registry")
-    return path, role
+    override = _settings_store(root, config_path).role_routing(role["id"])
+    return path, _apply_routing(role, override)
 
 
 _MODEL_CACHE_SECONDS = 600
@@ -190,16 +207,19 @@ def role_defaults(root: Path, registry: AdapterRegistry | None = None) -> dict[s
     }
 
 
-def role_routing(root: Path, registry: AdapterRegistry | None = None) -> list[dict[str, Any]]:
+def role_routing(
+    root: Path, registry: AdapterRegistry | None = None, *, config_path: Path | None = None,
+) -> list[dict[str, Any]]:
     registry = registry or default_registry()
     effort = {cli: supports_effort(registry.get(cli)) for cli in PROVIDERS}
     models, groups = load_model_catalog(root / "runner" / "providers.yaml")
+    saved = _settings_store(root, config_path).all_role_routing()
     result = []
     for entry in roles(root):
         row = dict(entry)
         result.append(row)
         try:
-            _, definition = role_definition(root, entry)
+            _, definition = role_definition(root, entry, config_path=config_path)
             routing = definition["routing"]
             overrides = routing.get("models", {})
             resolved = {}
@@ -218,6 +238,9 @@ def role_routing(root: Path, registry: AdapterRegistry | None = None) -> list[di
                 }
         except (OSError, KeyError, TypeError, ValueError, ValidationError, YAMLError):
             continue
+        if entry["id"] in saved:
+            row["model_tier"] = routing["model_tier"]
+            row["preferred_cli"] = routing["preferred_cli"]
         row.update(
             routing={key: routing[key] for key in (
                 "allowed_cli", "preferred_cli", "fallback_cli", "model_tier"
@@ -228,11 +251,13 @@ def role_routing(root: Path, registry: AdapterRegistry | None = None) -> list[di
     return result
 
 
-def role_package(root: Path, role_id: str) -> tuple[Path, dict[str, Any]]:
+def role_package(
+    root: Path, role_id: str, *, config_path: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
     entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
     if entry is None:
         raise ValueError(f"Unknown role: {role_id}")
-    path, role = role_definition(root, entry)
+    path, role = role_definition(root, entry, config_path=config_path)
     if role["status"] != "active" or entry["status"] != "active":
         raise ValueError(
             f"Role is not active or does not match the registry: {role_id}"

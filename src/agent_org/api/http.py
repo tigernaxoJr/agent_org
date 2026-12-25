@@ -146,6 +146,7 @@ def _since(value: str, tz: tzinfo | None) -> float:
 
 def _response(
     store: Board, root: Path, request: str, registry: AdapterRegistry | None = None,
+    *, config_path: Path | None = None,
 ) -> tuple[int, object]:
     url = urlsplit(request)
     if url.path == "/board":
@@ -250,7 +251,7 @@ def _response(
                 **_fields(row, "id version status model_tier preferred_cli"),
                 **{key: row[key] for key in ("routing", "resolved", "supports_effort") if key in row},
             }
-            for row in api.role_routing(root, registry)
+            for row in api.role_routing(root, registry, config_path=config_path)
         ]
     if url.path == "/roles/defaults":
         return 200, api.role_defaults(root, registry)
@@ -289,7 +290,9 @@ class LoopbackServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
 
-def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
+def server(
+    store: Board, root: Path, port: int, *, host: str = "127.0.0.1", config_path: Path | None = None,
+) -> ThreadingHTTPServer:
     registry = default_registry()
 
     class Handler(BaseHTTPRequestHandler):
@@ -305,7 +308,7 @@ def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
                 self._reply(403, {"error": "invalid host"})
                 return
             try:
-                status, value = _response(store, root, self.path, registry)
+                status, value = _response(store, root, self.path, registry, config_path=config_path)
             except (OverflowError, ValueError):
                 status, value = 400, {"error": "invalid request"}
             except Exception:
@@ -328,4 +331,4 @@ def server(store: Board, root: Path, port: int) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    return LoopbackServer(("127.0.0.1", port), Handler)
+    return LoopbackServer((host, port), Handler)

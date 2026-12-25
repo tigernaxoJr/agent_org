@@ -16,6 +16,7 @@ import yaml
 
 from agent_org.runner.prompt import load_skills
 from agent_org.runner.worktree import card_lock, safe_component
+from agent_org.settings import roles_dir
 from agent_org.validation import validate_files
 
 LOG = logging.getLogger(__name__)
@@ -151,7 +152,7 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
     safe_component(role_id)
     if role_id == "orchestrator":
         raise ValueError("orchestrator cannot propose changes to its own role")
-    roles_root = root / "roles"
+    roles_root = roles_dir(root)
     package = roles_root / role_id
     definition_path = package / "role.yaml"
     soul_path = package / "soul.md"
@@ -163,7 +164,7 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
         for path in (roles_root, package, definition_path, soul_path, registry_path):
             if path.is_symlink() or path.resolve() != path:
                 raise ValueError("Role proposals require files at their canonical roles/ paths")
-        errors = validate_files(root, [])
+        errors = validate_files(roles_root.parent, [])
         if errors:
             return {"ok": False, "errors": errors}
         original = registry_path.read_text(encoding="utf-8")
@@ -184,7 +185,7 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
         with tempfile.TemporaryDirectory(prefix="org-propose-") as scratch:
             copy = Path(scratch)
             shutil.copytree(roles_root, copy / "roles")
-            candidate = copy / package.relative_to(root)
+            candidate = copy / "roles" / role_id
             candidate.mkdir(exist_ok=True)
             (candidate / "role.yaml").write_text(definition, encoding="utf-8")
             (candidate / "soul.md").write_text(soul, encoding="utf-8")

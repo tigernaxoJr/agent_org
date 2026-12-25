@@ -72,6 +72,7 @@ def server(
     root: Path,
     port: int,
     *,
+    host: str = "127.0.0.1",
     static: Path = STATIC,
     config_path: Path | None = None,
     launcher: Launcher | None = None,
@@ -235,7 +236,7 @@ def server(
                     f"?{url.query}" if url.query else ""
                 )
                 try:
-                    status, value = _response(store, root, request, registry)
+                    status, value = _response(store, root, request, registry, config_path=config_path)
                 except (OverflowError, ValueError):
                     status, value = 400, {"error": "invalid request"}
                 except Exception:
@@ -342,7 +343,7 @@ def server(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    http = UiServer(("127.0.0.1", port), Handler)
+    http = UiServer((host, port), Handler)
     http.chat = chat
     http.actions = actions
     if runtime is not None:

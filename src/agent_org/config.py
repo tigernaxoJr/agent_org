@@ -11,6 +11,8 @@ from typing import cast
 
 import yaml
 
+from agent_org.settings import SettingsStore, data_dir
+
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
@@ -90,6 +92,33 @@ def _project_command(values: dict[str, object], key: str) -> str:
     return value.strip()
 
 
+def _parse_project(entry: object, base: Path) -> Project:
+    fields = _mapping(entry, "project")
+    auto_merge = fields.get("auto_merge", True)
+    keep_branch = fields.get("keep_merged_branch", False)
+    keep_worktree = fields.get("keep_merged_worktree", False)
+    if (
+        not isinstance(auto_merge, bool)
+        or not isinstance(keep_branch, bool)
+        or not isinstance(keep_worktree, bool)
+    ):
+        raise TypeError("Merge configuration flags must be booleans")
+    project = Project(
+        id=_text(fields, "id"),
+        repo=_resolve(base, _text(fields, "repo")),
+        default_branch=_text(fields, "default_branch"),
+        test=_project_command(fields, "test"),
+        lint=_project_command(fields, "lint"),
+        setup=_project_command(fields, "setup"),
+        auto_merge=auto_merge,
+        keep_merged_branch=keep_branch,
+        keep_merged_worktree=keep_worktree,
+    )
+    if not PROJECT_ID.fullmatch(project.id):
+        raise ValueError("Invalid project id")
+    return project
+
+
 def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Project]:
     value = read_yaml(path)
     if value is None:  # An empty file registers nothing.
@@ -100,31 +129,25 @@ def load_projects(path: Path = Path("runner/projects.yaml")) -> dict[str, Projec
         raise TypeError("projects must be a list")
     projects: dict[str, Project] = {}
     for entry in entries:
-        fields = _mapping(entry, "project")
-        auto_merge = fields.get("auto_merge", True)
-        keep_branch = fields.get("keep_merged_branch", False)
-        keep_worktree = fields.get("keep_merged_worktree", False)
-        if (
-            not isinstance(auto_merge, bool)
-            or not isinstance(keep_branch, bool)
-            or not isinstance(keep_worktree, bool)
-        ):
-            raise TypeError("Merge configuration flags must be booleans")
-        project = Project(
-            id=_text(fields, "id"),
-            repo=_resolve(path, _text(fields, "repo")),
-            default_branch=_text(fields, "default_branch"),
-            test=_project_command(fields, "test"),
-            lint=_project_command(fields, "lint"),
-            setup=_project_command(fields, "setup"),
-            auto_merge=auto_merge,
-            keep_merged_branch=keep_branch,
-            keep_merged_worktree=keep_worktree,
-        )
-        if not PROJECT_ID.fullmatch(project.id):
-            raise ValueError("Invalid project id")
+        project = _parse_project(entry, path)
         if project.id in projects:
             raise ValueError(f"Duplicate project id: {project.id}")
+        projects[project.id] = project
+    return projects
+
+
+def load_effective_projects(
+    root: Path,
+    config_path: Path,
+    *,
+    projects_path: Path | None = None,
+) -> dict[str, Project]:
+    """Load projects from projects.yaml (if present) merged with settings.db."""
+    path = projects_path or projects_file(root, config_path)
+    projects = load_projects(path) if path.is_file() else {}
+    store = SettingsStore.for_config(config_path)
+    for row in store.project_rows():
+        project = _parse_project(row, store.path)
         projects[project.id] = project
     return projects
 
@@ -167,14 +190,47 @@ def _temp_roots() -> set[Path]:
     return roots
 
 
+_DEFAULT_CONFIG: dict[str, object] = {
+    "quota_low_at": 0.2,
+    "verification": {"review": "off"},
+    "sessions": {"lane_reuse": False, "fork_on_split": False},
+    "limits": {
+        "tokens_per_card": 200_000,
+        "tokens_per_day": 1_000_000,
+        "max_retries": 3,
+        "max_concurrency": 2,
+    },
+}
+
+
 def load_max_concurrency(path: Path) -> int:
+    override = SettingsStore.for_config(path).get_setting("max_concurrency")
+    if override is not None:
+        return _integer({"max_concurrency": override}, "max_concurrency")
+    if not path.is_file() and data_dir() is not None:
+        return 2
     data = _mapping(read_yaml(path), str(path))
     return _integer(_mapping(data.get("limits"), "limits"), "max_concurrency")
 
 
 def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
-    data = _mapping(read_yaml(path), str(path))
-    runtime_root = _resolve(path, _text(data, "runtime_root"))
+    base_dir = data_dir()
+    if path.is_file():
+        data = _mapping(read_yaml(path), str(path))
+    elif base_dir is not None:
+        data = dict(_DEFAULT_CONFIG)
+    else:
+        data = _mapping(read_yaml(path), str(path))
+    store = SettingsStore.for_config(path)
+    saved_runtime = store.get_setting("runtime_root")
+    if saved_runtime is not None:
+        if not isinstance(saved_runtime, str) or not saved_runtime.strip():
+            raise ValueError("runtime_root must be a non-empty string")
+        runtime_root = _resolve(path, saved_runtime)
+    elif base_dir is not None:
+        runtime_root = (base_dir / "runtime").resolve()
+    else:
+        runtime_root = _resolve(path, _text(data, "runtime_root"))
     if any(runtime_root.is_relative_to(temp) for temp in _temp_roots()):
         raise ValueError(
             "runtime_root must be outside the system temporary directories"
@@ -182,7 +238,10 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
     config_dir = path.resolve().parent
     if config_dir.name == "runner" and runtime_root.is_relative_to(config_dir.parent):
         raise ValueError("runtime_root must be outside the org repo")
-    fields = _mapping(data.get("limits"), "limits")
+    fields = dict(_mapping(data.get("limits"), "limits"))
+    saved_concurrency = store.get_setting("max_concurrency")
+    if saved_concurrency is not None:
+        fields["max_concurrency"] = saved_concurrency
     low = data.get("quota_low_at", 0.2)
     if isinstance(low, bool) or not isinstance(low, (float, int)) or not 0 <= low <= 1:
         raise ValueError("quota_low_at must be a fraction between 0 and 1")

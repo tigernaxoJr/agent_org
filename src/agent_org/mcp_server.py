@@ -60,7 +60,7 @@ def create_server(
     store: Board, root: Path, role_id: str, run_id: str, card_id: str | None = None,
     config_path: Path | None = None,
 ) -> ToolServer:
-    _, role = api.role_package(root, role_id)
+    _, role = api.role_package(root, role_id, config_path=config_path)
     allowed = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
     project = None
     if card_id is not None:

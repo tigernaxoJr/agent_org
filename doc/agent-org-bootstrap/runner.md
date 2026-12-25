@@ -69,7 +69,7 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 
 ### 專案指令
 
-`projects.yaml` 可選填 `setup`（例如 `uv sync`）：Runner 每次建好或沿用 worktree 後、啟動執行者前，在沙盒外於 worktree 執行它，輸出寫入 run 目錄的 `setup.log`。失敗時該 run 記為失敗，不啟動執行者；worktree 內有待解決的衝突時例外。從 UI 登記專案時，`setup`、`test`、`lint` 留空會依專案檔案自動偵測（`uv.lock` 或含 `[project]` 的 `pyproject.toml` → `uv sync`，依內容再加 `uv run pytest`、`uv run ruff check`；`package.json` → 依 lockfile 選 `npm ci`、`pnpm install --frozen-lockfile` 等，只偵測安裝指令，因為 `test`／`lint` 不經 shell 執行）。
+專案可由 `projects.yaml` 預設定義，或透過 UI／API 登記至本機 `settings.db`（兩者合併讀取）。專案設定可選填 `setup`（例如 `uv sync`）：Runner 每次建好或沿用 worktree 後、啟動執行者前，在沙盒外於 worktree 執行它，輸出寫入 run 目錄的 `setup.log`。失敗時該 run 記為失敗，不啟動執行者；worktree 內有待解決的衝突時例外。從 UI 登記專案時，`setup`、`test`、`lint` 留空會依專案檔案自動偵測（`uv.lock` 或含 `[project]` 的 `pyproject.toml` → `uv sync`，依內容再加 `uv run pytest`、`uv run ruff check`；`package.json` → 依 lockfile 選 `npm ci`、`pnpm install --frozen-lockfile` 等，只偵測安裝指令，因為 `test`／`lint` 不經 shell 執行）。
 
 `setup` 產生或改動的檔案不算卡片的變更，除非執行者後來又改了它。檢查指令產生的檔案在檢查後移除；若檢查指令改動的是這張卡提交的檔案則打回，因為通過檢查的內容和提交的不同。
 

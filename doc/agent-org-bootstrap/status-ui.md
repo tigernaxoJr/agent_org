@@ -69,7 +69,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/onboarding` | `{steps:[{id,done}]}`，順序為 `login`、`project`、`chat`。登入須為職位允許的 provider，對話須完成至少一輪。 |
 | `GET /api/roles/models?refresh=1` | 各 CLI 可選的模型：`{<cli>:{source,supports_effort,models:[{model,label,efforts,default_effort}]}}`。`source` 為 `cli` 表示清單取自 CLI 的 `list_models`（伺服器快取 10 分鐘，取不到時快取 1 分鐘，`refresh=1` 重取），否則為 `catalog`，只含 `providers.yaml` 的等級模型與執行紀錄裡看過的模型。職位頁的模型與 effort 下拉選單用這份清單，另有「自訂」可輸入其他名稱。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
-| `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 要是本機 Git 工作目錄的絕對路徑，預設分支自動偵測。回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
+| `POST /api/projects` | 接受 `{id,repo,test?,lint?,auto_merge?}`。repo 要是本機 Git 工作目錄的絕對路徑，預設分支自動偵測。寫入本機 `settings.db`（不改寫 `projects.yaml`），回傳 201 與新增的公開專案物件，重複 id 回傳 409，校驗失敗不寫入。 |
 | `GET /api/chat?after=N&limit=M` | `{busy,provider,earlier,messages}`。`limit` 只取最近 M 輪，`earlier` 表示還有更早的訊息沒有回傳。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。停止或失敗的那一輪保留已顯示的文字，回覆標 `partial:true`；失敗原因在使用者訊息的 `error`。由外部 agent 送出的訊息另含 `author`。未指定 `after` 時從頭回傳。 |
 | `POST /api/chat` | 接受 `{text,provider?}`，回傳 202 與 `{turn}`；已有一輪進行時回傳 409。省略 provider 時用職位路由。 |
 | `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。閒置約 5 秒送一行 SSE 註解，用來發現已關閉的連線。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |
@@ -89,15 +89,15 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | 端點 | 動作 |
 |---|---|
 | `POST /roles/{id}/approve` | 職位 `draft → active`：同時改 `role.yaml` 與 `registry.yaml`（保留註解），寫入前在副本上跑與 `org validate` 相同的校驗，失敗就不寫入並回傳相對路徑的錯誤 |
-| `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由。可只提交要變更的欄位，覆寫欄位送空字串可清除。同步更新 registry 的鏡像欄位，保留註解與版本號，寫入前以同樣方式校驗。 |
+| `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由覆寫並存入本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`，職位版本號不變）。可只提交要變更的欄位，覆寫欄位送空字串可清除，寫入前依 `schemas/role.schema.json` 校驗。 |
 | `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
 | `POST /cards/{id}/resolve` | 把請人處理（`human_action`）或申請職位（`role_request`）的卡標為已處理，`queued`、`blocked` → `done`。一般工作卡回傳 409，只能由檢查完成 |
-| `POST /settings/concurrency` | 改 `runner/config.yaml` 的 `limits.max_concurrency`（1–32）。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
+| `POST /settings/concurrency` | 更新本機 `settings.db` 的 `max_concurrency`（1–32），不改寫 `runner/config.yaml`。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
 | `POST /settings/review` | 獨立審查開關，同 `org review on|off` |
 | `POST /dispatch` | 接受 `{enabled}`，暫停或恢復派工，同 `org stop`、`org resume-dispatch` |
 | `POST /tokens` | 接受 `{name}`，建立外部 agent 的存取權杖並回傳 `{name,token}`。權杖只在這次回應出現 |
 | `POST /tokens/{name}/revoke` | 撤銷權杖，立即生效 |
-| `POST /settings/runtime` | 接受 `{action,path,confirm?}`。`create` 建立空白 runtime，`switch` 使用現有 runtime，`delete` 永久刪除指定 runtime，須將 `confirm` 設為相同路徑。回傳 202 與操作識別碼。內建 Runner 等已開始的工作完成，網頁在原網址重新連線。`create` 沿用目前的獨立審查設定。刪除目前的 runtime 會先切到空白目錄；沒有刪完時，舊路徑會留在「上個路徑」供再次刪除。路徑不能用時回傳 400 與原因，例如和已登記的專案重疊、在另一個 runtime 裡面，或要刪的目錄含有不是 Agent Org 建立的內容。目標的資料庫打不開時維持原本的 runtime。 |
+| `POST /settings/runtime` | 接受 `{action,path,confirm?}`。`create` 建立空白 runtime，`switch` 使用現有 runtime，`delete` 永久刪除指定 runtime，須將 `confirm` 設為相同路徑。作用中的 `runtime_root` 存入本機 `settings.db`（不改寫 `runner/config.yaml`）。回傳 202 與操作識別碼。內建 Runner 等已開始的工作完成，網頁在原網址重新連線。`create` 沿用目前的獨立審查設定。刪除目前的 runtime 會先切到空白目錄；沒有刪完時，舊路徑會留在「上個路徑」供再次刪除。路徑不能用時回傳 400 與原因，例如和已登記的專案重疊、在另一個 runtime 裡面，或要刪的目錄含有不是 Agent Org 建立的內容。目標的資料庫打不開時維持原本的 runtime。 |
 | `POST /login` | 依 profile 啟動與 `org login` 相同的流程：Windows 開新的終端機視窗；其他平台或 UI 不是用預設設定啟動時，只回傳要執行的指令。系統不經手憑證 |
 
 另有唯讀的 `GET /settings`、`GET /audit`。設定會回傳派工狀態、存取權杖的名稱與使用時間、目前的 runtime 路徑、上一個可快速選取的路徑，以及最近一次 runtime 操作的結果。每次成功的寫入都追加到目前 runtime 的 `audit.jsonl`（`time`、`who`、`action`、`target`、`detail`）；`who` 是 `human-ui`、`human-cli`、`orchestrator` 或 `agent:<權杖名稱>`；`/audit` 不回傳備註內容。

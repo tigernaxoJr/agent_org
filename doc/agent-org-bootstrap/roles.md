@@ -91,7 +91,7 @@ skills:
   - {path: org-skills/verification-gate}
 ```
 
-`routing.models` 以 `allowed_cli` 裡的 CLI 為鍵。每個 CLI 可設定 `model`（非空字串）或 `effort`（小寫英數與 `-`，例如 `low`、`xhigh`；可用值依 CLI 與模型而定，網頁上的選項取自 CLI 的模型清單）。覆寫優先於卡片與職位的等級對應，省略的欄位沿用等級預設。Runner 只會傳送 adapter 支援的 effort，並以選定的模型名稱比對額度群組。草稿與啟用職位都可在網頁調整路由，職位版本號維持原值。
+`routing.models` 以 `allowed_cli` 裡的 CLI 為鍵。每個 CLI 可設定 `model`（非空字串）或 `effort`（小寫英數與 `-`，例如 `low`、`xhigh`；可用值依 CLI 與模型而定，網頁上的選項取自 CLI 的模型清單）。覆寫優先於卡片與職位的等級對應，省略的欄位沿用等級預設。Runner 只會傳送 adapter 支援的 effort，並以選定的模型名稱比對額度群組。草稿與啟用職位都可在網頁調整路由，覆寫值存於本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`），職位版本號維持原值。
 
 `session` 區塊的語意見 [session.md](session.md)。
 

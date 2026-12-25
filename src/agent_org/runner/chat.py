@@ -18,7 +18,7 @@ from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.board import Board, RunLog
-from agent_org.config import load_config, load_projects, projects_file
+from agent_org.config import load_config, load_effective_projects
 from agent_org.mcp_server import mcp_command
 from agent_org.runner.dispatch import headless_log
 from agent_org.runner.outbox import archive, ingest
@@ -162,7 +162,7 @@ class Chat:
     ) -> int:
         if not isinstance(text, str) or not text.strip() or len(text) > 12000 or "\0" in text:
             raise ChatRefused("訊息要有 1 到 12000 個字。")
-        _, role = api.role_package(self.root, _ROLE)
+        _, role = api.role_package(self.root, _ROLE, config_path=self.config_path)
         if provider is not None and (
             provider not in PROVIDERS or provider not in role["routing"]["allowed_cli"]
         ):
@@ -227,9 +227,8 @@ class Chat:
         return self.store.chat_cancelled(self.lane, turn)
 
     def _context(self) -> str:
-        projects = projects_file(self.root, self.config_path)
         return json.dumps({
-            "registered_project_ids": sorted(load_projects(projects)) if projects.is_file() else [],
+            "registered_project_ids": sorted(load_effective_projects(self.root, self.config_path)),
             "active_role_ids": sorted(
                 entry["id"] for entry in api.roles(self.root) if entry["status"] == "active"
             ),
@@ -241,7 +240,7 @@ class Chat:
     ) -> tuple[str, str, RunLog, tuple[str, ...] | None]:
         config = load_config(self.config_path)
         router = ProviderRouter(self.root, config, self.registry, store=self.store)
-        role_dir, role = api.role_package(self.root, _ROLE)
+        role_dir, role = api.role_package(self.root, _ROLE, config_path=self.config_path)
         candidates = [
             name for name in PROVIDERS if name in ([provider] if provider else role["routing"]["allowed_cli"])
         ]

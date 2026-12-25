@@ -6,3 +6,7 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+/runner/settings.db
+/runner/settings.db-wal
+/runner/settings.db-shm
+/runner/settings.db-journal

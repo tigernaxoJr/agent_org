@@ -6,7 +6,14 @@ import pytest
 import yaml
 
 from agent_org.board import Board
-from agent_org.config import load_config, load_projects, read_yaml
+from agent_org.config import (
+    load_config,
+    load_effective_projects,
+    load_max_concurrency,
+    load_projects,
+    read_yaml,
+)
+from agent_org.settings import SettingsStore, settings_path
 
 
 def _write_config(path, runtime_root, **limits):
@@ -96,3 +103,83 @@ def test_yaml_is_parsed_again_only_after_a_change(tmp_path, monkeypatch):
     path.write_text("roles: [4]", encoding="utf-8")
     os.utime(path, ns=(stamp, stamp))
     assert read_yaml(path) == {"roles": [4]}
+
+
+def test_org_data_dir_uses_settings_db_without_modifying_yaml(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_org.config._temp_roots", lambda: set())
+    data = tmp_path / "data"
+    monkeypatch.setenv("ORG_DATA_DIR", str(data))
+    root = tmp_path / "org"
+    config_path = root / "runner" / "config.yaml"
+
+    # Works even without config.yaml (for example a fresh Docker container with ORG_DATA_DIR).
+    config = load_config(config_path)
+    assert config.runtime_root == (data / "runtime").resolve()
+    assert config.limits.max_concurrency == 2
+    assert not settings_path(config_path).exists()
+
+    store = SettingsStore.for_config(config_path)
+    assert store.path == (data / "settings.db").resolve()
+    other_runtime = (data / "other-runtime").resolve()
+    store.set_setting("runtime_root", other_runtime.as_posix())
+    store.set_setting("max_concurrency", 6)
+    store.add_project({
+        "id": "app",
+        "repo": str((tmp_path / "app").resolve()),
+        "default_branch": "main",
+        "test": "pytest",
+    })
+
+    updated = load_config(config_path)
+    assert updated.runtime_root == other_runtime
+    assert updated.limits.max_concurrency == 6
+    assert load_max_concurrency(config_path) == 6
+    projects = load_effective_projects(root, config_path)
+    assert projects["app"].repo == (tmp_path / "app").resolve()
+    assert not config_path.exists()
+
+
+def test_org_data_dir_seeds_and_persists_roles_outside_repo(tmp_path, monkeypatch):
+    import shutil
+
+    from agent_org import api
+    from agent_org.api.actions import Actions
+    from agent_org.roles_admin import propose_role
+    from agent_org.runner.prompt import fixed_prefix, load_skills
+
+    monkeypatch.setattr("agent_org.config._temp_roots", lambda: set())
+    repo = Path(__file__).resolve().parents[1]
+    org_root = tmp_path / "app"
+    shutil.copytree(repo / "roles", org_root / "roles")
+    shutil.copytree(repo / "org-skills", org_root / "org-skills")
+    seed_registry = (org_root / "roles" / "registry.yaml").read_bytes()
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("ORG_DATA_DIR", str(data))
+    config = load_config(org_root / "runner" / "config.yaml")
+    store = Board.from_config(config)
+
+    # First access seeds <ORG_DATA_DIR>/roles from <app>/roles.
+    assert [entry["id"] for entry in api.roles(org_root)] == ["orchestrator"]
+    assert (data / "roles" / "registry.yaml").is_file()
+
+    # Proposing and approving a role writes only under <ORG_DATA_DIR>/roles.
+    role = dict(read_yaml(repo / "roles" / "orchestrator" / "role.yaml"))
+    role.update(id="reviewer", title="Reviewer", tools={"allow": ["read_repo"], "deny": []})
+    role["skills"] = []
+    outcome = propose_role(
+        {"role": role, "soul": "Review code carefully.\n"},
+        root=org_root,
+        runtime_root=config.runtime_root,
+        who="orchestrator",
+    )
+    assert outcome["ok"] is True
+    actions = Actions(store, org_root)
+    assert actions.approve_role("reviewer")["status"] == "active"
+
+    # Repo's roles/ stays untouched; active role loads and assembles prompts from <ORG_DATA_DIR>/roles.
+    assert (org_root / "roles" / "registry.yaml").read_bytes() == seed_registry
+    assert not (org_root / "roles" / "reviewer").exists()
+    role_dir, active = api.role_package(org_root, "reviewer")
+    assert role_dir == (data / "roles" / "reviewer").resolve()
+    assert "Review code carefully." in fixed_prefix(org_root, role_dir, load_skills(org_root, active))
