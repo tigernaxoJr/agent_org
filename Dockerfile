@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --create-home --shell /bin/bash org \
+RUN useradd --uid 1000 --create-home --shell /bin/bash org \
     && mkdir -p /app /data /workspace \
     && chown -R org:org /app /data /workspace
 

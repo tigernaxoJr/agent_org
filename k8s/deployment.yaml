@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-org
+  namespace: agent-org
+spec:
+  # SQLite + runtime file locks require a single writer Pod.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent-org
+  template:
+    metadata:
+      labels:
+        app: agent-org
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: agent-org
+          # Replace with your registry image (e.g. ghcr.io/<you>/agent-org:latest)
+          # or import the locally built image into k3s with `k3s ctr images import`.
+          image: agent-org:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8766
+          env:
+            - name: ORG_DATA_DIR
+              value: /data
+            - name: ORG_PUBLIC_ORIGIN
+              value: https://tigernaxo.com
+            - name: ORG_BASE_PATH
+              value: /ai
+            - name: TZ
+              value: Asia/Taipei
+          envFrom:
+            - secretRef:
+                name: agent-org-secret
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: home
+              mountPath: /home/org
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: agent-org-data
+        - name: home
+          persistentVolumeClaim:
+            claimName: agent-org-home
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-org-workspace

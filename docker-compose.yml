@@ -8,6 +8,10 @@ services:
     # Bind only to host loopback; Host/Origin checks still enforce localhost / 127.0.0.1.
     ports:
       - "127.0.0.1:8766:8766"
+    # Optional: load ORG_ADMIN_USER / ORG_ADMIN_PASSWORD / ORG_PUBLIC_ORIGIN from .env (see .env.example).
+    env_file:
+      - path: .env
+        required: false
     environment:
       ORG_DATA_DIR: /data
       TZ: Asia/Taipei
