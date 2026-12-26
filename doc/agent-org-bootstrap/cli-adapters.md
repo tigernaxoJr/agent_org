@@ -128,6 +128,8 @@ capabilities:
 
 沙盒、工具限制、MCP 的細節與 Runner 建議：[提案 04](../../proposal/04-cli-sandbox-mcp/cli-sandbox-mcp.md)。
 
+2026-12-26 在 k3s 驗證 codex-cli 0.180.0。stdio 子行程未繼承 Agent Org 的資料目錄設定時，看板工具握手失敗，對話仍可能繼續。Runner 現在把資料路徑放在伺服器啟動參數，並用 `mcp_servers.org.required=true` 要求看板工具完成初始化。無頭執行加上 `--disable apps --disable plugins --disable in_app_local_automation`，避免把 Codex 的應用工具和提醒功能帶進調度。[`required` 參考](https://developers.openai.com/docs/config-file/config-reference)
+
 實驗數據：[提案 01 附錄 A](../../proposal/01-roles-sessions-context/roles-sessions-context.md)、[提案 02 附錄 A](../../proposal/02-providers-capacity-ui/providers-capacity-ui.md)。
 
 ## ACP 實測對照

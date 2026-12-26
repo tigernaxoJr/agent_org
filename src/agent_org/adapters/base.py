@@ -33,6 +33,7 @@ class RunError(StrEnum):
     AUTH = "auth"
     QUOTA = "quota"
     SESSION_BUSY = "session_busy"
+    BOARD_UNAVAILABLE = "board_unavailable"
     TOO_LONG = "too_long"
     OTHER = "other"
 

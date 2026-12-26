@@ -9,8 +9,10 @@ import pytest
 from agent_org import api
 from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
 from agent_org.board import Board
+from agent_org.cli import main
 from agent_org.config import load_effective_projects, read_yaml
-from agent_org.mcp_server import create_server
+from agent_org.mcp_server import create_server, mcp_command
+from agent_org.mcp_stdio import ToolServer
 from agent_org.runner.outbox import ingest
 from agent_org.runner.worktree import git
 
@@ -63,6 +65,30 @@ def test_orchestrator_registers_project_over_mcp(org, repo):
     )
     again = server.call("register_project", {"id": "home-prism", "repo": str(repo)})
     assert again == {"ok": False, "error": "這個專案代號已被使用。"}
+
+
+def test_mcp_command_keeps_the_same_board_when_client_filters_environment(org, tmp_path, monkeypatch, card):
+    root, _ = org
+    data = tmp_path / "instance"
+    workspace = tmp_path / "work"
+    store = Board(data / "runtime" / "board.db")
+    turn, run_id = store.begin_chat("human:test", "請開卡及提議職位")
+    monkeypatch.setenv("ORG_DATA_DIR", str(data))
+    monkeypatch.setenv("ORG_WORKSPACE_DIR", str(workspace))
+    command = mcp_command(root, root / "runner" / "config.yaml", "orchestrator", run_id)
+    monkeypatch.delenv("ORG_DATA_DIR")
+    monkeypatch.delenv("ORG_WORKSPACE_DIR")
+    monkeypatch.setattr("agent_org.config._temp_roots", set)
+
+    def submit(server):
+        assert server.call("propose_role", {"spec": role_spec("architect")})["ok"]
+        server.call("write_task_card", {"card": card})
+
+    monkeypatch.setattr(ToolServer, "serve", submit)
+    assert main(command[3:]) == 0
+    assert store.chat_cards(run_id)[0]["id"] == card["id"]
+    assert store.chat_turn("human:test", turn)["status"] == "running"
+    assert next(entry for entry in api.roles(root) if entry["id"] == "architect")["status"] == "draft"
 
 
 def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card, tmp_path):

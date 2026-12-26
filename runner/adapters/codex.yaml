@@ -13,7 +13,7 @@ capabilities:
   version: {cmd: [codex, --version]}
   run_headless:
     cmd: [codex, exec, --json, -c, approval_policy=never]
-    extra: [--skip-git-repo-check] # recorded exec help
+    extra: [--skip-git-repo-check, --disable, apps, --disable, plugins, --disable, in_app_local_automation]
     test: tests/test_live.py
   interactive: {cmd: [codex]}
   headless_text_stream: {event: agent_message}
@@ -69,15 +69,18 @@ capabilities:
     command: [-c, 'mcp_servers.{server}.command={encoded_command}']
     argv: [-c, 'mcp_servers.{server}.args={encoded_argv}']
     approval: [-c, 'mcp_servers.{server}.default_tools_approval_mode="approve"']
+    required: [-c, 'mcp_servers.{server}.required=true']
     # Defense in depth. The trusted server must enforce its own role permissions.
     tools: [-c, 'mcp_servers.{server}.enabled_tools={encoded_tools}']
   isolate_user_config: false
   error_signatures:
+    board_unavailable: ['required MCP servers failed to initialize: org:']
     auth: ['not logged in', 'authentication required', 'invalid api key']
     quota: ['usage limit (?:reached|exceeded)', 'insufficient.quota', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
     session_busy: ['already has an active writer']
 notes:
   - Workspace write includes the system temporary directory.
   - Preserve Windows sandbox configuration. A dedicated profile controls inherited hooks, MCP and plugins.
-  - MCP enabled_tools, quota error signatures and interactive delivery still need live verification.
+  - Codex 0.180.0 on Linux verified required board startup and disabled app tools for headless runs.
+  - Quota error signatures and interactive delivery still need live verification.
   - A resumed thread with no known usage baseline reports unknown usage.

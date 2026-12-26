@@ -85,6 +85,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--role", required=True)
             sub.add_argument("--card")
             sub.add_argument("--run-id", help=argparse.SUPPRESS)
+            sub.add_argument("--data-dir", type=Path, help=argparse.SUPPRESS)
+            sub.add_argument("--workspace-dir", type=Path, help=argparse.SUPPRESS)
         elif command == "runner":
             sub.add_argument("--once", action="store_true")
         elif command == "review":
@@ -141,6 +143,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     root = args.root.resolve()
+    if args.command == "mcp":
+        for name, directory in (("ORG_DATA_DIR", args.data_dir), ("ORG_WORKSPACE_DIR", args.workspace_dir)):
+            if directory is not None:
+                os.environ[name] = str(directory)
     load_dotenv(root / ".env")
     config_path = args.config or root / "runner" / "config.yaml"
     guards = ExitStack()

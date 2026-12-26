@@ -357,6 +357,10 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
                 context = json.loads(context.split("\n\n## User message", 1)[0])
                 assert context["registered_project_ids"] == ["example"]
                 assert "orchestrator" in context["active_role_ids"]
+                assert {"id": "reviewer", "title": "Code Reviewer", "status": "draft", "capabilities": ["review"]} in (
+                    context["role_directory"]
+                )
+                assert "human_action" in request.prompt or "human_action" in request.instructions
                 entered.set()
                 assert release.wait(8)
                 request.on_text("First ")

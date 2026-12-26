@@ -412,6 +412,7 @@ class ManifestAdapter:
             args = []
             for key in ("command", "argv", "approval"):
                 args.extend(self._format(spec[key], **values))
+            args.extend(self._format(spec.get("required", []), **values))
             if tools is not None:
                 args.extend(self._format(spec["tools"], **values))
             return args

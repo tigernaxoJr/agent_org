@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from threading import Event
 
@@ -181,12 +182,23 @@ def test_codex_command(process, prompts, tmp_path):
     assert "shell_tool" in argv
     assert "model_auto_compact_token_limit=170000" in argv
     assert 'mcp_servers.org.default_tools_approval_mode="approve"' in argv
+    assert "mcp_servers.org.required=true" in argv
     assert 'mcp_servers.org.enabled_tools=["get_card"]' in argv
+    assert {"apps", "plugins", "in_app_local_automation"} <= {
+        feature for flag, feature in pairwise(argv) if flag == "--disable"
+    }
     assert json.loads(next(x.split("=", 1)[1] for x in argv if x.startswith("developer_instructions="))) == (
         'Use "care".\nBegin.'
     )
     assert "--ignore-user-config" not in argv
     assert not any("dangerously" in part for part in argv)
+
+
+def test_required_board_startup_failure(process, tmp_path):
+    _, outputs = process
+    outputs.append((1, "", "required MCP servers failed to initialize: org: connection closed"))
+    result = codex().run_headless(RunRequest("work", tmp_path, 5, mcp_cmd=("python", "board.py")))
+    assert result.error is RunError.BOARD_UNAVAILABLE
 
 
 def test_headless_assistant_stream_contracts(process, tmp_path):

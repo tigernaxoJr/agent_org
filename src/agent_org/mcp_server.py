@@ -1,6 +1,7 @@
 """Role-scoped stdio tools for Agent Org."""
 
 import logging
+import os
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -17,6 +18,7 @@ from agent_org.index import Filters, Kind, KnowledgeIndex
 from agent_org.mcp_stdio import Schema, ToolServer
 from agent_org.roles_admin import propose_role as save_role_proposal
 from agent_org.runner.prompt import load_skills
+from agent_org.settings import data_dir
 from agent_org.validation import card_error, tool_schemas, validate_lesson
 
 LOG = logging.getLogger(__name__)
@@ -53,6 +55,11 @@ def mcp_command(
         "--run-id",
         run_id,
     )
+    # Some MCP clients only inherit a small set of environment variables.
+    if directory := data_dir():
+        command += ("--data-dir", str(directory))
+    if workspace := os.environ.get("ORG_WORKSPACE_DIR", "").strip():
+        command += ("--workspace-dir", str(Path(workspace).expanduser().resolve()))
     return command if card_id is None else (*command, "--card", card_id)
 
 

@@ -36,6 +36,7 @@ _RUN_ERRORS = {
     RunError.AUTH: "{account} 的登入已失效。請到帳號頁重新登入，再送一次。",
     RunError.QUOTA: "{account} 的額度用完了。請改用其他服務，或等額度恢復後再送一次。",
     RunError.SESSION_BUSY: "{account} 的對話正被另一個程式使用。請稍後再送一次，或開新對話。",
+    RunError.BOARD_UNAVAILABLE: "{account} 連不上 Agent Org 看板。這輪無法開卡或提出職位草稿，請再試一次。",
 }
 # A probe this recent is reused, so most messages start the CLI at once.
 _PROBE_SECONDS = 60
@@ -45,6 +46,19 @@ _RECENT_ROUNDS = 20
 _POLL_SECONDS = 1.0
 _PING_SECONDS = 5.0
 _ROUTE_FIELDS = ("provider", "profile", "model", "effort")
+_WORKFLOW = """## 調度工作流程
+
+使用 Agent Org 的看板工具落實使用者的交辦。像「開始做」、「盯進度」或把前面談好的事付諸執行，
+都是交辦。先查現有卡片。目標專案和下一步已清楚時，這一輪就開卡並回報系統給的編號。
+若下一步需要使用者自己辦理，開一張 human_action 卡交給使用者，role_id 填 orchestrator。
+若有可交給 AI 的工作，就選合適的啟用職位。缺合適職位時，依 role-design 提交草稿，讓使用者核准。
+已有合適的待核准草稿就指出它。可以先開待人處理的卡；執行卡須等對應職位啟用。
+如果還無法確定是哪個已登記的專案，先問一個問題確認專案，再開卡。若專案尚未建立，
+可以請使用者在「設定 → 專案」建立空白專案。
+
+看板和職位工具的回傳才是實際紀錄。開卡或送草稿失敗時，依錯誤補正再試；仍失敗就回報具體原因。
+一般詢問可直接回答。Agent Org 的對話沒有定期提醒功能，請用看板記下後續要追蹤的事項。
+"""
 
 
 def _route_details(row: dict[str, Any]) -> dict[str, Any]:
@@ -232,11 +246,14 @@ class Chat:
         return self.store.chat_cancelled(self.lane, turn)
 
     def _context(self) -> str:
+        roles = api.roles(self.root)
         return json.dumps({
             "registered_project_ids": sorted(load_effective_projects(self.root, self.config_path)),
-            "active_role_ids": sorted(
-                entry["id"] for entry in api.roles(self.root) if entry["status"] == "active"
-            ),
+            "active_role_ids": sorted(entry["id"] for entry in roles if entry["status"] == "active"),
+            "role_directory": [
+                {key: entry[key] for key in ("id", "title", "status", "capabilities")}
+                for entry in roles if entry["status"] in ("active", "draft")
+            ],
         }, ensure_ascii=False)
 
     def _execute(
@@ -308,7 +325,7 @@ class Chat:
             for skill in skills.values():
                 if skill.preload:
                     self.store.record_skill(_ROLE, run_id, skill.log_entry(), card_id=None)
-            prefix = fixed_prefix(self.root, role_dir, skills)
+            prefix = fixed_prefix(self.root, role_dir, skills) + "\n" + _WORKFLOW
             system = prefix if Capability.SYSTEM_INSTRUCTIONS in caps else ""
             context = f"## Current org context\n\n{self._context()}\n\n## User message\n\n{text}"
             request = RunRequest(
