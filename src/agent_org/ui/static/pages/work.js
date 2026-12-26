@@ -161,7 +161,7 @@ function taskItem({ card }, solo, opened) {
 function message(row) {
   const mine = row.role === "user";
   return h("article", { class: cls("talk", mine && "is-mine") },
-    h("header", null, h("strong", null, mine ? "你" : "調度助理"), rel(row.at)),
+    h("header", null, h("strong", null, mine ? "你" : "執行長"), rel(row.at)),
     mine ? h("p", null, publicText(row.text)) : h("div", { class: "md" }, renderMarkdown(row.text)),
     row.error ? h("p", { class: "bad-text small" }, row.error)
       : mine && ["stopped", "error"].includes(row.status) ? h("p", { class: "muted small" }, row.status === "stopped" ? "已停止這次安排，可以再說一次。" : "這次沒有完成，可以再說一次。") : null);
@@ -169,9 +169,9 @@ function message(row) {
 
 const PLACE = (card) => (needsPerson(card) ? 0 : { claimed: 1, in_review: 2, queued: 3, done: 4 }[card.state] ?? 5);
 const ASK_TEXT = {
-  to_review: ["哪裡要改？寫下來，調度助理會安排修改。", "要求修改"],
+  to_review: ["哪裡要改？寫下來，執行長會安排修改。", "要求修改"],
   running: ["想補充或改變方向？", "送出補充"],
-  needs_you: ["要換個方向？直接告訴調度助理。", "送出"],
+  needs_you: ["要換個方向？直接告訴執行長。", "送出"],
   accepted: ["還想調整什麼？", "要求修改"],
 };
 
@@ -254,7 +254,7 @@ function mountWork(root, route) {
       await post("/chat", { text: area.value, request: work.id });
       area.value = "";
       wantsForm = false;
-      toast("已交給調度助理安排。");
+      toast("已交給執行長安排。");
     });
   }
   area.addEventListener("input", controls);
@@ -284,11 +284,11 @@ function mountWork(root, route) {
     const last = rows.at(-1);
     replying = last?.role === "user" && last.status === "running";
     drawTalks([...rows, ...(replying ? [{ waiting: true, at: last.at }] : [])], (row) => row.turn ?? "waiting", (row) => row.waiting
-      ? h("div", { class: "msg-waiting", role: "status" }, h("span", { class: "live-dot" }), "調度助理正在安排", h("span", { class: "mono", "data-started": Math.round(row.at) }, "")) : message(row));
+      ? h("div", { class: "msg-waiting", role: "status" }, h("span", { class: "live-dot" }), "執行長正在安排", h("span", { class: "mono", "data-started": Math.round(row.at) }, "")) : message(row));
     layout.classList.toggle("is-solo", !rows.length);
     talkCount.textContent = rows.length ? `${rows.length} 則` : "";
     const [placeholder, label] = ASK_TEXT[work.status] ?? ASK_TEXT.running;
-    area.placeholder = replying ? "調度助理回覆後可以繼續補充" : placeholder;
+    area.placeholder = replying ? "執行長回覆後可以繼續補充" : placeholder;
     change.lastChild.textContent = label;
     opener.lastChild.textContent = work.status === "accepted" ? "要求修改" : "補充或改變方向";
     note.textContent = work.status === "to_review" ? "接受只代表你看過了，不會再更動檔案" : "";

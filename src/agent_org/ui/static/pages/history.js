@@ -316,7 +316,7 @@ function requestPanel(card, keep) {
   }));
   return h("div", { class: "blocked" },
     h("div", null, h("strong", null, icon("alert", 16), card.kind === "human_action" ? "這個任務在等你動手" : "這是新職位的申請"),
-      h("p", null, card.kind === "human_action" ? "照描述處理好之後，把它標為已處理。" : "可以在對話裡請調度助理設計這個職位，或直接結案。")),
+      h("p", null, card.kind === "human_action" ? "照描述處理好之後，把它標為已處理。" : "可以在對話裡請執行長設計這個職位，或直接結案。")),
     control);
 }
 

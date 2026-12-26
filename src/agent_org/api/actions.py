@@ -593,7 +593,7 @@ class Actions:
             raise ActionError(409 if isinstance(error, ChatBusy) else 400, str(error)) from error
         except (ValueError, ValidationError, yaml.YAMLError) as error:
             LOG.exception("Could not start the conversation")
-            raise ActionError(409, "調度助理的職位設定不正確，請先用 org validate 檢查 roles 資料夾。") from error
+            raise ActionError(409, "執行長的職位設定不正確，請先用 org validate 檢查 roles 資料夾。") from error
         raise ActionError(404, "沒有這個操作。")
 
     def approve_role(self, role_id: str) -> dict[str, Any]:

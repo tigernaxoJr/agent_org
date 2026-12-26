@@ -66,7 +66,7 @@ export function nowText(request) {
   if (active) return `${active.role_id ? roleName(active.role_id) : "AI 員工"}${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
   const waiting = cards.find((card) => card.state === "queued");
   if (waiting) return waitReason(waiting) ?? "排隊中，等 AI 員工接手";
-  return "調度助理正在安排修改";
+  return "執行長正在安排修改";
 }
 
 export function requestRow(request, { showProject = false } = {}) {

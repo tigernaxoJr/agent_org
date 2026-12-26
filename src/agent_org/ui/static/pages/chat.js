@@ -1,4 +1,4 @@
-// 對話：與調度助理交代工作。首次使用時先帶使用者完成登入與登記專案。
+// 對話：與執行長交代工作。首次使用時先帶使用者完成登入與登記專案。
 
 import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
@@ -71,7 +71,7 @@ function onboarding() {
       form,
       h("a", { class: "link", href: "#/settings/projects?import=1" }, "匯入現有專案")),
     chat: h("div", { class: "guide-body" },
-      h("p", null, "告訴調度助理你想達成什麼，它會拆成任務並派給合適的職位。"),
+      h("p", null, "告訴執行長你想達成什麼，它會拆成任務並派給合適的職位。"),
       h("a", { class: "btn btn-primary guide-start", href: "#/chat" }, "開始對話")),
   };
   const titles = { login: "登入 AI 帳號", project: "建立專案", chat: "開始對話" };
@@ -219,7 +219,7 @@ function assistantRow(message, pending = false) {
   const waiting = pending
     ? h("div", { class: "msg-waiting", role: "status" }, h("span", { class: "live-dot" }), "正在準備回覆", h("span", { class: "mono", "data-started": Math.round(message.at) }, "0s"))
     : null;
-  const root = h("article", { class: cls("msg", pending && "is-streaming"), "aria-label": "調度助理" }, waiting, body, cards, foot);
+  const root = h("article", { class: cls("msg", pending && "is-streaming"), "aria-label": "執行長" }, waiting, body, cards, foot);
   let textKey;
   let cardKey;
   const update = (value) => {
@@ -275,7 +275,7 @@ export default {
     const welcome = h("div", { class: "welcome" },
       monogram("orchestrator", { size: 44 }),
       h("h2", null, "今天要完成什麼？"),
-      h("p", null, "用平常說話的方式描述就好，例如「幫登入頁加上忘記密碼」。調度助理會安排其餘的事。"),
+      h("p", null, "用平常說話的方式描述就好，例如「幫登入頁加上忘記密碼」。執行長會安排其餘的事。"),
       h("ol", { class: "flow" }, [["你說需求", "不用寫規格"], ["AI 分工執行", "拆成任務，交給合適的職位"], ["檢查後交付", "通過檢查才算完成"]].map(([title, note], i) =>
         h("li", null, h("span", { class: "flow-mark" }, String(i + 1)), h("strong", null, title), h("span", null, note)))),
       h("div", { class: "starters" }, STARTERS.map((text) => h("button", { type: "button", class: "starter", onclick: () => fill(text) }, text, icon("arrow", 15)))),
@@ -339,8 +339,8 @@ export default {
     const sideToggle = h("button", { type: "button", class: "btn btn-ghost chat-side-toggle", "aria-expanded": "false", "aria-controls": "chat-side", onclick: () => toggleSide() },
       icon("panel", 16), h("span", null, "未完成的任務"));
     const layout = h("div", { class: "chat", hidden: true },
-      h("header", { class: "chat-bar" }, h("h1", null, "調度助理"), status, h("div", { class: "chat-bar-tools" }, create, sideToggle)),
-      h("section", { class: "chat-main", "aria-label": "與調度助理對話" },
+      h("header", { class: "chat-bar" }, h("h1", null, "執行長"), status, h("div", { class: "chat-bar-tools" }, create, sideToggle)),
+      h("section", { class: "chat-main", "aria-label": "與執行長對話" },
         messages,
         h("div", { class: "chat-dock" }, latestButton, feedback, draftBar, form)),
       side,

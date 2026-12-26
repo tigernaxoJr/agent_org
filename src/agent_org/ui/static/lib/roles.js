@@ -2,7 +2,7 @@
 
 import { publicText } from "./public-text.js";
 
-const BUILT_IN = { orchestrator: "調度助理" };
+const BUILT_IN = { orchestrator: "執行長" };
 let names = new Map();
 
 export function setRoles(roles) {

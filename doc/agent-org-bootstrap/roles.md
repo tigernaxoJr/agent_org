@@ -55,7 +55,7 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 id: orchestrator
 version: "0.1.0"
 status: active                  # draft | active | deprecated
-title: "Task Orchestrator"
+title: "執行長"
 capabilities:
   - planning
   - delegation

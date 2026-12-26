@@ -109,8 +109,9 @@ def create_server(
 
     def propose_role(spec: dict[str, Any]) -> dict[str, Any]:
         """Submit a draft for human approval. Pass role.yaml fields in spec.role and Markdown in
-        spec.soul. The UI shows spec.role.title as the name of the role, so write a short one in
-        the language of the person, such as 後端工程師. Include optional skill references in spec.role.skills.
+        spec.soul. The UI shows spec.role.title as the name of the role, so give a job
+        title for whoever does the work, not a task or a list of duties, in the language of the
+        person: 公司設立專員, not 公司設立研究與進度追蹤. Include optional skill references in spec.role.skills.
         Status and version are assigned by the server.
         """
         return save_role_proposal(spec, root=root, runtime_root=store.path.parent, who=role_id)

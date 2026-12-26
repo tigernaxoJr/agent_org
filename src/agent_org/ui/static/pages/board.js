@@ -5,14 +5,14 @@ import { get, post } from "../lib/api.js";
 import { attentionItems } from "../lib/attention.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { arrange } from "../lib/keyed.js";
-import { HOLD_LABEL, label, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
+import { full, HOLD_LABEL, label, relative, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
-import { monogram, pageHead, rel, stateIcon, tag } from "../lib/ui.js";
+import { monogram, pageHead, stateIcon, tag } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
 const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
 const FIRST_ON_PHONE = ["claimed", "in_review", "blocked", "queued", "done"];
-const COLUMN_LIMIT = { done: 14, blocked: 20 };
+const COLUMN_LIMIT = { done: 8, blocked: 20 };
 const ATTENTION_LIMIT = 4;
 const KIND_LABEL = { human_action: "需要你動手", role_request: "職位申請" };
 const HINT = {
@@ -21,6 +21,13 @@ const HINT = {
   in_review: "正在檢查成果",
   blocked: "等你處理後才能繼續",
   done: "已通過檢查",
+};
+const DEFAULT_STATUS = {
+  queued: "等待接手",
+  claimed: "處理中",
+  in_review: "檢查中",
+  blocked: "需要協助",
+  done: "已完成",
 };
 const EMPTY_TEXT = {
   queued: "目前沒有任務在排隊",
@@ -35,49 +42,54 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 // 已執行秒數每次讀都不同，拿掉它，卡片才不會每次輪詢都重畫。
 const liveRuns = (runs) => new Map((runs ?? []).map(({ elapsed_seconds: _, ...run }) => [run.card_id, { ...run, started: Math.round(run.started_at) }]));
 
-function noteLines(card) {
-  const lines = [];
-  const add = (tone, ...content) => lines.push(h("div", { class: cls("card-note", tone && `tone-${tone}`) }, ...content));
+// 每張卡只有一行狀態，最需要知道的排最前面；放不下的部分留在提示裡。
+function cardStatus(card, run) {
+  if (card.state === "done") {
+    // 退回、重試等過程在任務頁看得到，完成後不再提醒。
+    const text = card.review_skipped ? "已完成，未審查" : DEFAULT_STATUS.done;
+    return { content: [text], text, tone: null };
+  }
+  const parts = [];
+  let tone = null;
+  const add = (nextTone, text) => {
+    parts.push(text);
+    if (nextTone === "bad" || !tone) tone = nextTone;
+  };
   if (KIND_LABEL[card.kind]) add(card.kind === "human_action" ? "bad" : null, KIND_LABEL[card.kind]);
-  if (card.waiting_capacity) add("warn", "等待額度", card.capacity_reset_at ? ["，", rel(card.capacity_reset_at, "額度重置："), "重置"] : "恢復");
+  if (card.waiting_capacity) add("warn", card.capacity_reset_at ? ["等額度，", h("span", { "data-rel": card.capacity_reset_at }, relative(card.capacity_reset_at))] : "等待額度恢復");
   if (card.dispatch_hold) add("warn", label(HOLD_LABEL, card.dispatch_hold));
-  const history = [
-    card.rejection_count ? `退回 ${card.rejection_count} 次` : card.retry_count ? `重試 ${card.retry_count} 次` : null,
-    card.has_lesson ? "附檢討" : null,
-    card.review_skipped ? "未審查" : null,
-  ].filter(Boolean);
-  if (history.length) add(card.rejection_count ? "warn" : null, history.join("，"));
-  return lines;
+  if (card.rejection_count) add("warn", `退回 ${card.rejection_count} 次`);
+  else if (card.retry_count) add(null, `重試 ${card.retry_count} 次`);
+  if (card.has_lesson) add(null, "附檢討");
+  if (card.review_skipped) add(null, "未審查");
+  if (run) parts.push([run.phase === "review" ? "審查：" : "", run.provider ?? "未知服務", run.model ? ` ${run.model}` : ""].join(""));
+  if (!parts.length) parts.push(DEFAULT_STATUS[card.state]);
+  const content = parts.flatMap((part, i) => (i ? ["，", part] : [part]));
+  return { content, text: parts.filter((part) => typeof part === "string").join("，"), tone };
 }
 
+// 五種狀態共用同一個版型，高度一致，掃過去才容易比較。
 function cardItem(card, run, showProject) {
-  const id = h("span", { class: "mono" }, card.id ?? "（無法顯示的 ID）");
-  const props = { href: `#/history/${encodeURIComponent(card.id)}`, "data-key": `card:${card.id}` };
-  if (card.state === "done") {
-    return h("a", { ...props, class: "done-card" },
-      h("span", { class: "done-title" }, card.title ?? card.id),
-      h("span", { class: "card-top" }, id, card.review_skipped ? "未審查" : null),
-    );
-  }
-  return h("a", { ...props, class: cls("card", run && "is-live") },
-    h("span", { class: "card-top" }, id,
-      run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, shortDuration(Date.now() / 1000 - run.started)))
-        : null),
-    h("span", { class: "card-title" }, card.title ?? card.id),
-    h("span", { class: "card-who" },
-      card.role_id ? [monogram(card.role_id, { size: 22 }), h("span", { class: "card-role" }, roleName(card.role_id))] : null,
-      showProject && card.project ? h("span", { class: "card-project", "data-tip": card.project }, card.project) : null),
-    run ? h("span", {
-      class: "card-run",
-      "data-tip": [
-        card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null,
-        `帳號 ${run.profile ?? "—"}`,
-        run.run_id ? `Run ${run.run_id}` : null,
-      ].filter(Boolean).join("\n"),
-    },
-    run.phase === "review" ? "審查：" : null, h("strong", null, run.provider ?? "未知服務"), run.model ? ` ${run.model}` : "",
-    ) : null,
-    noteLines(card),
+  const title = card.title ?? card.id;
+  const status = cardStatus(card, run);
+  const reset = card.waiting_capacity && card.capacity_reset_at;
+  const tip = [
+    status.text || null,
+    reset ? `額度重置：${full(reset)}` : null,
+    run && card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null,
+    run ? `帳號 ${run.profile ?? "—"}` : null,
+    run?.run_id ? `Run ${run.run_id}` : null,
+  ].filter(Boolean).join("\n");
+  return h("a", { href: `#/history/${encodeURIComponent(card.id)}`, "data-key": `card:${card.id}`, class: cls("card", run && "is-live", card.state === "done" && "is-done-card") },
+    h("span", { class: "card-top" },
+      h("span", { class: "card-ref", title: [card.id, card.project].filter(Boolean).join(" · ") }, h("span", { class: "mono" }, card.id ?? "（無法顯示的 ID）"), showProject && card.project ? ` · ${card.project}` : null),
+      run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, shortDuration(Date.now() / 1000 - run.started))) : null),
+    h("span", { class: "card-title", title }, title),
+    h("span", { class: "card-foot" },
+      card.role_id ? monogram(card.role_id, { size: 28 }) : null,
+      h("span", { class: "card-who" },
+        h("span", { class: "card-role" }, card.role_id ? roleName(card.role_id) : "尚未指派"),
+        h("span", { class: cls("card-status", status.tone && `tone-${status.tone}`), "data-tip": tip }, ...status.content))),
   );
 }
 
@@ -203,7 +215,6 @@ export default {
           cards.set(card.id, { key, node, state });
           return node;
         });
-        column.node.classList.toggle("is-empty", !total);
         if (!nodes.length) nodes.push(column.none);
         if (total > shown.length) {
           const query = new URLSearchParams({ state });

@@ -47,7 +47,7 @@ function targetLink(target) {
   return h("span", { class: "muted" }, target === "runner:runtime" ? "執行資料" : kind === "runner" ? "派工設定" : kind === "board" ? "看板設定" : target);
 }
 
-const WHO_LABEL = { "human-ui": "你", "human-cli": "你（命令列）", orchestrator: "調度助理" };
+const WHO_LABEL = { "human-ui": "你", "human-cli": "你（命令列）", orchestrator: "執行長" };
 
 function auditWho(who) {
   if (who?.startsWith("agent:")) return h("span", { class: "mono" }, who.slice(6));
@@ -206,7 +206,7 @@ const TABS = {
   run: ["任務執行", "決定 AI 何時開工、同時做幾件事，以及要不要再審查一次。"],
   agents: ["外部工具", "讓其他 AI 工具替你交辦工作、查看進度。"],
   data: ["資料", "看板、對話與執行紀錄存放的位置。平常不需要調整。"],
-  audit: ["操作紀錄", "最近的設定變更與操作，來自你、調度助理與外部工具。"],
+  audit: ["操作紀錄", "最近的設定變更與操作，來自你、執行長與外部工具。"],
 };
 const tabOf = (route) => (Object.hasOwn(TABS, route.param ?? "") ? route.param : "run");
 

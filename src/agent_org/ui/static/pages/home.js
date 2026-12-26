@@ -69,7 +69,7 @@ export default {
       area.focus();
     } }, icon(name, 15), text)));
     const form = h("form", { class: "composer home-composer", onsubmit: submit }, area,
-      h("div", { class: "composer-tools" }, h("span", { class: "home-note" }, "調度助理會拆成任務，交給合適的 AI 員工"), send));
+      h("div", { class: "composer-tools" }, h("span", { class: "home-note" }, "執行長會拆成任務，交給合適的 AI 員工"), send));
     form.addEventListener("click", (event) => event.target === form && area.focus());
     let sending = false;
 

@@ -20,6 +20,7 @@ directory. Use a unique name, write a temporary file first, and rename it to
   Leave out "id", because the board numbers cards. Give one only so that another card
   in the same reply can name it in "related_cards".
 - propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
+  role.title is a job title in the language of the user, such as 帳務專員, not a task name.
 - register_project: {"kind":"project","project":{"id":"...","repo":"<absolute path>"}}
   with optional "setup", "test" and "lint" commands.
 - create_schedule (orchestrator with permission to open cards): {"kind":"schedule",

@@ -163,10 +163,10 @@ export default {
     function draw() {
       add.disabled = !data.roles.length;
       swap(list,
-        data.roles.length ? null : h("p", { class: "form-hint" }, "先在對話請調度者安排執行職位，並核准職位草稿。"),
+        data.roles.length ? null : h("p", { class: "form-hint" }, "先在對話請執行長安排執行職位，並核准職位草稿。"),
         data.schedules.length
           ? h("ul", null, data.schedules.map((row) => scheduleRow(row, project, data.roles, keep, edit, onSave)))
-          : empty("projects", "還沒有排程", "可在這裡新增，或請調度者從對話安排。"));
+          : empty("projects", "還沒有排程", "可在這裡新增，或請執行長從對話安排。"));
     }
     view.append(
       h("a", { class: "back", href: "#/settings/projects" }, icon("arrow", 15), "專案管理"),

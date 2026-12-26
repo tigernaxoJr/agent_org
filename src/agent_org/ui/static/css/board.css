@@ -1,4 +1,4 @@
-/* 看板：需要處理的事在最上面；空的欄位收窄，寬度留給有工作的欄位。 */
+/* 看板：需要處理的事在最上面；五欄等寬，卡片等高。 */
 
 .board-banner { align-items: center; margin-bottom: 24px; }
 .board-banner .icon { margin-top: 0; }
@@ -11,7 +11,9 @@
 .todo .section-head { justify-content: flex-start; margin-bottom: 8px; }
 .todo-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin: 0; padding: 0; list-style: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--border); box-shadow: var(--shadow-card); }
 .todo-list li { min-width: 0; background: var(--surface); }
-.todo-list li:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.todo-list li:only-child { grid-column: 1 / -1; }
+/* 奇數件時補一格空白，每一件才會一樣寬。 */
+.todo-list:has(li:nth-child(odd):last-child:not(:only-child))::after { content: ""; background: var(--surface); }
 .todo-item { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 48px; padding: 8px 14px 8px 18px; transition: background 100ms; }
 .todo-item:hover { background: var(--surface-2); }
 .todo-item:focus-visible { outline-offset: -2px; }
@@ -24,17 +26,11 @@
 .todo-item:hover .icon { transform: translateX(3px); }
 .todo-more { margin: 6px 0 0 -10px; padding: 0 10px; }
 
-.board { display: flex; gap: 10px; align-items: stretch; }
+.board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
 .col {
-  --tone: var(--st-queued);
-  flex: 1 1 0; min-width: 0; min-height: 300px; max-height: calc(100dvh - 40px); display: flex; flex-direction: column;
-  overflow: hidden; border-radius: var(--radius-lg); background: color-mix(in srgb, var(--tone) 8%, var(--bg));
+  min-width: 0; min-height: 300px; max-height: calc(100dvh - 40px); display: flex; flex-direction: column;
+  overflow: hidden; border-radius: var(--radius-lg); background: color-mix(in srgb, var(--surface-3) 60%, var(--bg));
 }
-.col.is-claimed { --tone: var(--st-claimed); }
-.col.is-in_review { --tone: var(--st-in_review); }
-.col.is-blocked { --tone: var(--st-blocked); }
-.col.is-done { --tone: var(--st-done); }
-.col.is-empty { flex: 0 0 150px; }
 .col-head { flex: none; display: grid; grid-template-columns: 17px minmax(0, 1fr) auto; align-items: center; column-gap: 8px; padding: 12px 14px 10px; }
 .col-hint { grid-column: 2 / -1; font-size: 12px; line-height: 1.5; color: var(--text-3); }
 .col-head h2 { font-size: 14px; }
@@ -42,7 +38,7 @@
 .col-head .col-count { margin-left: auto; }
 .col-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 8px 8px; overflow-y: auto; scrollbar-width: thin; }
 .col-body > * { flex: none; }
-.col-empty { padding: 0 6px; font-size: 13px; color: var(--text-3); }
+.col-empty { display: grid; place-items: center; height: 131px; padding: 0 12px; border: 1px dashed var(--border-strong); border-radius: 9px; text-align: center; font-size: 13px; color: var(--text-3); }
 .col-more { padding: 6px 6px 4px; font-size: 13px; color: var(--text-2); }
 .col-more:hover { text-decoration: underline; text-underline-offset: 3px; }
 
@@ -52,24 +48,19 @@
 }
 .card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-lift); }
 .card.is-live { border-color: color-mix(in srgb, var(--st-claimed) 45%, var(--border)); }
-.card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; line-height: 18px; color: var(--text-3); }
-.card-title { font-weight: 500; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-.card-who { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 2px; font-size: 13px; color: var(--text-2); }
-.card-role, .card-project { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.card-role { flex: none; max-width: 75%; }
-.card-project { margin-left: auto; font-size: 12px; color: var(--text-3); }
-.card-note { font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
-.card-note.tone-warn { color: var(--warn-ink); }
-.card-note.tone-bad { color: var(--bad-ink); font-weight: 500; }
-.card-clock { display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
-.card-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; line-height: 1.5; color: var(--text-3); }
-.card-run strong { font-weight: 500; color: var(--text-2); }
-
-.is-done .col-body { gap: 0; padding: 0 8px 8px; }
-.done-card { display: flex; flex-direction: column; gap: 1px; padding: 8px 6px; border-radius: 6px; }
-.done-card + .done-card { border-top: 1px solid var(--border); border-radius: 0; }
-.done-title { font-size: 13px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; }
-.done-card:hover .done-title { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border-strong); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 18px; font-size: 12px; line-height: 18px; color: var(--text-3); }
+.card-ref { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-clock { flex: none; display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
+/* 標題固定留兩行，一行的標題也不會讓卡片變矮。 */
+.card-title { height: 42px; font-weight: 500; line-height: 21px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.card-foot { display: flex; align-items: center; gap: 9px; height: 36px; min-width: 0; }
+.card-who { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.card-role, .card-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 18px; }
+.card-role { font-size: 13px; color: var(--text-2); }
+.card-status { font-size: 12px; color: var(--text-3); }
+.card-status.tone-warn { color: var(--warn-ink); }
+.card-status.tone-bad { color: var(--bad-ink); font-weight: 500; }
+.card.is-done-card .card-title { color: var(--text-2); font-weight: 400; }
 
 .board-tabs { display: none; }
 
@@ -80,16 +71,18 @@
 
 /* 欄位窄到看不清楚之前，改成在看板內橫向捲動。 */
 @media (max-width: 1260px) and (min-width: 761px) {
-  .board { overflow-x: auto; margin-right: -24px; padding: 0 24px 12px 0; scroll-snap-type: x proximity; }
-  .col { flex: 1 0 216px; scroll-snap-align: start; }
+  .board { grid-template-columns: repeat(5, minmax(216px, 1fr)); overflow-x: auto; margin-right: -24px; padding: 0 24px 12px 0; scroll-snap-type: x proximity; }
+  .col { scroll-snap-align: start; }
 }
 
 @media (max-width: 1180px) and (min-width: 761px) {
   .todo-list { grid-template-columns: minmax(0, 1fr); }
+  .todo-list::after { display: none; }
 }
 
 @media (max-width: 760px) {
   .todo-list { grid-template-columns: minmax(0, 1fr); }
+  .todo-list::after { display: none; }
   .todo-item { min-height: 56px; }
   .todo-text { flex-direction: column; align-items: stretch; }
   .board-tabs { display: flex; gap: 6px; margin: 0 -16px 12px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
@@ -101,8 +94,5 @@
   .col.is-shown { display: block; }
   .col-head { display: none; }
   .card { padding: 13px 14px; }
-  .col-body, .is-done .col-body { padding: 0; overflow: visible; }
-  .is-done .col-body { padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-  .is-done.is-empty .col-body { padding: 0; border: 0; background: none; }
-  .done-card { padding: 11px 0; }
+  .col-body { padding: 0; overflow: visible; }
 }

@@ -1,7 +1,7 @@
 id: orchestrator
 version: "5"
 status: active
-title: "Task Orchestrator"
+title: "執行長"
 capabilities:
   - planning
   - delegation

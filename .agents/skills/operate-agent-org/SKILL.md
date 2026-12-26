@@ -18,7 +18,7 @@ description: 透過 HTTP API 操作已經在執行的 Agent Org：交辦工作�
 1. **先看現況**：`GET /api/v1/status` 有可用的專案與職位 ID、進行中與封鎖的卡片，以及派工是否暫停。
 2. **交辦**，二選一：
    - 你已經知道要做什麼：`POST /api/v1/cards`。一張卡是一個職位在一個專案裡的一個成果。執行的 AI 只看得到卡片內容，所以背景、限制和檔案位置都要寫進 `description`，`acceptance` 要寫成可以檢查的條件。填 `paths` 可以讓不相關的卡同時進行。
-   - 需要先規劃或拆解：`POST /api/v1/messages`，用一般的話告訴調度助理，再用 `GET /api/v1/messages/{turn}?wait=60` 等回覆與它開的卡片。這是使用者也看得到的同一段對話。
+   - 需要先規劃或拆解：`POST /api/v1/messages`，用一般的話告訴執行長，再用 `GET /api/v1/messages/{turn}?wait=60` 等回覆與它開的卡片。這是使用者也看得到的同一段對話。
 3. **等結果**：`GET /api/v1/cards/{id}?wait=60`。時間到還沒完成就再送一次，不要密集輪詢。
    - `done`：看 `result` 與 `merged_sha`。
    - `blocked`：看 `blocked_reason`。你能解決就用 `POST /api/v1/cards/{id}/unblock` 附上 `note` 說明下一次該怎麼做；需要使用者決定的，轉告使用者。

@@ -233,7 +233,7 @@ export default {
     const keep = keeper();
     return ({ roles, load, defaults }) => {
       if (!roles.length) {
-        body.replaceChildren(empty("roles", "還沒有登記任何職位", "在 roles/registry.yaml 登記職位，或請調度助理提出職位草稿。"));
+        body.replaceChildren(empty("roles", "還沒有登記任何職位", "在 roles/registry.yaml 登記職位，或請執行長提出職位草稿。"));
         return;
       }
       const known = new Set(roles.map((r) => r.id));

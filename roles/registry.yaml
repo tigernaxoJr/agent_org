@@ -2,7 +2,7 @@
 # 只有 status: active 的職位可被派工；新職位先登記為 draft，經人核准才改 active。
 roles:
   - id: orchestrator
-    title: "Task Orchestrator"
+    title: "執行長"
     version: "5"
     status: active
     path: roles/orchestrator

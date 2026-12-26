@@ -198,7 +198,7 @@ class Chat:
         if provider is not None and (
             provider not in PROVIDERS or provider not in role["routing"]["allowed_cli"]
         ):
-            raise ChatRefused("調度助理的職位設定不允許使用這個服務，請改選其他服務。")
+            raise ChatRefused("執行長的職位設定不允許使用這個服務，請改選其他服務。")
         with ExitStack() as stack:
             if not stack.enter_context(self._lock()):
                 raise ChatBusy("已有一輪對話進行中，請等它完成或停止它。")

@@ -72,6 +72,7 @@ soul 只回答三件事，其餘都是多餘的：
 - [ ] `skills:` 只有真正需要的，preload 的每一個都是每次必用
 - [ ] `model_tier` 有理由；`allowed_cli` 包含 preferred 與 fallback
 - [ ] `session` 區塊已設（`max_idle_seconds`、`auto_compact_tokens`）
+- [ ] `title` 是職稱，唸起來像一個人的頭銜（「公司設立專員」），不是任務或職責清單（「公司設立研究與進度追蹤」）
 - [ ] `status: draft`、`version` 已填；schema 驗證通過
 - [ ] 已加入 `registry.yaml`（狀態 `draft`）
 - [ ] 已寫 `verify` 區塊，能自動檢查的條件放在 `checks`，不放入 `rubric`
@@ -82,7 +83,7 @@ soul 只回答三件事，其餘都是多餘的：
 id: billing-owner               # 小寫、連字號；與資料夾同名；以職責命名
 version: "1"
 status: draft                   # draft | active | deprecated
-title: "Billing Owner"
+title: "帳務專員"                 # 職稱，用使用者的語言
 capabilities: [billing, payments-api]  # 職責領域標籤（寫程式是基本能力，不必列）
 routing:
   model_tier: medium

@@ -115,7 +115,7 @@ def schedule_template(body: dict[str, Any]) -> dict[str, Any]:
     except ValidationError as error:
         raise ValueError(card_error(error)) from error
     if card["role_id"] == "orchestrator":
-        raise ValueError("請選擇執行職位。調度者負責安排排程。")
+        raise ValueError("請選擇執行職位。執行長負責安排排程。")
     if not card["title"].strip() or not card["description"].strip() or not any(
         item.strip() for item in card["acceptance"]
     ):
