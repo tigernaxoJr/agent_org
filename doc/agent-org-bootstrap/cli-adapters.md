@@ -103,7 +103,7 @@ capabilities:
 | `usage_format`（無頭 json） | `turn.completed` 的 usage 為 thread 累計值（見 `usage_per_call`） | `result.usage`：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 等（實測） | `usage.{input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens}`；頂層另有 `conversation_id`、`status`、`response`、`num_turns`、`duration_seconds`、`denied_actions`（實測） |
 | `headless_text_stream` | 每個 `item.completed` 的 `agent_message.text` 交付一段完整助手訊息（0.179.0，既有錄製事件 fixture 驗證，無字元級增量） | `--include-partial-messages` 適用於 `stream-json`（2.1.353，本機 help，2026-12-20）。`stream_event` 內的 `text_delta` 解析以合成 fixture 驗證，尚無本次真實對話記錄。 | 現用 JSON 模式在結束時由 `response` 一次交付（1.6.1，既有錄製 fixture）。 |
 | `error_signatures`：未登入 | stderr `Error: Not logged in...`，exit 1（實測） | `is_error: true`、`terminal_reason: api_error`、`result: "Not logged in..."`，exit 1（實測） | ? |
-| `error_signatures`：額度用完 | ? | ? | ? |
+| `error_signatures`：額度用完 | 工作區點數用完：`turn.failed` 的訊息為 `Your workspace is out of credits. …`，exit 1，不附重置時間（0.180.0，2026-12-27，k3s Linux 實測） | ? | ? |
 
 遠端網頁的 Codex 登入使用 `codex login`。Codex CLI 0.180.0（2026-12-26 確認 k3s 版本與登入說明）的瀏覽器登入使用本機 `/auth/callback`，連接埠為 `1455` 或 `1457`。Agent Org 將這次登入的回呼送回原 CLI。若 CLI 回傳本機完成頁，Agent Org 也向同一個 CLI 送出完成請求。依據為 [Codex 0.180.0 登入實作](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/server.rs)。
 

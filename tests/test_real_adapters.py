@@ -539,6 +539,8 @@ def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
         (codex, 1, "", "Error: Not logged in", RunError.AUTH),
         (claude, 1, '{"type":"result","is_error":true,"result":"Not logged in"}', "", RunError.AUTH),
         (claude, 0, '{"type":"result","is_error":true,"errors":["Quota exceeded"]}', "", RunError.QUOTA),
+        (codex, 1, ('{"type":"turn.failed","error":{"message":"Your workspace is out of credits. '
+         'Ask your workspace owner to refill in order to continue."}}'), "", RunError.QUOTA),
         (agy, 1, '{"status":"ERROR","error":"Conversation is locked"}', "", RunError.SESSION_BUSY),
         (agy, 1, '{"status":"ERROR","error":"Quota exhausted"}', "", RunError.QUOTA),
         (agy, 1, "unexpected format", "", RunError.OTHER),

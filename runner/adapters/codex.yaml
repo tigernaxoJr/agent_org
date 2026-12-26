@@ -76,7 +76,7 @@ capabilities:
   error_signatures:
     board_unavailable: ['required MCP servers failed to initialize: org:']
     auth: ['not logged in', 'authentication required', 'invalid api key']
-    quota: ['usage limit (?:reached|exceeded)', 'insufficient.quota', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    quota: ['usage limit (?:reached|exceeded)', 'insufficient.quota', 'out of credits', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
     session_busy: ['already has an active writer']
 notes:
   - Workspace write includes the system temporary directory.
