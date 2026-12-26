@@ -56,7 +56,7 @@ providers:
     tiers:
       high:   {model: gpt-6.2-sol,   effort: high}
       medium: {model: gpt-6.2-sol,   effort: medium}
-      low:    {model: gpt-6-luna,    effort: low}
+      low:    {model: gpt-6.1-terra, effort: low}
   claude:
     tiers:
       high:   {model: opus}

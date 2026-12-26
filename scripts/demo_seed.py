@@ -61,7 +61,7 @@ ROLES = [
 MODELS = {
     ("codex", "high"): "gpt-6.2-sol",
     ("codex", "medium"): "gpt-6.2-sol",
-    ("codex", "low"): "gpt-6-luna",
+    ("codex", "low"): "gpt-6.1-terra",
     ("claude", "high"): "opus",
     ("claude", "medium"): "sonnet",
     ("claude", "low"): "haiku",
