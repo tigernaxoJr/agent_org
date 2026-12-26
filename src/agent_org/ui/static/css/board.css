@@ -9,14 +9,10 @@
 
 .todo { margin-bottom: 22px; }
 .todo .section-head { justify-content: flex-start; margin-bottom: 8px; }
-.todo-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin: 0; padding: 0; list-style: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--border); box-shadow: var(--shadow-card); }
-.todo-list li { min-width: 0; background: var(--surface); }
-.todo-list li:only-child { grid-column: 1 / -1; }
-/* 奇數件時補一格空白，每一件才會一樣寬。 */
-.todo-list:has(li:nth-child(odd):last-child:not(:only-child))::after { content: ""; background: var(--surface); }
-.todo-item { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 48px; padding: 8px 14px 8px 18px; transition: background 100ms; }
-.todo-item:hover { background: var(--surface-2); }
-.todo-item:focus-visible { outline-offset: -2px; }
+.todo-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; margin: 0; padding: 0; list-style: none; }
+.todo-list li { min-width: 0; }
+.todo-item { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 52px; padding: 9px 12px 9px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); transition: border-color 120ms, box-shadow 160ms; }
+.todo-item:hover { border-color: var(--border-strong); box-shadow: var(--shadow-lift); }
 .todo-text { display: flex; align-items: baseline; gap: 2px 12px; min-width: 0; }
 .todo-text strong { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
 .todo-text > span { font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 2 auto; min-width: 72px; }
@@ -24,7 +20,7 @@
 .todo-action .icon { transition: transform 140ms var(--ease); }
 .todo-item:hover .todo-action { border-color: var(--text-3); }
 .todo-item:hover .icon { transform: translateX(3px); }
-.todo-more { margin: 6px 0 0 -10px; padding: 0 10px; }
+.todo-more { margin: 8px 0 0 -10px; padding: 0 10px; }
 
 .board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
 .col {
@@ -77,12 +73,10 @@
 
 @media (max-width: 1180px) and (min-width: 761px) {
   .todo-list { grid-template-columns: minmax(0, 1fr); }
-  .todo-list::after { display: none; }
 }
 
 @media (max-width: 760px) {
   .todo-list { grid-template-columns: minmax(0, 1fr); }
-  .todo-list::after { display: none; }
   .todo-item { min-height: 56px; }
   .todo-text { flex-direction: column; align-items: stretch; }
   .board-tabs { display: flex; gap: 6px; margin: 0 -16px 12px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
