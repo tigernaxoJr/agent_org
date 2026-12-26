@@ -37,5 +37,5 @@ kubectl -n agent-org rollout restart deploy/agent-org
 `initContainer`（`install-clis`）會在首次啟動時自動把 Node.js 22、`codex` 與 `claude` 安裝到持久化的 `/home/org/.local`（後續重啟直接略過）。
 
 開啟 `https://home.tigernaxo.com/ai/`，使用 `admin` 與 Secret 設定的密碼登入後，即可全部從網頁操作：
-- **登入 CLI**：到「帳號與額度」頁（或首次使用引導）按「登入」，網頁會直接顯示官方驗證連結與裝置驗證碼（必要時可貼回授權碼送出）。
+- **登入 CLI**：到「帳號與額度」頁（或首次使用引導）按「登入」，再依畫面開啟官方驗證頁。Codex 使用一般瀏覽器登入。完成官方授權後，即使瀏覽器顯示本機頁面無法連線，也可複製網址列的完整網址，貼回 Agent Org 並點「完成登入」。
 - **加入專案**：到「專案」頁直接貼上 Git 儲存庫網址（例如 `https://github.com/owner/repo.git`），系統會自動 `git clone` 到 `/workspace/<id>` 並偵測分支與指令。

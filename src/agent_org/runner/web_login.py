@@ -1,8 +1,7 @@
 """Interactive CLI login sessions relayed to the web UI for headless/container deployments.
 
-The server never handles passwords or stores OAuth tokens: it runs the provider's official
-login command with browser launch suppressed, streams the verification URL and device code
-to the authenticated web UI, and checks ``auth_status`` when the command exits.
+The server runs the provider's official login command, relays browser input to that
+command, and checks ``auth_status`` when it exits. The CLI handles credential storage.
 """
 
 import logging
@@ -13,10 +12,12 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
 from typing import Any
+from urllib.parse import parse_qs, urljoin, urlsplit
 from uuid import uuid4
 
 from agent_org.adapters.base import Adapter, Capability
@@ -82,6 +83,9 @@ _DEVICE_CODE = re.compile(
 _PATH_REDACT = re.compile(
     r"(?:(?<![\w/])/(?:home|Users|root|tmp|var|app|data)/[^\s\"'<>]+|[A-Z]:\\[^\s\"'<>]+)"
 )
+_CODEX_CALLBACK_PORTS = {1455, 1457}
+_CODEX_CALLBACK_PATH = "/auth/callback"
+_CODEX_STATE_SUFFIX = ".onboarding_entrypoint=life_sciences"
 
 
 def clean_terminal_text(raw: str) -> str:
@@ -114,15 +118,95 @@ def extract_device_code(text: str) -> str | None:
     return None
 
 
-def login_command(adapter: Adapter) -> list[str]:
+def _login_spec(adapter: Adapter) -> dict[str, Any]:
     manifest = getattr(adapter, "manifest", {})
     capabilities = manifest.get("capabilities", {}) if isinstance(manifest, dict) else {}
-    spec = capabilities.get("login")
-    if isinstance(spec, dict):
-        cmd = spec.get("web_cmd") or spec.get("cmd")
-        if isinstance(cmd, list) and all(isinstance(part, str) for part in cmd) and cmd:
-            return list(cmd)
+    spec = capabilities.get("login") if isinstance(capabilities, dict) else None
+    return spec if isinstance(spec, dict) else {}
+
+
+def login_command(adapter: Adapter) -> list[str]:
+    spec = _login_spec(adapter)
+    cmd = spec.get("web_cmd") or spec.get("cmd")
+    if isinstance(cmd, list) and all(isinstance(part, str) for part in cmd) and cmd:
+        return list(cmd)
     raise ValueError(f"{adapter.provider} 沒有可用的登入指令。")
+
+
+@dataclass(frozen=True)
+class _BrowserAuthorization:
+    url: str
+    redirect: str
+    port: int
+    state: str
+
+
+def _browser_authorization(text: str) -> _BrowserAuthorization | None:
+    for url in extract_urls(text):
+        try:
+            parts = urlsplit(url)
+            if (parts.scheme, parts.netloc, parts.path) != (
+                "https", "auth.openai.com", "/oauth/authorize",
+            ):
+                continue
+            query = parse_qs(parts.query, keep_blank_values=True)
+            (redirect,) = query["redirect_uri"]
+            (state,) = query["state"]
+            callback = urlsplit(redirect)
+            port = callback.port
+        except (KeyError, ValueError):
+            continue
+        if port in _CODEX_CALLBACK_PORTS and state and redirect in (
+            f"http://127.0.0.1:{port}{_CODEX_CALLBACK_PATH}",
+            f"http://localhost:{port}{_CODEX_CALLBACK_PATH}",
+        ):
+            assert port is not None
+            return _BrowserAuthorization(url, redirect, port, state)
+    return None
+
+
+def _callback_query(text: str, authorization: _BrowserAuthorization) -> str:
+    invalid = "請貼上官方登入完成後，瀏覽器網址列的完整回呼網址。"
+    if not text.isascii() or any(char.isspace() or not char.isprintable() for char in text):
+        raise ValueError(invalid)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        raise ValueError(invalid) from None
+    if parts.fragment or parts._replace(query="").geturl() != authorization.redirect:
+        raise ValueError(invalid)
+    query = parse_qs(parts.query, keep_blank_values=True)
+    if query.get("state") not in ([authorization.state], [authorization.state + _CODEX_STATE_SUFFIX]):
+        raise ValueError("回呼網址與這次登入不符。請用這個登入頁面開啟的驗證連結。")
+    codes = query.get("code", [])
+    if len(codes) != 1 or not codes[0] or "error" in query:
+        raise ValueError("官方登入尚未完成。請在官方頁面完成授權，再貼上網址。")
+    return parts.query
+
+
+def _loopback_get(port: int, path: str) -> tuple[int, str]:
+    connection = HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.request("GET", path, headers={"Connection": "close"})
+        with connection.getresponse() as response:
+            return response.status, response.getheader("Location", "")
+    finally:
+        connection.close()
+
+
+def _forward_browser_callback(authorization: _BrowserAuthorization, query: str) -> bool:
+    status, location = _loopback_get(authorization.port, f"{_CODEX_CALLBACK_PATH}?{query}")
+    if status not in (302, 303) or not location:
+        return 200 <= status < 300
+    redirect = urlsplit(urljoin(authorization.redirect, location))
+    # Some CLI versions exit only after the local success page is requested.
+    if redirect.scheme == "http" and redirect.path == "/success" and redirect.netloc in (
+        f"localhost:{authorization.port}", f"127.0.0.1:{authorization.port}",
+    ):
+        status, _ = _loopback_get(authorization.port, "/success")
+        return 200 <= status < 300
+    # A hosted success page is for the browser. It does not need to be requested here.
+    return redirect.scheme == "https"
 
 
 def _profile_env(adapter: Adapter, config_dir: Path | None) -> dict[str, str]:
@@ -148,6 +232,9 @@ class _LoginSession:
     config_dir: Path | None
     adapter: Adapter
     started_at: float
+    browser_callback: bool = False
+    authorization: _BrowserAuthorization | None = None
+    callback_pending: bool = False
     status: str = "running"
     chunks: list[str] = field(default_factory=list)
     error: str | None = None
@@ -157,29 +244,46 @@ class _LoginSession:
 
     def append(self, text: str) -> None:
         with self.lock:
+            if self.authorization is not None:
+                return
             self.chunks.append(text)
             if sum(len(part) for part in self.chunks) > _OUTPUT_LIMIT * 4:
                 joined = "".join(self.chunks)[-_OUTPUT_LIMIT * 2 :]
                 self.chunks = [joined]
+            if self.browser_callback and "\n" in text:
+                complete = "".join(self.chunks).rpartition("\n")[0]
+                self.authorization = _browser_authorization(clean_terminal_text(complete))
+                if self.authorization is not None:
+                    self.chunks.clear()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             raw = "".join(self.chunks)
             status = self.status
             error = self.error
-        cleaned = clean_terminal_text(raw)
+            authorization = self.authorization
+            callback_pending = self.callback_pending
+        cleaned = "" if self.browser_callback else clean_terminal_text(raw)
+        urls = extract_urls(cleaned)
+        if authorization is not None and status == "running" and not callback_pending:
+            urls = [authorization.url]
         return {
             "id": self.id,
             "provider": self.provider,
             "profile": self.profile,
             "status": status,
-            "urls": extract_urls(cleaned),
+            "urls": urls,
             "code": extract_device_code(cleaned),
             "output": cleaned,
             "error": error,
+            "browser_callback": self.browser_callback,
+            "callback_pending": callback_pending and status == "running",
         }
 
     def send_input(self, text: str) -> None:
+        if self.browser_callback:
+            self._start_browser_callback(text)
+            return
         payload = (text.rstrip("\r\n") + "\n").encode("utf-8")
         with self.lock:
             if self.status != "running":
@@ -192,6 +296,31 @@ class _LoginSession:
                 self.process.stdin.flush()
                 return
         raise ValueError("目前無法傳送輸入給這個登入流程。")
+
+    def _start_browser_callback(self, text: str) -> None:
+        with self.lock:
+            if self.status != "running" or self.process is None or self.process.poll() is not None:
+                raise ValueError("這個登入流程已經結束。")
+            if self.callback_pending:
+                return
+            authorization = self.authorization
+            if authorization is None:
+                raise ValueError("正在啟動官方登入流程，請稍候再試。")
+            query = _callback_query(text, authorization)
+            self.error = None
+            self.callback_pending = True
+        Thread(target=self._relay_browser_callback, args=(authorization, query), daemon=True).start()
+
+    def _relay_browser_callback(self, authorization: _BrowserAuthorization, query: str) -> None:
+        try:
+            accepted = _forward_browser_callback(authorization, query)
+        except (HTTPException, OSError, ValueError):
+            accepted = False
+        if not accepted:
+            with self.lock:
+                if self.status == "running":
+                    self.callback_pending = False
+                    self.error = "Codex 未完成登入。請確認回呼網址，或重新開啟登入流程。"
 
     def terminate(self, *, reason: str | None = None) -> None:
         with self.lock:
@@ -237,10 +366,8 @@ class WebLoginManager:
         command: list[str] | None = None,
     ) -> dict[str, Any]:
         directory = profile_directory(runtime, adapter.provider, profile)
-        if directory is not None:
-            if Capability.CONFIG_DIR not in adapter.capabilities:
-                raise ValueError(f"{adapter.provider} 只能使用 default profile。")
-            directory.mkdir(parents=True, exist_ok=True)
+        if directory is not None and Capability.CONFIG_DIR not in adapter.capabilities:
+            raise ValueError(f"{adapter.provider} 只能使用 default profile。")
         argv = command or login_command(adapter)
         env = _profile_env(adapter, directory)
         session = _LoginSession(
@@ -251,9 +378,17 @@ class WebLoginManager:
             config_dir=directory,
             adapter=adapter,
             started_at=monotonic(),
+            browser_callback=_login_spec(adapter).get("web_callback") is True,
         )
         # Cancel any previous running login for the same provider/profile.
         with self._lock:
+            if session.browser_callback and any(
+                item.browser_callback and item.status == "running" and item.profile != profile
+                for item in self._sessions.values()
+            ):
+                raise ValueError("另一個 Codex profile 正在登入，請先完成或取消該流程。")
+            if directory is not None:
+                directory.mkdir(parents=True, exist_ok=True)
             previous = [
                 item
                 for item in self._sessions.values()
@@ -410,8 +545,11 @@ class WebLoginManager:
         except (OSError, ValueError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
             LOG.warning("Could not check auth_status after web login: %s", error)
         with session.lock:
+            if session.status != "running":
+                return
             if code == 0 and auth_ok is not False:
                 session.status = "ok"
+                session.error = None
             else:
                 session.status = "error"
                 session.error = (

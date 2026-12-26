@@ -42,7 +42,7 @@ function bucketCell(bucket, now) {
   );
 }
 
-// 登入一律交給 CLI 的官方流程：本機開新終端機視窗，容器／遠端則由網頁中繼驗證連結與裝置碼。
+// 本機啟動 CLI 登入，遠端由網頁提供官方登入連結及後續步驟。
 export function loginControl(provider, profile, authStatus, providerLabel = "") {
   const root = h("div", { class: "login" });
   let busy = false;
@@ -71,7 +71,7 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
 
   const webNote = h("div", { class: "login-note" });
   const webLinks = h("div", { class: "login-links" });
-  const webCode = h("div", { class: "login-code" });
+  const webCode = h("div", { class: "login-code", hidden: true });
   const webOutput = h("pre", { class: "login-output mono" });
   const webDismiss = h("button", { type: "button", class: "login-dismiss", onclick: () => cancel() }, icon("close", 14));
   const webBox = h("div", { class: "login-result login-web" }, webNote, webLinks, webCode, webOutput, inputForm, webDismiss);
@@ -93,6 +93,12 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
     } else if (session.status === "error") {
       webNote.className = "login-note bad-text";
       webNote.textContent = session.error || "登入沒有完成，請再試一次。";
+    } else if (session.browser_callback && session.callback_pending) {
+      webNote.className = "login-note";
+      webNote.textContent = "正在等候 Codex 確認登入…";
+    } else if (session.browser_callback && session.urls?.length) {
+      webNote.className = session.error ? "login-note bad-text" : "login-note";
+      webNote.textContent = session.error || "在官方頁面登入後，瀏覽器會開啟本機網址。即使頁面顯示無法連線，也請複製網址列的完整網址並貼到下方。";
     } else {
       webNote.className = "login-note";
       webNote.textContent = session.urls?.length
@@ -140,9 +146,13 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
       webOutput.textContent = output;
       webOutput.scrollTop = webOutput.scrollHeight;
     }
-    inputForm.hidden = session.status !== "running";
-    sendBtn.disabled = sending;
-    sendBtn.lastChild.textContent = sending ? "送出中…" : "送出";
+    const browserCallback = session.browser_callback === true;
+    inputForm.hidden = session.status !== "running" || (browserCallback && !urls.length);
+    codeInput.type = browserCallback ? "password" : "text";
+    codeInput.placeholder = browserCallback ? "貼上登入後的完整回呼網址" : "若驗證頁要求貼回授權碼或網址，貼在這裡送出";
+    codeInput.setAttribute("aria-label", browserCallback ? "登入回呼網址" : "授權碼或網址");
+    sendBtn.disabled = sending || session.callback_pending === true;
+    sendBtn.lastChild.textContent = sending ? "送出中…" : browserCallback ? "完成登入" : "送出";
     webDismiss.setAttribute("aria-label", session.status === "running" ? "取消登入" : "關閉提示");
   }
 
@@ -151,8 +161,10 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
       stopPolling();
       return;
     }
+    const id = session.id;
     try {
-      const next = await get(`/login/status?id=${encodeURIComponent(session.id)}`);
+      const next = await get(`/login/status?id=${encodeURIComponent(id)}`);
+      if (session?.id !== id || session.status !== "running") return;
       const nextJson = JSON.stringify(next);
       if (nextJson === lastSessionJson) return;
       const wasRunning = session.status === "running";
@@ -204,20 +216,26 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
 
   const sendCode = async () => {
     const text = codeInput.value.trim();
-    if (!text || !session || sending) return;
+    if (!text || session?.status !== "running" || sending || session.callback_pending) return;
+    const id = session.id;
     sending = true;
     error = null;
-    syncWebBox();
+    draw();
     try {
-      session = await post("/login/input", { id: session.id, text });
-      lastSessionJson = JSON.stringify(session);
+      const next = await post("/login/input", { id, text });
+      if (session?.id !== id || session.status !== "running") return;
+      session = next;
+      lastSessionJson = JSON.stringify(next);
       codeInput.value = "";
+      if (next.status === "ok") {
+        toast(`${provider} 登入完成`);
+        requestRefresh();
+      }
     } catch (failure) {
-      error = failure;
-      draw();
+      if (session?.id === id && session.status === "running") error = failure;
     } finally {
       sending = false;
-      syncWebBox();
+      draw();
     }
   };
 
@@ -243,7 +261,7 @@ export function loginControl(provider, profile, authStatus, providerLabel = "") 
   root.append(row, errorHolder, panelHolder);
 
   function draw() {
-    startBtn.disabled = busy;
+    startBtn.disabled = busy || sending;
     startBtn.lastChild.textContent = busy ? "開啟中…" : providerLabel ? `登入 ${providerLabel}` : authStatus === "ok" ? "重新登入" : "登入";
     errorHolder.replaceChildren(error ? errorBlock(error) : "");
     if (session) {
@@ -423,7 +441,7 @@ export default {
             capabilityList(mine, data.available_models?.[provider], provider, openSet),
           );
         })),
-        h("p", { class: "footnote" }, "登入走各家 CLI 的官方流程，系統不經手憑證。額度是觀察值，移到數字上可看來源與觀察時間。"),
+        h("p", { class: "footnote" }, "各家 CLI 使用官方流程登入並保存登入狀態。額度是觀察值，移到數字上可看來源與觀察時間。"),
       );
     };
   },

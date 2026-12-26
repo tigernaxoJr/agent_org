@@ -104,6 +104,8 @@ capabilities:
 | `error_signatures`：未登入 | stderr `Error: Not logged in...`，exit 1（實測） | `is_error: true`、`terminal_reason: api_error`、`result: "Not logged in..."`，exit 1（實測） | ? |
 | `error_signatures`：額度用完 | ? | ? | ? |
 
+遠端網頁的 Codex 登入使用 `codex login`。Codex CLI 0.180.0（2026-12-26 確認 k3s 版本與登入說明）的瀏覽器登入使用本機 `/auth/callback`，連接埠為 `1455` 或 `1457`。Agent Org 將這次登入的回呼送回原 CLI。若 CLI 回傳本機完成頁，Agent Org 也向同一個 CLI 送出完成請求。依據為 [Codex 0.180.0 登入實作](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/server.rs)。
+
 其他已知陷阱：
 
 - 階段量測以可辨識的檔案修改事件為界。若只有可能寫檔的 shell 或外部工具事件，且輸出無法確認是否有修改，階段標為 `unavailable`。

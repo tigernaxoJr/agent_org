@@ -99,6 +99,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `POST /tokens` | 接受 `{name}`，建立外部 agent 的存取權杖並回傳 `{name,token}`。權杖只在這次回應出現 |
 | `POST /tokens/{name}/revoke` | 撤銷權杖，立即生效 |
 | `POST /settings/runtime` | 接受 `{action,path,confirm?}`。`create` 建立空白 runtime，`switch` 使用現有 runtime，`delete` 永久刪除指定 runtime，須將 `confirm` 設為相同路徑。作用中的 `runtime_root` 存入本機 `settings.db`（不改寫 `runner/config.yaml`）。回傳 202 與操作識別碼。內建 Runner 等已開始的工作完成，網頁在原網址重新連線。`create` 沿用目前的獨立審查設定。刪除目前的 runtime 會先切到空白目錄；沒有刪完時，舊路徑會留在「上個路徑」供再次刪除。路徑不能用時回傳 400 與原因，例如和已登記的專案重疊、在另一個 runtime 裡面，或要刪的目錄含有不是 Agent Org 建立的內容。目標的資料庫打不開時維持原本的 runtime。 |
-| `POST /login` | 依 profile 啟動與 `org login` 相同的流程：Windows 開新的終端機視窗；其他平台或 UI 不是用預設設定啟動時，只回傳要執行的指令。系統不經手憑證 |
+| `POST /login` | 依 profile 啟動官方 CLI 登入。本機可開終端機，遠端網頁提供官方登入連結。Codex 使用一般瀏覽器登入，使用者完成授權後把回呼網址貼回 Agent Org。CLI 負責驗證、交換並保存 token |
+| `POST /login/input` | 接受 `{id,text}`，將回應交給進行中的登入工作階段。Codex 只接受符合該次授權的本機回呼網址，回呼內容不寫入操作紀錄 |
 
 另有唯讀的 `GET /settings`、`GET /audit`。設定會回傳派工狀態、存取權杖的名稱與使用時間、目前的 runtime 路徑、上一個可快速選取的路徑，以及最近一次 runtime 操作的結果。每次成功的寫入都追加到目前 runtime 的 `audit.jsonl`（`time`、`who`、`action`、`target`、`detail`）；`who` 是 `human-ui`、`human-cli`、`orchestrator` 或 `agent:<權杖名稱>`；`/audit` 不回傳備註內容。

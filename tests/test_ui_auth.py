@@ -297,6 +297,115 @@ def test_web_login_relays_url_code_input_and_updates_auth(tmp_path, monkeypatch)
         manager.close()
 
 
+def test_web_codex_login_relays_only_the_current_browser_callback(tmp_path, monkeypatch):
+    import sys
+    from socket import socket
+    from time import sleep
+    from urllib.parse import urlencode
+
+    from agent_org.adapters.base import Capability
+    from agent_org.adapters.fake import FakeAdapter
+    from agent_org.runner import web_login
+    from agent_org.state import provider_records
+
+    with socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    monkeypatch.setattr(web_login, "_CODEX_CALLBACK_PORTS", {port})
+    redirect = f"http://127.0.0.1:{port}/auth/callback"
+    auth_url = "https://auth.openai.com/oauth/authorize?" + urlencode(
+        {"redirect_uri": redirect, "state": "fixture-state"}
+    )
+    marker = tmp_path / "signed-in"
+    script = tmp_path / "browser_login.py"
+    script.write_text(
+        """import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/auth/callback?code=fixture-code&state=fixture-state':
+            self.server.accepted = True
+            self.send_response(302)
+            self.send_header('Location', '/success?id_token=fixture-value')
+        elif self.path == '/success' and self.server.accepted:
+            Path(sys.argv[3]).touch()
+            self.send_response(200)
+        else:
+            self.send_response(400)
+        self.end_headers()
+
+with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
+    server.accepted = False
+    print('Open ' + sys.argv[2], flush=True)
+    while not Path(sys.argv[3]).is_file():
+        server.handle_request()
+""",
+        encoding="utf-8",
+    )
+
+    class LoginAdapter(FakeAdapter):
+        provider = "codex"
+        capabilities = frozenset({Capability.LOGIN, Capability.AUTH_STATUS, Capability.CONFIG_DIR})
+
+        def __init__(self):
+            super().__init__([])
+            self.manifest = {"capabilities": {"login": {"web_callback": True}}}
+
+        def auth_status(self, *, config_dir=None):
+            return marker.is_file()
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    adapter = LoginAdapter()
+    manager = web_login.WebLoginManager(timeout_seconds=15)
+    try:
+        argv = [sys.executable, str(script), str(port), auth_url, str(marker)]
+        started = manager.start(runtime, adapter, "default", command=argv)
+        session_id = started["id"]
+        for _ in range(60):
+            snap = manager.status(session_id)
+            assert snap is not None
+            if snap["urls"]:
+                break
+            sleep(0.05)
+        assert snap["browser_callback"] is True
+        assert snap["urls"] == [auth_url] and snap["code"] is None and not snap["output"]
+
+        with pytest.raises(ValueError, match="profile"):
+            manager.start(runtime, adapter, "another", command=argv)
+        for invalid_url in (
+            f"{redirect}?code=fixture-code&state=stale-state",
+            f"{redirect}?state=fixture-state",
+            f"{redirect}?code=x&code=y&state=fixture-state",
+            f"http://127.0.0.1:{port}/success?code=fixture-code&state=fixture-state",
+            f"http://127.0.0.1:{port + 1}/auth/callback?code=fixture-code&state=fixture-state",
+            "https://example.com/auth/callback?code=fixture-code&state=fixture-state",
+        ):
+            with pytest.raises(ValueError):
+                manager.send_input(session_id, invalid_url)
+        callback = f"{redirect}?code=fixture-code&state=fixture-state"
+        pending = manager.send_input(session_id, callback)
+        assert "fixture-code" not in json.dumps(pending)
+        for _ in range(60):
+            snap = manager.status(session_id)
+            assert snap is not None
+            if snap["status"] != "running":
+                break
+            sleep(0.05)
+        assert snap["status"] == "ok"
+        assert not snap["urls"] and not snap["callback_pending"]
+        assert provider_records(runtime)["profiles"][0]["auth_status"] == "ok"
+        with pytest.raises(ValueError):
+            manager.send_input(session_id, callback)
+    finally:
+        manager.close()
+
+
 def test_install_cli_endpoint_validates_provider_and_refreshes(tmp_path, monkeypatch):
     from agent_org.api.actions import ActionError, Actions
     from agent_org.config import load_config

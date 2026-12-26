@@ -110,7 +110,7 @@ function onboarding() {
       if (current === "login" && providerKey !== key) {
         providerKey = key;
         login.replaceChildren(
-          h("p", null, "按下後會開啟終端機視窗，走該 CLI 的官方登入流程。完成後這裡會自動進到下一步。"),
+          h("p", null, "選擇要登入的 CLI，再依畫面指示完成官方登入。登入後會自動進到下一步。"),
           h("div", { class: "guide-providers" }, names.map((name) => h("div", { class: "guide-provider" },
             h("div", null, h("strong", null, PROVIDER_LABELS[name]), h("span", null, PROVIDER_NOTES[name])),
             loginControl(name, "default", "unknown", PROVIDER_LABELS[name]),
