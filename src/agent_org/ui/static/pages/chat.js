@@ -11,7 +11,7 @@ import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
 
 const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" };
-const PROVIDER_NOTES = { codex: "OpenAI 的 Codex CLI", claude: "Anthropic 的 Claude Code", agy: "Google 的 Antigravity CLI" };
+const PROVIDER_NOTES = { codex: "OpenAI", claude: "Anthropic 的 Claude Code", agy: "Google" };
 const NO_REPLY = "這輪已停止或沒有完成";
 const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些卡片被封鎖？原因是什麼？"];
 const DRAFT = "agent-org-chat-draft";

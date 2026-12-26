@@ -141,7 +141,7 @@ class Worktree:
             )
         if path.is_relative_to(project.repo) or project.repo.is_relative_to(path):
             raise ValueError(
-                "目標 repo 和工作目錄互相包含。請把 runner/config.yaml 的 runtime_root 改到 repo 外面。"
+                "專案資料夾和工作資料夾有重疊。請在設定中選擇與專案分開的執行資料位置。"
             )
         return cls(project, path, branch or f"org/{card_id}", runtime)
 
@@ -172,13 +172,13 @@ class Worktree:
 
     def _verify_link(self) -> Path:
         if not (self.path / ".git").is_file() or self.path.is_symlink():
-            raise ValueError(f"Expected a linked worktree at {self.path}")
+            raise ValueError(f"找不到與專案相連的工作資料夾：{self.path}")
         admin = self._linked_admin()
         if admin is None:
-            raise ValueError(f"Worktree belongs to another repository: {self.path}")
+            raise ValueError(f"這個工作資料夾屬於另一個專案：{self.path}")
         if not (admin / "index").is_file():
             # Without an index, every file that was not checked out looks deleted.
-            raise ValueError(f"The checkout is incomplete: {self.path}")
+            raise ValueError(f"這個工作資料夾的版本資料不完整：{self.path}")
         return admin
 
     def _intact(self) -> bool:
@@ -231,7 +231,7 @@ class Worktree:
                     (self.path / name).unlink()
             raise IncompleteCheckout(
                 f"工作目錄缺少檔案，而且無法補回：{short_list(left or absent)}。"
-                f"請到 runtime 的 worktrees/{self.path.name}，移走擋住它們的同名檔案或資料夾，"
+                f"請到執行資料下的 worktrees/{self.path.name}，移走擋住它們的同名檔案或資料夾，"
                 "並確認磁碟還有空間，再解除封鎖。"
             )
         os.replace(partial, admin / "index")
@@ -291,7 +291,7 @@ class Worktree:
 
     def head(self) -> str:
         if self._current_branch() != self.branch:
-            raise ValueError(f"工作目錄不在卡片分支 {self.branch} 上。請切回這個分支再提交。")
+            raise ValueError(f"工作資料夾目前未使用這張卡的工作版本「{self.branch}」。請切回該版本後再儲存成果。")
         return git(self.path, "rev-parse", "HEAD").stdout.strip()
 
     def _rebasing(self) -> bool:
@@ -308,13 +308,12 @@ class Worktree:
         if current == self.branch:
             return
         if self._rebasing():
-            raise ValueError("rebase 還沒有完成。請完成或放棄 rebase，回到卡片分支後再提交。")
+            raise ValueError("工作資料夾有尚未完成的版本操作。請先完成或取消，再切回這張卡的工作版本。")
         if self.branch_exists() and not self.contains(f"refs/heads/{self.branch}"):
             head = git(self.path, "rev-parse", "--short", "HEAD").stdout.strip()
             raise ValueError(
-                f"提交不在卡片分支 {self.branch} 上，而是在 {current or '沒有分支的狀態'}（{head}），"
-                "也不是從卡片分支接續的。"
-                f"請切回 {self.branch}，用 git cherry-pick 把需要的提交移過來。"
+                f"成果儲存在「{current or '未選定的版本'}」（{head}），與這張卡的工作版本「{self.branch}」無關。"
+                f"請切回「{self.branch}」並帶回所需的變更。手動處理時可使用 git cherry-pick。"
             )
         git(self.path, "checkout", "--quiet", "-B", self.branch, timeout=SLOW_GIT_SECONDS)
 
@@ -541,7 +540,7 @@ class Worktree:
         ]
         if unresolved:
             raise ValueError(
-                f"這些檔案還有衝突標記：{short_list(unresolved)}。請解決衝突後再提交。"
+                f"這些檔案還有衝突標記：{short_list(unresolved)}。請決定要保留的內容後再儲存成果。"
             )
         links = {
             name for name, (old, new) in changes.items()
@@ -555,10 +554,10 @@ class Worktree:
         head = self.head()
         if head == base_head or not self._is_ancestor(base_head, head):
             raise ValueError(
-                f"沒有新的提交。請在卡片分支上從 {base_head[:12]} 接著提交這張卡要的變更。"
+                f"沒有找到這張卡的新版本紀錄。請從版本 {base_head[:12]} 接續工作並儲存需要的變更。"
             )
         if pending := self.pending():
-            raise ValueError(f"還有未提交的變更：{short_list(pending)}。請提交或移除它們。")
+            raise ValueError(f"這些變更尚未存入版本紀錄：{short_list(pending)}。請儲存或移除它們。")
         return head
 
     def start_merge(self) -> None:
@@ -614,7 +613,7 @@ class Worktree:
         if names := [name for name, code in pending.items() if undecided(name, code)]:
             branch = self.project.default_branch
             raise ValueError(
-                f"這些檔案和預設分支 {branch} 衝突，還沒有決定要用哪個版本：{short_list(names)}。"
+                f"這些檔案和專案最新版本「{branch}」有衝突，還沒有決定要用哪份內容：{short_list(names)}。"
                 "二進位檔，或只有一邊刪除的檔案，不會有衝突標記。請寫入正確的內容，或刪除檔案；"
                 f"{branch} 的版本可用 git show refs/heads/{branch}:<檔案> 取得。"
                 "要保留目前的版本就執行 git add <檔案>，不能執行時把同樣的內容重新寫入一次。"
@@ -631,7 +630,7 @@ class Worktree:
     def verify_read_only(self, baseline: str) -> None:
         self._verify_link()
         if self.head() != baseline or self.pending():
-            raise ValueError("這個職位只能讀取，卻改動了檔案或分支。請還原所有變更，只提交結果。")
+            raise ValueError("這個職位只能讀取專案。請還原工作資料夾的檔案與版本變更，再回報成果。")
 
     def _check_cleanup_path(self) -> None:
         root = self.runtime / "worktrees"

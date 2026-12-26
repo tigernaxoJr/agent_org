@@ -42,12 +42,12 @@ def failure_text(error: Exception) -> str:
     if isinstance(error, RuntimeRefused):
         return str(error)
     if isinstance(error, (sqlite3.Error, RuntimeError)):  # The board raises both.
-        return "這個 runtime 的資料庫打不開，可能已經損壞，或是由不相容的版本建立。請改用其他 runtime。"
+        return "這份執行資料無法開啟，可能已經損壞，或是由不相容的版本建立。請選擇其他資料夾。"
     if isinstance(error, PermissionError):
         return "沒有權限，或有檔案正被其他程式使用。請關閉開著這個資料夾的視窗、編輯器與終端機後再試。"
     if isinstance(error, OSError):
         return "讀寫這個資料夾時失敗。請確認磁碟可以使用而且還有空間，再試一次。"
-    return "Runner 設定或專案登記的內容不正確。請先修正 runner 資料夾裡的 config.yaml 與 projects.yaml。"
+    return "派工設定或專案登記有誤。請管理員檢查 runner 資料夾裡的 config.yaml 與 projects.yaml。"
 
 
 @contextmanager
@@ -73,15 +73,14 @@ def runtime_lock(runtime: Path, *, exclusive: bool = False) -> Iterator[None]:
         except (OSError, sqlite3.OperationalError) as error:
             if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise RuntimeBusy(
-                    "這個 runtime 仍被其他 Agent Org 程序使用。請關閉該程序後重試。"
+                    "其他 Agent Org 程序正在使用這份執行資料。請先關閉該程序再試。"
                 ) from error
             raise RuntimeRefused(
-                f"無法在「{runtime.parent}」建立鎖定檔。請確認這個資料夾可以寫入，或改用其他位置的 runtime。"
+                f"無法準備「{runtime.parent}」中的執行資料。請確認這個資料夾可以寫入，或選擇其他位置。"
             ) from error
         if not exclusive and os.path.lexists(runtime / DELETE_MARKER):
             raise RuntimeRefused(
-                "這個 runtime 上次沒有刪除完成，不能再使用。請再刪除一次，"
-                "或把 runner/config.yaml 的 runtime_root 改成其他資料夾。"
+                "這份執行資料上次沒有刪除完成。請再刪除一次，或將執行資料位置改到其他資料夾。"
             )
         yield
 
@@ -116,18 +115,18 @@ def _runtime_target(repo: Path, config: Path, current: Path, value: Path) -> Pat
     path = Path(os.path.abspath(config.parent / value.expanduser()))
     destination = path.resolve()
     if path != destination or path.is_symlink() or path.is_junction():
-        raise RuntimeRefused("請填資料夾的實際路徑，不要經過符號連結或 junction。")
+        raise RuntimeRefused("請填原始資料夾的完整路徑，避開連到其他位置的資料夾連結。")
     if (
         destination.is_relative_to(repo)
         or repo.is_relative_to(destination)
         or config.is_relative_to(destination)
         or settings_path(config).is_relative_to(destination)
     ):
-        raise RuntimeRefused("runtime 必須和 Agent Org 的程式與設定檔分開。請換一個路徑。")
+        raise RuntimeRefused("執行資料必須和 Agent Org 的程式與設定檔分開。請換一個路徑。")
     if destination != current and (
         destination.is_relative_to(current) or current.is_relative_to(destination)
     ):
-        raise RuntimeRefused("這個路徑和目前的 runtime 重疊。請換一個路徑。")
+        raise RuntimeRefused("這個路徑和目前的執行資料夾重疊。請換一個路徑。")
     return destination
 
 
@@ -138,7 +137,7 @@ def _projects(repo: Path, config: Path) -> dict[str, Path]:
 def _check_usable(repo: Path, config: Path, runtime: Path) -> None:
     """Refuse a directory in which the Runner could not work."""
     if any(runtime.is_relative_to(temp) for temp in settings._temp_roots()):
-        raise RuntimeRefused("系統會清除暫存資料夾的內容，不能放 runtime。請換一個路徑。")
+        raise RuntimeRefused("系統會定期清理暫存資料夾。請為執行資料選擇其他位置。")
     for name, project in _projects(repo, config).items():
         if runtime.is_relative_to(project) or project.is_relative_to(runtime):
             raise RuntimeRefused(f"這個路徑和專案「{name}」的資料夾重疊，卡片會無法執行。請換一個路徑。")
@@ -156,19 +155,19 @@ class RuntimeOperation:
         destination = _runtime_target(self.repo, self.config, self.current, self.value)
         if self.action == "create":
             if destination == self.current or destination.exists():
-                raise RuntimeRefused("這個資料夾已經存在。建立空白 runtime 要用還不存在的路徑，現有的 runtime 請用「切換」。")
+                raise RuntimeRefused("這個資料夾已經存在。若要建立空白執行資料，請輸入新資料夾的路徑。要使用現有資料請選「切換」。")
             if not destination.parent.is_dir():
                 raise RuntimeRefused("上一層資料夾不存在。請先建立它，或換一個路徑。")
             if any(_has_board(parent) for parent in destination.parents):
-                raise RuntimeRefused("這個路徑在另一個 runtime 裡面。請換到它的外面。")
+                raise RuntimeRefused("這個路徑在另一個執行資料夾裡面。請選擇該資料夾以外的位置。")
             _check_usable(self.repo, self.config, destination)
         elif self.action == "switch":
             if destination == self.current:
-                raise RuntimeRefused("已經在使用這個 runtime。")
+                raise RuntimeRefused("系統已經在使用這份執行資料。")
             if os.path.lexists(destination / DELETE_MARKER):
-                raise RuntimeRefused("這個 runtime 上次沒有刪除完成，不能再使用。請再刪除一次。")
+                raise RuntimeRefused("這份執行資料上次沒有刪除完成。請再刪除一次。")
             if not is_runtime(destination):
-                raise RuntimeRefused("這裡沒有 Agent Org 的 runtime。請確認路徑，或改用「建立空白 runtime」。")
+                raise RuntimeRefused("這裡沒有 Agent Org 的執行資料。請確認路徑，或選「建立空白執行資料」。")
             _check_usable(self.repo, self.config, destination)
         else:
             _validate_delete(self.repo, self.config, destination)
@@ -180,7 +179,7 @@ class RuntimeOperation:
             for path in sorted({self.current, target}):
                 guards.enter_context(runtime_lock(path, exclusive=True))
             if load_config(self.config).runtime_root != self.current:
-                raise RuntimeRefused("設定檔裡的 runtime 已經換了。請重新整理頁面，確認後再試。")
+                raise RuntimeRefused("設定中的執行資料位置已變更。請重新整理頁面，確認後再試。")
             if self.target() != target:
                 raise RuntimeRefused("這個路徑在操作期間被換掉了。請確認後再試。")
             if self.action == "delete":
@@ -198,7 +197,7 @@ class RuntimeOperation:
                     if fresh == self.current:
                         raise
                     raise RuntimeRefused(
-                        f"已改用新的空白 runtime，但原本的資料沒有刪完。{failure_text(error)}"
+                        f"已改用新的空白執行資料，原本的資料尚未刪除完成。{failure_text(error)}"
                         "處理後可以對上個路徑再刪除一次。"
                     ) from error
                 return fresh
@@ -294,8 +293,8 @@ def linked_worktrees(runtime: Path) -> list[tuple[Path, Path]]:
             continue
         name = f"worktrees/{path.name}"
         if not marker.is_file() or marker.is_symlink():
-            raise RuntimeRefused(f"{name} 是獨立的 Git 儲存庫，不能一起刪除。請先移走它。")
-        mismatch = RuntimeRefused(f"{name} 的 Git 資料和它的專案對不起來，不能刪除。請先手動檢查它。")
+            raise RuntimeRefused(f"{name} 有獨立的版本紀錄。請先移走該資料夾，再刪除執行資料。")
+        mismatch = RuntimeRefused(f"無法確認 {name} 所屬的專案。請先檢查該工作資料夾，再試一次。")
         pointer = marker.read_text(encoding="utf-8").strip()
         if not pointer.startswith("gitdir: "):
             raise mismatch
@@ -314,7 +313,7 @@ def linked_worktrees(runtime: Path) -> list[tuple[Path, Path]]:
             elif admin.exists():
                 raise mismatch
         except SubprocessError as error:
-            raise RuntimeRefused(f"Git 讀不到 {name} 所屬的專案。請確認那個專案的 Git 儲存庫正常後再試。") from error
+            raise RuntimeRefused(f"無法開啟 {name} 所屬的專案。請確認該專案的版本紀錄可讀取，再試一次。") from error
     return links
 
 
@@ -323,13 +322,13 @@ def _validate_delete(repo: Path, config: Path, runtime: Path) -> None:
         if project.is_relative_to(runtime):
             raise RuntimeRefused(f"裡面有已登記的專案「{name}」，不能刪除。請先把專案移到別的位置並重新登記。")
     if runtime.is_mount() or os.path.lexists(runtime / ".git"):
-        raise RuntimeRefused("這是磁碟的根目錄或 Git 儲存庫，不能當成 runtime 刪除。")
+        raise RuntimeRefused("這是磁碟的根目錄或有獨立版本紀錄的資料夾。請確認要刪除的執行資料位置。")
     marker = runtime / DELETE_MARKER
     if os.path.lexists(marker):
         if not marker.is_file() or marker.is_symlink():
             raise RuntimeRefused(f"{DELETE_MARKER} 不是 Agent Org 建立的檔案，不能刪除。請先手動檢查這個資料夾。")
     elif not is_runtime(runtime):
-        raise RuntimeRefused("這裡沒有 Agent Org 的 runtime。請確認路徑。")
+        raise RuntimeRefused("這裡沒有 Agent Org 的執行資料。請確認路徑。")
     unknown = sorted(
         child.name for child in runtime.iterdir()
         if child.name not in _ENTRIES
@@ -358,7 +357,7 @@ def _empty(directory: Path, *, keep: Path) -> None:
                 _retry_readonly(os.unlink, str(child), error)
         else:
             if child.resolve() != child or not child.is_relative_to(directory):
-                raise RuntimeRefused(f"{child.name} 指向 runtime 以外的位置，不能刪除。請先手動檢查它。")
+                raise RuntimeRefused(f"{child.name} 指向執行資料夾以外的位置。請先檢查該連結的去向，再試一次。")
             shutil.rmtree(child, onexc=_retry_readonly)
 
 
@@ -379,8 +378,8 @@ def delete_runtime(repo: Path, config: Path, runtime: Path) -> None:
             git(common, f"--git-dir={common}", "worktree", "remove", "--force", "--force", str(path))
         except SubprocessError as error:
             raise RuntimeRefused(
-                f"worktrees/{path.name} 已刪除，但 Git 還留著它的登記。"
-                "請在那個專案執行 git worktree prune，再刪除一次。"
+                f"工作資料夾 worktrees/{path.name} 已刪除，專案仍保留它的登記。"
+                "請由管理員在該專案執行 git worktree prune，再刪除一次。"
             ) from error
     # Keep the marker until the directory is empty so partial deletion can be retried.
     _empty(runtime, keep=marker)

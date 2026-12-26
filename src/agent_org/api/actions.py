@@ -421,7 +421,7 @@ class Actions:
 
     def _queue_runtime(self, body: dict[str, Any]) -> dict[str, str]:
         if self.runtime is None or not self._config_matches():
-            raise ActionError(409, "目前無法從網頁管理這個 runtime。")
+            raise ActionError(409, "目前無法從網頁管理執行資料。")
         action, value = body.get("action"), body.get("path")
         if (
             action not in ("create", "switch", "delete")
@@ -429,9 +429,9 @@ class Actions:
             or not value.strip()
             or "\0" in value
         ):
-            raise ActionError(400, "請提供 runtime 路徑與有效的操作。")
+            raise ActionError(400, "請填寫執行資料夾的路徑並選擇操作。")
         if action == "delete" and body.get("confirm") != value:
-            raise ActionError(400, "請先確認要永久刪除的 runtime 路徑。")
+            raise ActionError(400, "請先確認要永久刪除的執行資料夾路徑。")
         if self.chat and self.chat.history(limit=1)["busy"]:
             raise ActionError(409, "請先等待目前的對話完成，或在對話頁停止它。")
         operation = RuntimeOperation(

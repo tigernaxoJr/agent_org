@@ -123,7 +123,7 @@ function mountIndex(root, route) {
 const TRANSITIONS = {
   "null>queued": ["開卡", "進入佇列，等待領取", "neutral"],
   "queued>claimed": ["領單", null, "info"],
-  "claimed>in_review": ["提交結果", "執行完成，交給 Runner 檢查", "review"],
+  "claimed>in_review": ["交付成果", "執行完成，等待驗收", "review"],
   "in_review>done": ["檢查通過", "卡片完成", "ok"],
   "in_review>queued": ["打回", "重新排隊，下次執行會帶上教訓", "warn"],
   "in_review>blocked": ["封鎖", "需要人處理", "bad"],
@@ -131,7 +131,7 @@ const TRANSITIONS = {
   "claimed>blocked": ["封鎖", "需要人處理", "bad"],
   "queued>blocked": ["封鎖", "需要人處理", "bad"],
   "blocked>queued": ["解除封鎖", "重新排隊", "info"],
-  "blocked>in_review": ["解除封鎖", "工作已完成，直接重新驗收與合併", "info"],
+  "blocked>in_review": ["解除封鎖", "重新驗收已完成的成果，通過後更新專案", "info"],
   "queued>done": ["已處理", "由人結案", "ok"],
   "blocked>done": ["已處理", "由人結案", "ok"],
   "done>queued": ["重新開啟", "同樣的事又需要處理", "warn"],
@@ -166,8 +166,8 @@ function runBlock(run, index, live, isOpen, onToggle) {
   const modification = usageBreakdown(run.modify_tokens ?? run.modification_usage);
   const elapsed = live ? h("span", { class: "mono", "data-started": Math.round(run.claimed_at) }, "—") : seconds != null ? duration(seconds) : null;
   const outcome = live ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), "執行中")
-    : failed ? tag(run.error_kind ? label(ERROR_LABEL, run.error_kind) : `結束碼 ${run.exit_code}`, "bad")
-    : run.exit_code === 0 ? h("span", { class: "run-state" }, h("span", { class: "dot st-done" }), run.submitted ? "已提交" : "正常結束") : null;
+    : failed ? tag(run.error_kind ? label(ERROR_LABEL, run.error_kind) : `執行失敗（代碼 ${run.exit_code}）`, "bad")
+    : run.exit_code === 0 ? h("span", { class: "run-state" }, h("span", { class: "dot st-done" }), run.submitted ? "已交付" : "正常結束") : null;
   const details = h("details", { class: "run", open: isOpen },
     h("summary", { "data-key": `run:${run.run_id}`, onclick: () => onToggle(!details.open) },
       icon("chevron", 14),
@@ -176,14 +176,14 @@ function runBlock(run, index, live, isOpen, onToggle) {
       h("span", { class: "run-facts" }, elapsed, total != null ? h("span", null, `${compact(total)} tokens`) : null, outcome)),
     h("div", { class: "run-grid" },
       keyValues([
-        ["Run", mono(shortId(run.run_id, 12), run.run_id ?? undefined)],
+        ["執行編號", mono(shortId(run.run_id, 12), run.run_id ?? undefined)],
         ["帳號", run.profile],
         ["等級", label(TIER_LABEL, run.model_tier)],
         ["職位版本", run.role_version],
-        ["CLI 版本", run.cli_version ? mono(run.cli_version) : null],
-        run.exit_code != null ? ["結束碼", String(run.exit_code)] : null,
-        run.resumed || run.forked ? ["Session", run.resumed ? "續接" : "分岔"] : null,
-        run.retrieval_count ? ["檢索", `${run.retrieval_count} 筆`] : null,
+        ["工具版本", run.cli_version ? mono(run.cli_version) : null],
+        run.exit_code != null ? ["執行結果代碼", String(run.exit_code)] : null,
+        run.resumed || run.forked ? ["執行方式", run.resumed ? "延續上次工作" : "從上次工作另開一輪"] : null,
+        run.retrieval_count ? ["參考資料", `${run.retrieval_count} 筆`] : null,
       ]),
       h("div", { class: "run-cost" },
         total == null ? h("p", { class: "muted" }, "這次執行還沒有回報用量。") : [
@@ -287,13 +287,13 @@ function unblockPanel(card, keep) {
       tone: "quiet",
       confirm: {
         title: "把這張卡放回佇列？",
-        body: `Runner 會重新派工；工作已完成、只差合併的卡則直接重新驗收。打回次數不歸零（目前 ${card.retry_count ?? 0} 次），再被打回超過上限仍會封鎖。`,
+        body: `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新驗收成果。打回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再次封鎖。`,
         okText: "放回佇列",
         tone: "warn",
       },
       fields: () => ({ note: noteField("備註（選填，記在時間軸與操作紀錄）", "例如：已補上測試資料，可以重跑") }),
       run: ({ note }) => post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note }),
-      success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收與合併。` : `${card.id} 已放回佇列。`,
+      success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收成果。` : `${card.id} 已放回佇列。`,
     }),
   );
   return h("div", { class: "blocked" },

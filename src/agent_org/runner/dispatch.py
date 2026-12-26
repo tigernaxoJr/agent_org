@@ -338,7 +338,8 @@ class Runner:
                 self._cleanup(worktree, save=f"WIP {card_id}: left by an earlier runtime")
                 if worktree.path.exists():
                     raise ValueError(
-                        f"runtime 的 worktrees/{card_id} 還留著先前的工作，而且無法存進分支。"
+                        f"卡片 {card_id} 的工作資料夾還留著先前的成果，系統無法將它存入版本紀錄。"
+                        f"請檢查執行資料下的 worktrees/{card_id}，再解除封鎖。"
                         "請把這個資料夾移到別處，再解除封鎖。"
                     )
             if worktree.branch_exists():
@@ -981,7 +982,7 @@ class Runner:
             }:
                 try:
                     if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
-                        raise ValueError(".org-outbox 只用來回報結果，不能提交進 repo。請從提交中移除它。")
+                        raise ValueError(".org-outbox 是結果回報資料夾。請從這次儲存的專案變更中移除它。")
                     ingest(self.store, worktree.path, directory, role, run_id, card_id)
                 except (OSError, ValueError, ValidationError) as error:
                     result = replace(
@@ -1103,7 +1104,7 @@ class Runner:
             if run["read_only"]:
                 worktree.verify_read_only(baseline)
                 if not run["submission"]:
-                    raise ValueError("只能讀取的職位必須提交結果。請用 submit_result 回報。")
+                    raise ValueError("這個職位只能讀取專案。請用 submit_result 回報工作成果。")
                 head = baseline
                 passed.append("Read-only worktree unchanged")
             else:
@@ -1163,12 +1164,12 @@ class Runner:
             written = worktree.pending()
             if altered := [name for name in written if name in own]:
                 failures.append(
-                    f"檢查指令改動了這張卡提交的檔案：{short_list(altered)}。"
-                    "請把改動後的內容一起提交，或讓檢查指令不要改檔案。"
+                    f"檢查指令改動了這張卡已儲存的檔案：{short_list(altered)}。"
+                    "請將改動存入版本紀錄，或調整檢查指令，避免修改檔案。"
                 )
             worktree.discard([name for name in written if name not in own])
             if worktree.head() != head:
-                failures.append("自動檢查執行期間，卡片分支被改動了。檢查指令不能自己提交。")
+                failures.append("自動檢查期間，卡片的版本紀錄被改動了。請調整檢查指令，避免寫入版本紀錄。")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
         return failures, passed
@@ -1188,7 +1189,7 @@ class Runner:
         try:
             evidence = review_evidence(worktree, run)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return unsure("獨立審查讀不到提交的成果。請人工檢視卡片分支。")
+            return unsure("獨立審查讀不到這張卡的成果。請人工檢查這張卡的工作版本。")
         data = review_input(criteria, evidence, passed)
         prompt = f"{REVIEW_INSTRUCTIONS}\n\n{data}"
         input_id = sha256(prompt.encode("utf-8")).hexdigest()
@@ -1280,7 +1281,7 @@ class Runner:
             and result.error is None
             and not (result.resumed or result.forked)
             else unsure(
-                "獨立審查沒有正常完成。請人工檢視卡片分支的成果，或解除封鎖再試一次。"
+                "獨立審查沒有正常完成。請人工檢視這張卡的工作成果，或解除封鎖再試一次。"
             )
         )
         self.store.record_run(
@@ -1422,8 +1423,8 @@ class Runner:
                     return
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) if isinstance(error, MergeBlocked) else (
-                        f"合併時發生錯誤：{_run_error(error)}。成果仍在分支 {worktree.branch}；"
-                        "排除原因後解除封鎖，會直接重新驗收與合併。"
+                        f"無法套用成果。成果仍保存在這張卡的工作版本「{worktree.branch}」。"
+                        f"請處理問題後解除封鎖，系統會重新驗收。技術訊息：{_run_error(error)}"
                     )
                     self._attempt(f"Could not restore {worktree.branch}", lambda: restore_branch(
                         worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup
@@ -1475,8 +1476,8 @@ class Runner:
             if failures:
                 restore_branch(worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup)
                 reason = (
-                    f"整合最新的 {project.default_branch} 後，自動檢查沒有通過。下次執行開始時，"
-                    f"{project.default_branch} 會先合併進來，請在合併後的內容上修正。"
+                    f"將成果套用到專案最新版本「{project.default_branch}」時，自動檢查沒有通過。"
+                    "下次執行會先準備好最新內容，請根據該內容修正。"
                 )
                 self.store.record_merge(card_id, run_id, error="\n".join([reason, *failures]))
                 self._reject(card, worktree, [reason, *failures])

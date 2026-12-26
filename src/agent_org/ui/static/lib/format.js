@@ -20,7 +20,7 @@ export const HOLD_LABEL = {
 export const ERROR_LABEL = {
   auth: "登入失效",
   quota: "額度不足",
-  session_busy: "session 忙碌",
+  session_busy: "同一段工作仍在進行",
   too_long: "內容太長",
   other: "執行失敗",
 };
@@ -35,14 +35,14 @@ export const TIER_STATE_LABEL = { available: "可用", unavailable: "不可用",
 
 export const CAPABILITY_LABEL = {
   version: "CLI 版本",
-  run_headless: "無頭執行",
+  run_headless: "自動執行任務",
   set_cwd: "指定工作目錄",
-  resume: "續接 session",
-  fork: "分岔 session",
+  resume: "延續上次工作",
+  fork: "從上次工作另開一輪",
   concurrent_writer_guard: "並行寫入保護",
   auto_compact_threshold: "自動壓縮門檻",
   usage_per_call: "每次用量回報",
-  quota_snapshot: "額度快照",
+  quota_snapshot: "讀取剩餘額度",
   auth_status: "登入狀態查詢",
   login: "登入",
   config_dir: "獨立設定目錄",

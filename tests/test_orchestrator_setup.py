@@ -62,7 +62,7 @@ def test_orchestrator_registers_project_over_mcp(org, repo):
         "orchestrator", "add_project", "project:home-prism",
     )
     again = server.call("register_project", {"id": "home-prism", "repo": str(repo)})
-    assert again == {"ok": False, "error": "這個專案 ID 已被使用。"}
+    assert again == {"ok": False, "error": "這個專案代號已被使用。"}
 
 
 def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card, tmp_path):

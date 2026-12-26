@@ -39,6 +39,7 @@ _PRIVATE_TEXT = re.compile(
 )
 _CHECK_FAILURE = re.compile(r"^(setup|test|lint|check-\d+-\d+) failed \(exit (-?\d+)\):.*$")
 _CHECK_ERROR = re.compile(r"^(setup|test|lint|check-\d+-\d+): ")
+_CHECK_LABELS = {"setup": "環境準備", "test": "測試", "lint": "程式碼檢查"}
 _ENUMS = {
     "kind",
     "state",
@@ -115,11 +116,13 @@ def _rejection_reason(reason: str, run: dict[str, Any]) -> str | None:
     summary = []
     for line in reason.splitlines():
         if match := _CHECK_FAILURE.fullmatch(line):
-            summary.append(f"{match[1]} 沒有通過（結束碼 {match[2]}）")
+            label = _CHECK_LABELS.get(match[1], "自訂檢查")
+            summary.append(f"{label}沒有通過（錯誤代碼 {match[2]}）")
         elif match := _CHECK_ERROR.match(line):
-            summary.append(f"{match[1]} 沒有跑完")
+            label = _CHECK_LABELS.get(match[1], "自訂檢查")
+            summary.append(f"{label}未完成。")
         elif line.lower().startswith(("fatal:", "error:")):
-            summary.append("Git 檢查失敗。")
+            summary.append("無法檢查專案的版本紀錄。")
         else:
             summary.append(line)
     return _public_text("\n".join(summary), 500)

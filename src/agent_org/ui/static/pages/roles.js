@@ -45,7 +45,7 @@ function routingEditor() {
           class: "form-input", maxlength: 100, spellcheck: false, placeholder: "輸入模型名稱", hidden: true,
         });
         const effort = role.supports_effort[cli] ? h("select", { class: "form-input" }) : null;
-        const hint = h("span", { class: "field-hint" }, "正在向 CLI 取得模型清單…");
+        const hint = h("span", { class: "field-hint" }, "正在取得模型清單…");
         let catalog = null;
         const preset = () => defaults[cli]?.tiers[tier.value];
         const value = () => (model.value === CUSTOM ? custom.value.trim() : model.value);
@@ -93,7 +93,7 @@ function routingEditor() {
           setCatalog(entry) {
             catalog = entry?.models ?? [];
             hint.textContent = entry?.source === "cli"
-              ? `清單取自 ${cli} CLI`
+              ? `模型由 ${cli} 提供`
               : `${cli} 沒有提供模型清單；選項來自等級設定與執行紀錄，其他模型請選「自訂」`;
             fillModels();
           },
@@ -122,11 +122,11 @@ function routingEditor() {
       submit.type = "submit";
       const fields = h("fieldset", { class: "form-fields" },
         h("fieldset", { class: "routing-options" },
-          h("legend", { class: "field-label" }, "允許的 CLI"),
+          h("legend", { class: "field-label" }, "可使用的 AI 服務"),
           CLI.map((cli) => h("label", null, checks[cli], cli)),
         ),
-        h("div", { class: "routing-basics" }, field("偏好 CLI", preferred), field("備援 CLI", fallback), field("預設等級", tier)),
-        h("div", { class: "routing-models" }, h("div", { class: "routing-models-head" }, h("h3", null, "各 CLI 的模型"), reload), models.map(({ row }) => row)),
+        h("div", { class: "routing-basics" }, field("優先使用的服務", preferred), field("備用服務", fallback), field("預設等級", tier)),
+        h("div", { class: "routing-models" }, h("div", { class: "routing-models-head" }, h("h3", null, "各服務的模型"), reload), models.map(({ row }) => row)),
       );
 
       function update() {

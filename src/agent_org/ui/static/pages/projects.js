@@ -2,7 +2,7 @@ import { action, button, errorBlock, keeper, requestRefresh, toast } from "../li
 import { get, post } from "../lib/api.js";
 import { empty, h, icon } from "../lib/dom.js";
 import { publicText } from "../lib/public-text.js";
-import { mono, pageHead, section, tag } from "../lib/ui.js";
+import { pageHead, section, tag } from "../lib/ui.js";
 
 function field(name, label, props = {}, hint = null, hintId = null) {
   return h("label", { class: "field" },
@@ -18,12 +18,22 @@ export function projectForm(onAdded, { create = false, guided = false } = {}) {
   const idHint = create ? "new-project-id-hint" : "import-project-id-hint";
   const submit = button(submitLabel, { tone: "primary", iconName: "plus" });
   submit.type = "submit";
-  const commands = h("details", { class: "project-commands" },
-    h("summary", null, icon("chevron", 14), "自訂指令（選填，留空會自動偵測）"),
+  const applyHint = create ? "new-project-apply-hint" : "import-project-apply-hint";
+  const advanced = h("details", { class: "project-commands" },
+    h("summary", null, icon("chevron", 14), "進階設定"),
     h("div", null,
-      field("setup", "安裝依賴", { spellcheck: "false", placeholder: "例如 uv sync" }),
-      field("test", "測試", { spellcheck: "false", placeholder: "例如 uv run pytest" }),
-      field("lint", "靜態檢查", { spellcheck: "false", placeholder: "例如 uv run ruff check" })),
+      h("div", null,
+        h("label", { class: "project-toggle" },
+          h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true,
+            "aria-describedby": applyHint }),
+          "驗收通過後自動套用成果",
+        ),
+        h("p", { id: applyHint, class: "form-hint" }, "成果會更新本機專案。關閉時，驗收通過後需要手動套用。"),
+      ),
+      h("p", { class: "form-hint" }, "下列指令可留空，由系統自動偵測。"),
+      field("setup", "準備環境的指令", { spellcheck: "false", placeholder: "例如 uv sync" }),
+      field("test", "測試指令", { spellcheck: "false", placeholder: "例如 uv run pytest" }),
+      field("lint", "檢查指令", { spellcheck: "false", placeholder: "例如 uv run ruff check" })),
   );
   const fields = h("fieldset", { class: "form-fields" },
     create ? null : field("repo", "專案資料夾或遠端網址", {
@@ -35,11 +45,7 @@ export function projectForm(onAdded, { create = false, guided = false } = {}) {
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
       "aria-describedby": idHint,
     }, "使用小寫英文字母、數字和連字號。", idHint),
-    guided ? null : commands,
-    guided ? null : h("label", { class: "project-toggle" },
-      h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true }),
-      "驗收通過後自動合併",
-    ),
+    guided ? null : advanced,
     error,
     h("div", { class: "form-actions" }, submit),
   );
@@ -71,12 +77,12 @@ export function projectForm(onAdded, { create = false, guided = false } = {}) {
     try {
       const project = await post("/projects", body);
       form.reset();
-      commands.open = false;
+      advanced.open = false;
       onAdded(project);
       toast(create ? "專案已建立" : "專案已匯入");
       requestRefresh();
     } catch (failure) {
-      if (["setup", "test", "lint"].some((name) => body[name])) commands.open = true;
+      if (["setup", "test", "lint"].some((name) => body[name])) advanced.open = true;
       error.replaceChildren(errorBlock({
         message: publicText(failure.message),
         details: failure.details?.map(publicText),
@@ -163,26 +169,30 @@ export function projectList(onRemoved, { manageRemote = false } = {}) {
         ? h("ul", null, projects.map((project) => h("li", null,
             h("div", { class: "project-head" },
               h("strong", null, publicText(project.id)),
-              h("span", { class: "muted small" }, publicText(project.repo_display), "，分支 ", mono(publicText(project.default_branch))),
-              project.repo_exists === false ? tag("找不到目錄", "bad", "登記的儲存庫目錄不存在，派到這個專案的卡會失敗") : null,
-              project.auto_merge ? null : tag("不自動合併", "muted", "驗收通過後要自己合併分支"),
+              h("span", { class: "muted small" }, publicText(project.repo_display)),
+              project.repo_exists === false ? tag("找不到專案資料夾", "bad", "請先確認專案資料夾存放的位置，再交辦任務。") : null,
+              project.auto_merge ? null : tag("成果需手動套用", "muted", "驗收通過後需要手動更新專案。"),
               keep(`delete:${project.id}`, () => action({
-                text: "刪除",
+                text: "移除",
                 tone: "ghost",
                 confirm: {
-                  title: `刪除專案 ${project.id}？`,
-                  body: "只會移除登記紀錄，不會刪除儲存庫檔案。",
-                  okText: "刪除專案",
+                  title: `移除專案 ${project.id}？`,
+                  body: "專案會從 Agent Org 移除，原有資料夾與檔案會保留。",
+                  okText: "移除專案",
                   tone: "bad",
                 },
                 run: () => post(`/projects/${encodeURIComponent(project.id)}/delete`),
                 success: () => {
                   onRemoved?.(project.id);
-                  return `已刪除專案 ${project.id}`;
+                  return `已移除專案 ${project.id}`;
                 },
               }))),
-            h("dl", { class: "project-checks" }, [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
-              .map(([label, command]) => h("div", null, h("dt", null, label), h("dd", null, command ? h("code", null, publicText(command)) : h("span", { class: "muted" }, "未設定"))))),
+            h("details", { class: "project-commands" },
+              h("summary", null, icon("chevron", 14), "進階資訊"),
+              h("dl", { class: "project-checks" }, [
+                ["更新目標", project.default_branch], ["準備環境", project.setup], ["測試", project.test], ["檢查", project.lint],
+              ].map(([label, value]) => h("div", null, h("dt", null, label), h("dd", null, value ? h("code", null, publicText(value)) : h("span", { class: "muted" }, "未設定"))))),
+            ),
             manageRemote && project.repo_exists !== false ? keep(`remote:${project.id}`, () => remoteSettings(project)) : null,
           )))
         : empty("projects", "還沒有專案", "建立空白專案或匯入已有版本紀錄的專案，即可開始交辦。"));

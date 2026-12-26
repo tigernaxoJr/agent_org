@@ -607,7 +607,7 @@ def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
             assert history["card"]["acceptance"] == ["結果通過", "Contact [redacted]"]
             assert [entry["reason"] for entry in history["rejections"]] == [
                 reason[:500],
-                "test 沒有通過（結束碼 1）",
+                "測試沒有通過（錯誤代碼 1）",
             ]
             providers = payloads["/providers"]
             assert providers["profiles"][0]["tier_models"] == {

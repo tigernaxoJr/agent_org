@@ -572,7 +572,7 @@ def test_merge_blocks_if_target_checkout_is_unavailable(org_repo, card, dirty):
     blocked = runner.store.get(card["id"])
     assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
     reason = runner.store.history(card["id"])[-1]["reason"]
-    assert ("未提交的變更：untracked.txt" if dirty else "不在預設分支 main") in reason
+    assert ("尚未存入版本紀錄的變更：untracked.txt" if dirty else "未使用指定的更新目標「main」") in reason
     assert runner.store.runs_for_card(card["id"])[0]["merge_error"] == reason
     assert git(target, "branch", "--list", f"org/{card['id']}").stdout
 
@@ -1410,7 +1410,7 @@ def test_no_new_commit_is_rejected(org_repo, card):
     runner = _runner(org_repo, FakeAdapter([RunResult(0)]))
     runner.store.create_card(card)
     runner.run_once()
-    assert "沒有新的提交" in runner.store.get(card["id"])["rejections"][0]
+    assert "沒有找到這張卡的新版本紀錄" in runner.store.get(card["id"])["rejections"][0]
 
 
 def _role_verification(root, verify):
@@ -2261,7 +2261,7 @@ def test_check_that_changes_the_cards_own_file_is_rejected(org_repo, card):
     )
     runner.store.create_card(card)
     runner.run_once()
-    assert "檢查指令改動了這張卡提交的檔案：source.txt" in runner.store.get(card["id"])["rejections"][0]
+    assert "檢查指令改動了這張卡已儲存的檔案：source.txt" in runner.store.get(card["id"])["rejections"][0]
     _run_until(runner, card["id"], "done", passes=1)
 
 
@@ -2317,7 +2317,7 @@ def test_unrelated_commits_are_rejected_and_the_next_attempt_starts(org_repo, ca
     )
     runner.store.create_card(card)
     finished = _run_until(runner, card["id"], "done")
-    assert "不在卡片分支" in finished["rejections"][1] and adapter.attempts == 3
+    assert "這張卡的工作版本" in finished["rejections"][1] and adapter.attempts == 3
 
 
 def test_ignored_artifact_is_kept_after_the_worktree_is_gone(org_repo, card):
@@ -2512,7 +2512,7 @@ def test_conflict_without_markers_has_to_be_decided(org_repo, card, conflict):
         current = runner.store.get(card["id"])
         assert current["state"] == expected
         if expected == "blocked":
-            assert "還沒有決定要用哪個版本：logo.bin" in _last_reason(runner, card["id"])
+            assert "還沒有決定要用哪份內容：logo.bin" in _last_reason(runner, card["id"])
             runner.store.unblock_by_human(card["id"])
     _run_until(runner, card["id"], "done", passes=1)
     assert (target / "logo.bin").read_bytes() == b"\0card" and adapter.attempts == 4

@@ -46,8 +46,8 @@ def _checked_out(project: Project) -> str:
 def _require_default_branch(project: Project) -> None:
     if _checked_out(project) != project.default_branch:
         raise MergeBlocked(
-            f"目標 repo 目前不在預設分支 {project.default_branch}，無法合併。"
-            f"請切回 {project.default_branch}，再解除封鎖。"
+            f"專案資料夾目前未使用指定的更新目標「{project.default_branch}」，成果尚未套用。"
+            f"請在專案資料夾切回「{project.default_branch}」，再解除封鎖。"
         )
 
 
@@ -62,7 +62,7 @@ def target_head(project: Project) -> str:
         "rebase-apply",
     )):
         raise MergeBlocked(
-            "目標 repo 有還沒完成的 merge、rebase 或 cherry-pick。請先完成或放棄它，再解除封鎖。"
+            "專案資料夾有一項尚未完成的版本操作。請先完成或取消該操作，再解除封鎖。"
         )
     dirty = git(
         project.repo,
@@ -77,7 +77,8 @@ def target_head(project: Project) -> str:
     if dirty:
         names = [entry[3:] for entry in dirty.split("\0") if entry]
         raise MergeBlocked(
-            f"目標 repo 有未提交的變更：{short_list(names)}。請先提交、還原或移走，再解除封鎖。"
+            f"專案資料夾有尚未存入版本紀錄的變更：{short_list(names)}。"
+            "請先儲存這些變更、還原或移走檔案，再解除封鎖。"
         )
     return git(project.repo, "rev-parse", "HEAD").stdout.strip()
 
@@ -105,14 +106,14 @@ def rebase(worktree: Worktree, base: str, target: str) -> None:
     files = [name for name in names.split("\0") if name]
     git(worktree.path, *abort, check=False, timeout=SLOW_GIT_SECONDS)
     if not files:
-        raise MergeBlocked(f"無法把成果移到最新的預設分支：{git_reason(result)}")
+        raise MergeBlocked(f"無法把成果套用到專案的最新版本。技術訊息：{git_reason(result)}")
     branch = worktree.project.default_branch
     raise MergeConflict(
-        f"與預設分支 {branch} 衝突：{short_list(files)}。下次執行開始時，"
-        f"{branch} 會先合併到一半，衝突標記留在這些檔案裡。"
-        "二進位檔沒有標記，要換成正確的內容。"
-        "請解決衝突、確認測試通過後提交；不能執行 git commit 時，把檔案改好即可。"
-        f"也可以先 git merge --abort，再自己把卡片分支 rebase 到 refs/heads/{branch}。"
+        f"成果和專案最新版本「{branch}」的檔案有衝突：{short_list(files)}。"
+        "下次執行會準備好兩邊的內容。請檢查這些檔案，決定要保留的內容，再執行測試。"
+        "非文字檔須換成正確的版本，檔案內不會顯示衝突標記。"
+        "測試通過後可將變更存入版本紀錄，或將修好的檔案留給系統儲存。"
+        f"若要手動重新整合，可先執行 git merge --abort，再將卡片分支 rebase 到 refs/heads/{branch}。"
     )
 
 
@@ -130,15 +131,15 @@ def fast_forward(worktree: Worktree, candidate: str) -> None:
         return
     if result.returncode:
         raise MergeBlocked(
-            f"目標 repo 拒絕合併：{git_reason(result)}。"
-            "請先移走或備份提到的檔案，再解除封鎖；成果仍在卡片分支。"
+            "目前無法更新專案，成果仍保存在這張卡的工作版本。"
+            f"請先處理技術訊息指出的問題，再解除封鎖。技術訊息：{git_reason(result)}"
         )
-    branch = _checked_out(project) or "沒有分支的狀態"
+    branch = _checked_out(project) or "未選定的版本"
     before = git(project.repo, "rev-parse", "--short", "ORIG_HEAD", check=False).stdout.strip()
     raise MergeBlocked(
-        f"合併時目標 repo 剛好被切換到 {branch}，成果進了 {branch}，沒有進入 {project.default_branch}。"
-        f"不需要的話，在 {branch} 執行 git reset --keep {before} 還原。"
-        f"請切回 {project.default_branch}，再解除封鎖。"
+        f"套用成果時專案剛好被切換，成果進了 {branch}。原本的更新目標是「{project.default_branch}」。"
+        f"若要撤回這次套用，請在 {branch} 執行 git reset --keep {before} 還原。"
+        f"請切回「{project.default_branch}」，再解除封鎖。"
     )
 
 

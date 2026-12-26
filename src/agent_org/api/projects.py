@@ -49,7 +49,7 @@ def _clone_repo(url: str, destination: Path) -> Path:
             if origin.returncode == 0 and origin.stdout.strip() == url:
                 return destination.resolve()
         if not destination.is_dir() or any(destination.iterdir()):
-            raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案 ID 或改填本機路徑。")
+            raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案代號或選擇本機資料夾。")
     destination.parent.mkdir(parents=True, exist_ok=True)
     existed = destination.exists()
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -67,18 +67,18 @@ def _clone_repo(url: str, destination: Path) -> Path:
     except subprocess.TimeoutExpired as error:
         if not existed and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
-        raise ValueError("git clone 逾時，請確認網路連線或儲存庫大小。") from error
+        raise ValueError("從遠端下載專案逾時，請確認網路連線或專案大小。") from error
     except OSError as error:
         if not existed and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
-        raise ValueError("無法執行 git clone，請確認環境已安裝 Git。") from error
+        raise ValueError("無法從遠端匯入專案。請聯絡管理員檢查版本控制工具。") from error
     if result.returncode != 0:
         if not existed and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
         raw_error = (result.stderr or result.stdout or "").strip()
         safe = _URL_CREDS.sub(r"\1[redacted]@", raw_error)
         first_line = next((line.strip() for line in safe.splitlines() if line.strip()), f"exit {result.returncode}")
-        raise ValueError(f"git clone 失敗：{first_line[:300]}")
+        raise ValueError(f"無法從遠端匯入專案。請確認網址、網路連線和存取權限。\n{first_line[:300]}")
     return destination.resolve()
 
 

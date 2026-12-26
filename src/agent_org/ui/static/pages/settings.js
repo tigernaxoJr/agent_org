@@ -12,10 +12,10 @@ const ACTION_LABEL = {
   approve_role: "核准職位",
   set_role_routing: "調整職位路由",
   unblock_card: "解除封鎖",
-  set_max_concurrency: "調整並發上限",
+  set_max_concurrency: "調整同時執行的任務上限",
   set_review: "切換獨立審查",
   login: "啟動登入",
-  install_cli: "安裝或更新 CLI",
+  install_cli: "安裝或更新服務工具",
   add_project: "登記專案",
   remove_project: "刪除專案",
   set_project_remote: "設定遠端伺服器",
@@ -28,9 +28,9 @@ const ACTION_LABEL = {
   set_dispatch: "切換派工",
   token_create: "建立存取權杖",
   token_revoke: "撤銷存取權杖",
-  runtime_create: "建立空白 runtime",
-  runtime_switch: "切換 runtime",
-  runtime_delete: "永久刪除 runtime",
+  runtime_create: "建立空白執行資料",
+  runtime_switch: "切換執行資料",
+  runtime_delete: "永久刪除執行資料",
 };
 
 function targetLink(target) {
@@ -41,7 +41,7 @@ function targetLink(target) {
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");
-  return h("span", { class: "muted" }, target === "runner:runtime" ? "執行資料" : kind === "runner" ? "Runner 設定" : kind === "board" ? "看板設定" : target);
+  return h("span", { class: "muted" }, target === "runner:runtime" ? "執行資料" : kind === "runner" ? "派工設定" : kind === "board" ? "看板設定" : target);
 }
 
 const WHO_LABEL = { "human-ui": "你", "human-cli": "你（命令列）", orchestrator: "調度助理" };
@@ -101,7 +101,7 @@ function runtimeManagement() {
     }
   }
 
-  const create = button("建立空白 runtime", { tone: "primary", onclick: () => send("create", field.value.trim()) });
+  const create = button("建立空白執行資料", { tone: "primary", onclick: () => send("create", field.value.trim()) });
   const use = button("切換", { onclick: () => send("switch", field.value.trim()) });
   const remove = button("永久刪除", {
     tone: "danger", onclick: () => {
@@ -132,18 +132,18 @@ function runtimeManagement() {
       status = h("div", { class: "muted small", role: "status" }, "正在處理，Agent Org 會等已開始的工作完成並重新連線。");
     } else if (confirming) {
       status = h("div", {
-        class: "act-confirm tone-bad", role: "group", "aria-label": "確認永久刪除 runtime",
+        class: "act-confirm tone-bad", role: "group", "aria-label": "確認永久刪除執行資料",
         onkeydown: (event) => { if (event.key === "Escape") { confirming = null; render(); remove.focus(); } },
       },
-      h("div", { class: "act-title" }, "永久刪除這個 runtime？"),
+      h("div", { class: "act-title" }, "永久刪除這份執行資料？"),
       h("code", { class: "runtime-path" }, confirming),
-      h("div", { class: "act-body" }, "這會刪除看板、對話、紀錄及尚未提交的 worktree 變更。刪除目前的 runtime 會切到新的空白 runtime。"),
+      h("div", { class: "act-body" }, "這會刪除看板、對話、執行紀錄，以及工作資料夾裡尚未存入版本紀錄的變更。刪除目前的執行資料後，系統會建立一份空白資料。"),
       h("div", { class: "act-buttons" },
         button("永久刪除", { tone: "danger", onclick: () => send("delete", confirming) }),
         button("取消", { tone: "ghost", onclick: () => { confirming = null; error = null; render(); remove.focus(); } }),
       ));
     } else if (!runtime?.available) {
-      status = h("div", { class: "muted small" }, "目前無法從這個網頁管理 runtime。");
+      status = h("div", { class: "muted small" }, "目前無法從網頁管理執行資料。");
     } else if (!error && runtime.result) {
       status = runtime.result.ok
         ? h("div", { class: "muted small", role: "status" }, `${ACTION_LABEL[`runtime_${runtime.result.action}`]}完成。`)
@@ -154,17 +154,17 @@ function runtimeManagement() {
 
   const element = h("div", { class: "settings" },
     h("div", { class: "setting" },
-      h("div", { class: "setting-text" }, h("div", { class: "setting-title" }, "目前的 runtime"),
-        h("div", { class: "setting-desc" }, "看板、對話、執行紀錄與知識索引都存在這個目錄。")),
+      h("div", { class: "setting-text" }, h("div", { class: "setting-title" }, "目前使用的資料夾"),
+        h("div", { class: "setting-desc" }, "存放看板、對話與執行紀錄。")),
       h("div", { class: "setting-control" }, currentPath)),
     h("div", { class: "runtime-form" },
       h("div", { class: "field" },
         h("label", { class: "field-label", for: "runtime-path" }, "要操作的目錄"), field,
         h("div", { class: "runtime-picks" }, selectCurrent, selectPrevious)),
-      h("p", { class: "form-hint" }, "相對路徑以 Runner 設定檔所在目錄為準。操作前請先關閉另開的 Runner 或 CLI 對話。"),
+      h("p", { class: "form-hint" }, "建議貼上資料夾的完整路徑。操作前，請先關閉從其他視窗開啟的派工服務或命令列對話。"),
       h("div", { class: "runtime-choices" },
         h("div", null, h("strong", null, "建立或切換"), h("p", null, "建立空白資料，或改用現有的目錄。原本的資料會保留。"), h("div", { class: "act-buttons" }, create, use)),
-        h("div", null, h("strong", null, "永久刪除"), h("p", null, "刪掉整個目錄，包含尚未提交的 worktree 變更，無法復原。"), h("div", { class: "act-buttons" }, remove))),
+        h("div", null, h("strong", null, "永久刪除"), h("p", null, "刪掉整個目錄和其中尚未存入版本紀錄的工作成果，無法復原。"), h("div", { class: "act-buttons" }, remove))),
       feedback),
   );
   return { element, update(next) { runtime = next; render(); } };
@@ -209,7 +209,7 @@ export default {
 
     function concurrencyControl(s) {
       if (!s.config_writable || s.max_concurrency == null) {
-        return h("span", { class: "muted small" }, "目前無法從 UI 調整");
+        return h("span", { class: "muted small" }, "目前無法從網頁調整");
       }
       const value = draft ?? s.max_concurrency;
       const set = (next) => {
@@ -224,7 +224,7 @@ export default {
         { class: "stepper-row" },
         h(
           "div",
-          { class: "stepper", role: "group", "aria-label": "最大並發" },
+          { class: "stepper", role: "group", "aria-label": "同時執行的任務上限" },
           h("button", { type: "button", class: "stepper-btn", "aria-label": "減少", disabled: value <= 1 || busy, onclick: () => set(value - 1) }, "−"),
           h(
             "output",
@@ -247,7 +247,7 @@ export default {
           ? h(
               "div",
               { class: "act-buttons" },
-              button(busy ? "儲存中…" : "儲存", { tone: "primary", disabled: busy, onclick: () => send("concurrency", "/settings/concurrency", { max_concurrency: draft }, `最大並發改為 ${draft}，下輪派工生效。`) }),
+              button(busy ? "儲存中…" : "儲存", { tone: "primary", disabled: busy, onclick: () => send("concurrency", "/settings/concurrency", { max_concurrency: draft }, `下次派工起，最多同時執行 ${draft} 個任務。`) }),
               button("還原", { tone: "ghost", disabled: busy, onclick: () => ((draft = null), draw()) }),
             )
           : null,
@@ -359,8 +359,8 @@ export default {
               errors.dispatch ? errorBlock(errors.dispatch) : null,
             ),
             settingRow(
-              "最大並發",
-              ["同時執行的卡片上限，寫入 ", h("code", null, "runner/config.yaml"), "。Runner 每輪派工重新讀取，已開始的工作會繼續執行。"],
+              "同時執行的任務上限",
+              "系統會在下一次派工時套用。進行中的任務會繼續執行。",
               concurrencyControl(s),
               errors.concurrency ? errorBlock(errors.concurrency) : null,
             ),

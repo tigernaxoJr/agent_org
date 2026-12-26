@@ -210,7 +210,7 @@ export default {
       const rows = byPhase ? raw.map((row) => ({ ...row, group: PHASE_NAMES[row.group] ?? row.group })) : raw;
       const rangeText = RANGES.find(([k]) => k === data.range)?.[1];
       if (!rows.length) {
-        body.replaceChildren(empty("usage", data.range === "all" ? "還沒有用量紀錄" : `最近 ${rangeText}沒有用量紀錄`, "每次執行結束後，Runner 會記下用了多少 token。"));
+        body.replaceChildren(empty("usage", data.range === "all" ? "還沒有用量紀錄" : `最近 ${rangeText}沒有用量紀錄`, "任務執行後會在這裡顯示模型用量。"));
         return;
       }
       const totals = { runs: 0 };

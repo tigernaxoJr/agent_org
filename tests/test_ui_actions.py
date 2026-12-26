@@ -1267,7 +1267,7 @@ def test_runtime_lock_is_shared_by_processes_with_another_temp_directory(org, tm
 
 def test_runtime_lock_explains_a_directory_it_cannot_write(tmp_path):
     (tmp_path / "file").write_text("", encoding="utf-8")
-    with pytest.raises(RuntimeRefused, match="鎖定檔"), runtime_lock(tmp_path / "file" / "runtime"):
+    with pytest.raises(RuntimeRefused, match="請確認這個資料夾可以寫入"), runtime_lock(tmp_path / "file" / "runtime"):
         pass
 
 
@@ -1281,7 +1281,7 @@ def test_runtime_deletion_refuses_content_it_did_not_create(org, tmp_path):
 
     # The configured runtime moves away first, so only the nesting is left to refuse.
     operation(org, "create", tmp_path / "fresh").apply()
-    with pytest.raises(RuntimeRefused, match="另一個 runtime 裡面"):
+    with pytest.raises(RuntimeRefused, match="另一個執行資料夾裡面"):
         operation(org, "create", runtime / "nested").target()
 
 
@@ -1335,7 +1335,7 @@ def test_failed_deletion_keeps_the_old_runtime_selectable(org, monkeypatch):
     assert page["store"].path.parent != original
     assert page["previous"] == original
     assert not page["result"]["ok"]
-    assert "已改用新的空白 runtime" in page["result"]["error"] and "正被其他程式使用" in page["result"]["error"]
+    assert "已改用新的空白執行資料" in page["result"]["error"] and "正被其他程式使用" in page["result"]["error"]
 
 
 def test_switching_to_a_broken_runtime_keeps_the_current_one(org, tmp_path, monkeypatch):
@@ -1344,7 +1344,7 @@ def test_switching_to_a_broken_runtime_keeps_the_current_one(org, tmp_path, monk
     (broken / "state.db").write_text("not a database at all", encoding="utf-8")
     [page] = operate(org, monkeypatch, ("switch", broken))
     assert page["store"].path == org.store.path
-    assert not page["result"]["ok"] and "資料庫打不開" in page["result"]["error"]
+    assert not page["result"]["ok"] and "執行資料無法開啟" in page["result"]["error"]
 
 
 def test_new_runtime_keeps_the_review_setting(org, tmp_path, monkeypatch):
@@ -1373,7 +1373,7 @@ def test_runtime_refusals_name_the_reason(org, tmp_path):
     current = org.store.path.parent
     for action, path, reason in (
         ("switch", current, "已經在使用"),
-        ("switch", tmp_path / "missing", "這裡沒有 Agent Org 的 runtime"),
+        ("switch", tmp_path / "missing", "這裡沒有 Agent Org 的執行資料"),
         ("create", current, "已經存在"),
         ("create", tmp_path / "missing" / "new", "上一層資料夾不存在"),
         ("create", project / "runtime", "和專案「product」的資料夾重疊"),

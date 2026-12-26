@@ -52,7 +52,7 @@ export async function get(path) {
   try {
     response = await request(path);
   } catch {
-    throw new ApiError(0, "無法連線到 Runner 的讀取 API");
+    throw new ApiError(0, "暫時無法讀取 Agent Org 的資料。");
   }
   const next = response.generation;
   if (next && generation && next !== generation) {
@@ -86,7 +86,7 @@ export async function post(path, body = {}) {
       body: JSON.stringify(body),
     });
   } catch {
-    throw new ApiError(0, "無法連線到 Runner，操作沒有送出。");
+    throw new ApiError(0, "暫時無法連線到 Agent Org，無法確認這個操作是否完成。");
   }
   let data = null;
   try {
