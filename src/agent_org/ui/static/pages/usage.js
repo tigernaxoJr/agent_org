@@ -203,7 +203,7 @@ export default {
         segmented("時間範圍", RANGES, current.range, (range) => go({ ...current, range })),
       );
     drawControls();
-    root.append(pageHead("用量"), controls, body);
+    root.append(pageHead("用量", "AI 處理工作時用掉的 token，也就是服務計算用量的單位。"), controls, body);
     const update = (data) => {
       const byPhase = data.group_by === "phase";
       const raw = data.rows ?? [];

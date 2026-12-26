@@ -61,7 +61,7 @@ def test_ui_serves_static_files_and_api(org, card):
         assert "default-src 'none'" in headers["Content-Security-Policy"]
         assert headers["X-Content-Type-Options"] == "nosniff"
         page = body.decode()
-        assert 'class="brand" href="#/chat"' in page
+        assert 'class="brand" href="#/home"' in page
         for asset in re.findall(r'(?:src|href)="([^"#]+)"', page):
             status, headers, _ = fetch(conn, f"/{asset}")
             assert status == 200, asset

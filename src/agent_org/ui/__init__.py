@@ -13,10 +13,12 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from agent_org.adapters.registry import AdapterRegistry, default_registry
+from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
 from agent_org.api.agent import MAX_BODY, PREFIX, AgentApi, openapi
 from agent_org.api.http import LoopbackServer, _response
 from agent_org.board import Board
+from agent_org.config import load_effective_projects
 from agent_org.dev import static_versions
 from agent_org.runner.chat import Chat
 from agent_org.ui.auth import AuthManager, WebConfig
@@ -47,7 +49,7 @@ _POLICY = (
 
 
 # Views that only change when the board does; a page polls them every few seconds.
-_BOARD_VIEW = re.compile(r"/api/(board|chat|card_history/.+)")
+_BOARD_VIEW = re.compile(r"/api/(board|chat|requests|card_history/.+)")
 
 
 class UiServer(LoopbackServer):
@@ -351,6 +353,14 @@ def server(
                 else:
                     self._json(200, status_data)
                 return
+            if url.path == "/api/requests" or url.path.startswith("/api/requests/"):
+                try:
+                    status, value = self._requests(url.path.removeprefix("/api/requests"), url.query)
+                except Exception:
+                    LOG.exception("Request failed: GET %s", url.path)
+                    status, value = 500, {"error": "internal error"}
+                self._json(status, value)
+                return
             if url.path in ("/api/settings", "/api/audit"):
                 try:
                     self._json(
@@ -390,6 +400,16 @@ def server(
                     + (_DEV_SCRIPT if dev else b""),
                 )
             self._send(200, data, _TYPES[path.suffix])
+
+        def _requests(self, path: str, query: str) -> tuple[int, object]:
+            if chat.history(limit=1)["busy"]:
+                self.etag = None  # Reading a running turn also ends one whose server died.
+            if not path:
+                every = parse_qs(query).get("all") == ["1"]
+                return 200, requests.listing(store, everything=every)
+            projects = load_effective_projects(root, actions.config_path)
+            found = requests.detail(store, unquote(path[1:]), projects)
+            return (200, found) if found else (404, {"error": "找不到這件工作。"})
 
         def _agent(self, method: str, path: str, query: str, payload: bytes | None) -> None:
             value: object

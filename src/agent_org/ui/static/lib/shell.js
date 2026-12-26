@@ -6,33 +6,37 @@ import { cls, h, icon, swap } from "./dom.js";
 import { roughDuration } from "./format.js";
 import { monogram } from "./ui.js";
 
-// [頁名, 文字, 圖示, 手機分頁列的短名]；null 是分隔線。
+// 主導覽只放每天會用的三件事；[頁名, 文字, 圖示]。
 const NAV = [
-  ["chat", "對話", "chat", "對話"],
-  ["board", "看板", "board", "看板"],
-  ["history", "任務歷史", "history", "歷史"],
-  null,
-  ["roles", "職位", "roles"],
-  ["accounts", "帳號與額度", "accounts", "帳號"],
-  ["usage", "用量", "usage"],
-  ["settings", "設定", "settings"],
+  ["home", "工作台", "home"],
+  ["work", "所有工作", "work"],
+  ["chat", "對話", "chat"],
 ];
-export const PAGE_LIST = NAV.filter(Boolean);
-const TABS = PAGE_LIST.filter(([, , , tab]) => tab);
-const REST = PAGE_LIST.filter(([, , , tab]) => !tab);
+const MANAGE = ["settings", "設定", "settings"];
+// 同一區塊的頁面以分頁切換，不佔主導覽。
+const SECTIONS = {
+  work: [["work", "依工作", "work"], ["board", "看板", "board"], ["history", "依任務", "history"]],
+  settings: [["settings", "一般", "settings"], ["roles", "職位", "roles"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], ["settings/projects", "專案", "projects"]],
+};
+export const PAGE_LIST = [
+  ...NAV, ["board", "看板", "board"], ["history", "任務清單", "history"],
+  ["roles", "職位", "roles"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], MANAGE,
+];
+const sectionOf = (name) => (["work", "board", "history"].includes(name) ? "work"
+  : ["settings", "roles", "accounts", "usage", "schedules"].includes(name) ? "settings" : name);
 const CREW_LIMIT = 8;
 
 const THEMES = [
-  ["auto", "跟隨系統", "auto"],
   ["light", "淺色", "sun"],
   ["dark", "深色", "moon"],
+  ["auto", "跟隨系統", "auto"],
 ];
 
 function savedTheme() {
   try {
-    return localStorage.getItem("agent-org-theme") || "auto";
+    return localStorage.getItem("agent-org-theme") || "light";
   } catch {
-    return "auto";
+    return "light";
   }
 }
 
@@ -107,7 +111,7 @@ function roster(rows) {
   const working = rows.filter((row) => row.card).length;
   const hidden = rows.length - CREW_LIMIT;
   return [
-    h("div", { class: "roster-head" }, h("strong", null, "當班"), h("span", null, working ? `${working} 個在工作` : "目前都在待命")),
+    h("div", { class: "roster-head" }, h("strong", null, "AI 員工"), h("span", null, working ? `${working} 件進行中` : "目前都在待命")),
     h("div", { class: "roster-list" },
       ...rows.slice(0, CREW_LIMIT).map(crewRow),
       hidden > 0 ? h("a", { class: "roster-more", href: "#/roles" }, `另有 ${hidden} 個職位`) : null),
@@ -118,8 +122,10 @@ export function createShell({ openPalette }) {
   const nav = document.getElementById("nav");
   const tabbar = document.getElementById("tabbar");
   const side = document.getElementById("roster");
+  const manage = document.getElementById("nav-manage");
+  const subnav = document.getElementById("subnav");
   const sheetNav = h("div", { class: "nav-links" });
-  const sheetRoster = h("section", { class: "roster", "aria-label": "當班" });
+  const sheetRoster = h("section", { class: "roster", "aria-label": "AI 員工" });
   const authEnabled = document.querySelector('meta[name="org-auth"]')?.content === "1";
   const sheet = h("dialog", { class: "sheet", "aria-label": "更多" },
     h("div", { class: "sheet-head" }, "更多",
@@ -136,6 +142,11 @@ export function createShell({ openPalette }) {
   if (authEnabled) document.querySelector(".nav-foot").append(logoutButton());
   setTheme(savedTheme());
 
+  const assign = document.getElementById("assign");
+  assign.append(icon("plus", 16), "交辦新工作");
+  // 已經在工作台時網址不變，仍要把游標放進輸入框。
+  assign.addEventListener("click", () => setTimeout(() => document.querySelector(".composer-input")?.focus(), 250));
+
   const jump = document.getElementById("jump");
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   jump.append(icon("search", 15), h("span", null, "搜尋或跳到"), h("kbd", null, mac ? "⌘ K" : "Ctrl K"));
@@ -144,34 +155,46 @@ export function createShell({ openPalette }) {
   topJump.append(icon("search", 19));
   topJump.addEventListener("click", openPalette);
 
-  let data = { board: null, roles: null, providers: null };
+  let data = { board: null, roles: null, providers: null, requests: null };
   let route = null;
   let navKey;
   let crewKey;
 
   function draw() {
-    const items = attentionItems(data);
-    const byPage = (page) => items.filter((item) => item.page === page);
-    const live = data.board?.active_runs?.length ?? 0;
-    const key = JSON.stringify([route?.name, items.map((item) => [item.page, item.tone]), Boolean(live)]);
+    // 任務本身的問題算在工作台；帳號與職位的問題算在設定。
+    const issues = attentionItems({ ...data, board: null });
+    const counts = data.requests?.counts ?? {};
+    const mine = [...Array(counts.needs_you ?? 0).fill({ tone: "bad" }), ...Array(counts.to_review ?? 0).fill({ tone: "warn" })];
+    const live = counts.running > 0;
+    const here = sectionOf(route?.name);
+    const page = route?.name === "schedules" || (route?.name === "settings" && route.param === "projects") ? "settings/projects" : route?.name;
+    const key = JSON.stringify([route?.name, route?.param, counts, issues.map((item) => [item.page, item.tone])]);
     if (key !== navKey) {
       navKey = key;
-      const mark = (name) => badge(byPage(name)) ?? (name === "board" && live ? h("span", { class: "live-dot", "aria-label": "有工作進行中" }) : null);
+      const mark = (name) => (name === "home" ? badge(mine) : name === "settings" ? badge(issues)
+        : name === "work" && live ? h("span", { class: "live-dot", "aria-label": "有工作進行中" }) : null);
       const link = ([name, text, iconName]) => h("a", {
-        class: "nav-link", href: `#/${name}`, "data-key": `nav:${name}`, "aria-current": route?.name === name ? "page" : null,
+        class: "nav-link", href: `#/${name}`, "data-key": `nav:${name}`, "aria-current": here === name ? "page" : null,
       }, icon(iconName, 17), h("span", { class: "nav-text" }, text), mark(name));
-      swap(nav, NAV.map((item) => (item ? link(item) : h("div", { class: "nav-sep", role: "presentation" }))));
-      swap(sheetNav, REST.map(link));
-      const rest = REST.flatMap(([name]) => byPage(name));
+      swap(nav, NAV.map(link));
+      swap(manage, link(MANAGE));
+      swap(sheetNav, SECTIONS.settings.map(([name, text, iconName]) => h("a", { class: "nav-link", href: `#/${name}`, "aria-current": page === name ? "page" : null },
+          icon(iconName, 17), h("span", { class: "nav-text" }, text), badge(issues.filter((item) => item.page === name)))));
       swap(tabbar,
-        TABS.map(([name, , iconName, text]) => h("a", {
-          class: "tab", href: `#/${name}`, "data-key": `tab:${name}`, "aria-current": route?.name === name ? "page" : null,
+        NAV.map(([name, text, iconName]) => h("a", {
+          class: "tab", href: `#/${name}`, "data-key": `tab:${name}`, "aria-current": here === name ? "page" : null,
         }, icon(iconName, 20), text, mark(name))),
         h("button", {
           type: "button", class: "tab", "data-key": "tab:more", "aria-haspopup": "dialog",
-          "aria-current": REST.some(([name]) => name === route?.name) ? "page" : null, onclick: () => sheet.showModal(),
-        }, icon("more", 20), "更多", badge(rest)),
+          "aria-current": here === "settings" ? "page" : null, onclick: () => sheet.showModal(),
+        }, icon("more", 20), "更多", badge(issues)),
       );
+      // 看單一工作或任務時只留返回，不顯示分頁。
+      const tabs = route && !(here === "work" && route.param) ? SECTIONS[here] : null;
+      subnav.hidden = !tabs;
+      swap(subnav, (tabs ?? []).map(([name, text, iconName]) => h("a", {
+        href: `#/${name}`, "data-key": `sub:${name}`, "aria-current": page === name ? "page" : null,
+      }, icon(iconName, 16), text, badge(issues.filter((item) => item.page === name)))));
     }
     const rows = crewRows(data.board, data.roles);
     const nextCrew = JSON.stringify(rows);
@@ -192,7 +215,7 @@ export function createShell({ openPalette }) {
     setRoute(next) {
       route = next;
       document.body.dataset.page = next.name;
-      const title = next.name === "settings" && next.param === "projects" ? "專案管理"
+      const title = next.name === "work" && next.param ? "工作" : next.name === "settings" && next.param === "projects" ? "專案管理"
         : next.name === "schedules" ? "排程" : PAGE_LIST.find(([name]) => name === next.name)?.[1];
       document.getElementById("topbar-title").textContent = title ?? "Agent Org";
       draw();

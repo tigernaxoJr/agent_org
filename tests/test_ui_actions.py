@@ -1526,3 +1526,46 @@ def test_read_only_api_hides_errors_and_keeps_its_port(org, caplog):
         http.shutdown()
         thread.join(timeout=5)
     assert "Role registry must contain" in caplog.text
+
+
+def test_follow_up_reaches_the_orchestrator_with_the_earlier_work(org, card):
+    prompts = []
+    (org.root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
+    (org.root / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex:\n    tiers: {medium: {model: some-model}}\n",
+        encoding="utf-8",
+    )
+
+    class Agent(FakeAdapter):
+        provider = "codex"
+        capabilities = FakeAdapter.capabilities | {Capability.AUTH_STATUS}
+        manifest: ClassVar = {"capabilities": {}}
+
+        def version(self, *, config_dir=None):
+            return "codex 1.2.3"
+
+        def run_headless(self, request, *, tools=None):
+            prompts.append(request.prompt)
+            return RunResult(0, message="好", session_id="s", usage=Usage(1, 1, 1))
+
+    RuntimeState(org.store.path.parent).auth("codex", "default", None, True)
+    registry = AdapterRegistry()
+    for provider in PROVIDERS:
+        registry.register(provider, lambda: FakeAdapter([]))
+    registry.register("codex", lambda: Agent([]))
+    known = org.store.list()[0]
+    with running(org, registry=registry) as client:
+        rows = client.get("/requests")[1]["requests"]
+        request = next(row["id"] for row in rows if known["id"] in [item["id"] for item in row["cards"]])
+        assert client.post("/requests/accept", {"ids": [request]}, token="wrong")[0] == 403
+        assert client.post("/chat", {"text": "改", "request": "../x"})[0] == 400
+        assert client.post("/chat", {"text": "改", "request": "c999"})[0] == 404
+        status, sent, _ = client.post("/chat", {"text": "改成藍色", "request": request})
+        assert status == 202
+        client.events(sent["turn"])
+        assert known["title"] in prompts[0] and prompts[0].endswith("## User message\n\n改成藍色")
+        messages = client.get("/chat")[1]["messages"]
+        assert {row["request"] for row in messages} == {request}
+        assert messages[0]["text"] == "改成藍色"
+        assert client.get(f"/requests/{request}")[1]["messages"][0]["text"] == "改成藍色"
+        assert client.get("/requests/c999")[0] == 404

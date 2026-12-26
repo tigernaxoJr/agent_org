@@ -338,9 +338,9 @@ class Runner:
                 self._cleanup(worktree, save=f"WIP {card_id}: left by an earlier runtime")
                 if worktree.path.exists():
                     raise ValueError(
-                        f"卡片 {card_id} 的工作資料夾還留著先前的成果，系統無法將它存入版本紀錄。"
-                        f"請檢查執行資料下的 worktrees/{card_id}，再解除封鎖。"
-                        "請把這個資料夾移到別處，再解除封鎖。"
+                        f"任務 {card_id} 的工作資料夾還留著先前的成果，系統無法將它存入版本紀錄。"
+                        f"請檢查執行資料下的 worktrees/{card_id}，再重新開始這個任務。"
+                        "請把這個資料夾移到別處，再重新開始這個任務。"
                     )
             if worktree.branch_exists():
                 created = self.store.history(card_id)[0]["occurred_at"]
@@ -654,7 +654,7 @@ class Runner:
             del self._review_errors[card_id]
             self.store.block_review(
                 card_id, card["run_id"],
-                reason=f"驗收連續 {count} 次發生錯誤：{detail}。請排除原因後解除封鎖。",
+                reason=f"驗收連續 {count} 次發生錯誤：{detail}。請排除原因後重新開始。",
             )
             self._index_card(card_id)
 
@@ -663,7 +663,7 @@ class Runner:
         try:
             safe_component(card_id)
         except ValueError:
-            self.store.block(card_id, reason="卡片編號不能當作目錄名稱。請用新的編號重新開卡。")
+            self.store.block(card_id, reason="任務編號不能當作目錄名稱。請用新的編號重新建立任務。")
             self._index_card(card_id)
             return True
         with card_lock(self.config.runtime_root, card_id, for_commands=True) as locked:
@@ -678,7 +678,7 @@ class Runner:
             if project is None:
                 self.store.block(
                     card_id,
-                    reason=f"找不到專案 {card['project']}。請在「專案」頁登記它，再解除封鎖。",
+                    reason=f"找不到專案 {card['project']}。請在「專案」頁登記它，再重新開始這個任務。",
                 )
                 self._index_card(card_id)
                 return True
@@ -704,7 +704,7 @@ class Runner:
                 self.store.block(
                     card_id,
                     reason=f"職位 {card['role_id']} 無法使用：{_run_error(error)}。"
-                    "請修正職位設定，再解除封鎖。",
+                    "請修正職位設定，再重新開始這個任務。",
                 )
                 self._index_card(card_id)
                 self._cleanup(worktree, save=_wip(card))
@@ -1172,12 +1172,12 @@ class Runner:
             written = worktree.pending()
             if altered := [name for name in written if name in own]:
                 failures.append(
-                    f"檢查指令改動了這張卡已儲存的檔案：{short_list(altered)}。"
+                    f"檢查指令改動了這個任務已儲存的檔案：{short_list(altered)}。"
                     "請將改動存入版本紀錄，或調整檢查指令，避免修改檔案。"
                 )
             worktree.discard([name for name in written if name not in own])
             if worktree.head() != head:
-                failures.append("自動檢查期間，卡片的版本紀錄被改動了。請調整檢查指令，避免寫入版本紀錄。")
+                failures.append("自動檢查期間，任務的版本紀錄被改動了。請調整檢查指令，避免寫入版本紀錄。")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
         return failures, passed
@@ -1197,7 +1197,7 @@ class Runner:
         try:
             evidence = review_evidence(worktree, run)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return unsure("獨立審查讀不到這張卡的成果。請人工檢查這張卡的工作版本。")
+            return unsure("獨立審查讀不到這個任務的成果。請人工檢查這個任務的工作版本。")
         data = review_input(criteria, evidence, passed)
         prompt = f"{REVIEW_INSTRUCTIONS}\n\n{data}"
         input_id = sha256(prompt.encode("utf-8")).hexdigest()
@@ -1225,7 +1225,7 @@ class Runner:
             review_avoid=(used_providers, used_models),
         )
         if route is None:
-            return unsure("獨立審查沒有可用的 AI 服務。請確認登入與額度，再解除封鎖。")
+            return unsure("獨立審查沒有可用的 AI 服務。請確認登入與額度，再重新開始這個任務。")
         log = RunLog(
             role_version=role["version"],
             skill_commit_sha=self.revision,
@@ -1245,7 +1245,7 @@ class Runner:
             log=log,
         )
         if started is None:
-            return unsure("獨立審查沒有剩餘的 token 額度。請等額度恢復或調高上限，再解除封鎖。")
+            return unsure("獨立審查沒有剩餘的 token 額度。請等額度恢復或調高上限，再重新開始這個任務。")
         review_id, budget = started
         directory = self.config.runtime_root / "runs" / review_id
         cwd = directory / "review"
@@ -1289,7 +1289,7 @@ class Runner:
             and result.error is None
             and not (result.resumed or result.forked)
             else unsure(
-                "獨立審查沒有正常完成。請人工檢視這張卡的工作成果，或解除封鎖再試一次。"
+                "獨立審查沒有正常完成。請人工檢視這個任務的工作成果，或重新開始再試一次。"
             )
         )
         self.store.record_run(
@@ -1431,8 +1431,8 @@ class Runner:
                     return
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) if isinstance(error, MergeBlocked) else (
-                        f"無法套用成果。成果仍保存在這張卡的工作版本「{worktree.branch}」。"
-                        f"請處理問題後解除封鎖，系統會重新驗收。技術訊息：{_run_error(error)}"
+                        f"無法套用成果。成果仍保存在這個任務的工作版本「{worktree.branch}」。"
+                        f"請處理問題後重新開始，系統會重新驗收。技術訊息：{_run_error(error)}"
                     )
                     self._attempt(f"Could not restore {worktree.branch}", lambda: restore_branch(
                         worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup
@@ -1467,6 +1467,7 @@ class Runner:
             restore_branch(worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup)
         base = target_head(project)
         progress.pop("candidate", None)
+        progress.pop("base", None)
         self.store.record_merge(card_id, run_id, progress=progress)
         if not worktree.contains(base):
             worktree.discard_generated()
@@ -1497,6 +1498,6 @@ class Runner:
                 card_id,
             )
             return None
-        self.store.record_merge(card_id, run_id, progress={**progress, "candidate": candidate})
+        self.store.record_merge(card_id, run_id, progress={**progress, "base": base, "candidate": candidate})
         fast_forward(worktree, candidate)
         return candidate

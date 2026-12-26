@@ -40,7 +40,7 @@ function tokenRow(token) {
       text: "撤銷", tone: "ghost", floating: true,
       confirm: {
         title: `撤銷 ${token.name}？`,
-        body: "用這個權杖的 agent 會立刻無法存取。它已經開的卡片不受影響。",
+        body: "用這個權杖的 agent 會立刻無法存取。它已經建立的任務不受影響。",
         okText: "撤銷", tone: "bad",
       },
       run: () => post(`/tokens/${encodeURIComponent(token.name)}/revoke`),
@@ -112,7 +112,7 @@ export function agentAccess() {
       h("div", { class: "setting-text" },
         h("div", { class: "setting-title" }, "用 API 操作 Agent Org"),
         h("div", { class: "setting-desc" },
-          "Claude Code、Codex 或你的腳本可以開卡、看進度、處理封鎖的卡片。它們能透過卡片與專案設定在這台電腦執行指令，所以只交給你信任的 agent。用法見 ",
+          "Claude Code、Codex 或你的腳本可以建立任務、看進度、處理卡住的任務。它們能透過任務與專案設定在這台電腦執行指令，所以只交給你信任的 agent。用法見 ",
           h("a", { class: "link", href: "api/v1/openapi.json", target: "_blank", rel: "noreferrer" }, "OpenAPI 說明"), "。")),
       h("div", { class: "setting-control" }, open),
       panel),

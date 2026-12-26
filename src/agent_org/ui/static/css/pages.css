@@ -13,26 +13,27 @@
 /* ---------- 任務歷史 ---------- */
 
 .history-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; margin-bottom: 18px; }
-.project-filter { max-width: min(100%, 18rem); }
+.project-filter { width: auto; min-width: 10rem; max-width: min(100%, 18rem); }
 .history-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--text-2); cursor: pointer; }
+.page-actions .search { width: 260px; }
 .history-clear { display: flex; justify-content: center; margin-top: -72px; }
 .history-table td:first-child { min-width: 260px; }
 .history-review { white-space: nowrap; }
 
-.card-page { gap: 36px; }
-.card-head { margin-bottom: 28px; }
+.card-page { gap: 28px; }
+.card-head { margin-bottom: 22px; }
 .card-head h1 { font-size: 23px; letter-spacing: -0.01em; max-width: 34em; }
 .card-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 13.5px; color: var(--text-2); }
-.blocked { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; padding: 14px 18px; border-radius: 10px; background: var(--bad-bg); }
+.blocked { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; padding: 16px 20px; border-radius: var(--radius-lg); background: var(--bad-bg); }
 .blocked strong { display: flex; align-items: center; gap: 8px; color: var(--bad-ink); }
 .blocked p { padding-left: 24px; font-size: 13.5px; color: var(--text-2); }
 .blocked .blocked-reason { margin: 4px 0 6px; font-size: 14.5px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .blocked .act:has(.act-confirm) { flex-basis: 100%; align-items: stretch; }
 .blocked .act-confirm { width: 100%; border: 0; }
 
-.card-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 56px; align-items: start; }
+.card-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 40px; align-items: start; }
 .card-layout.is-single { grid-template-columns: minmax(0, 1fr); }
-.card-aside { position: sticky; top: 28px; display: flex; flex-direction: column; gap: 28px; }
+.card-aside { position: sticky; top: 28px; display: flex; flex-direction: column; gap: 24px; padding: 20px; }
 .card-aside h2 { margin-bottom: 10px; font-size: 15px; }
 .card-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; color: var(--text-2); }
 .checklist { display: flex; flex-direction: column; gap: 9px; margin: 0; padding: 0; list-style: none; }
@@ -79,8 +80,8 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 
 /* ---------- 職位 ---------- */
 
-.drafts { border-top: 1px solid var(--border); }
-.draft { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 14px 0; border-bottom: 1px solid var(--border); }
+.draft { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 14px 20px; }
+.draft + .draft { border-top: 1px solid var(--border); }
 .draft-main { display: flex; flex-direction: column; flex: 1; min-width: 200px; }
 .draft-main > span { font-size: 13px; color: var(--text-2); }
 .row-action { text-align: right; }
@@ -109,9 +110,12 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 
 /* ---------- 專案 ---------- */
 
-.projects-layout { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 64px; align-items: start; }
-.project-list ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
-.project-list li { padding: 16px 0; border-bottom: 1px solid var(--border); }
+.projects-layout { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 32px; align-items: start; }
+.project-list ul { margin: 0; padding: 0; list-style: none; }
+.project-list li { padding: 16px 20px; }
+.project-list li + li { border-top: 1px solid var(--border); }
+.project-list > .form-hint { padding: 16px 20px 0; }
+.form-panel > .project-commands { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
 .project-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
 .project-head strong { font-size: 15px; font-weight: 600; }
 .project-head .act { margin-left: auto; }
@@ -135,10 +139,13 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 
 /* ---------- 帳號與額度 ---------- */
 
-.provider { padding: 26px 0 22px; border-top: 1px solid var(--border-strong); }
-.provider-head { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 6px; }
+.providers { display: grid; gap: 16px; }
+.provider { padding: 16px 20px 12px; }
+.provider-head { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 6px; }
 .provider-head h2 { font-size: 18px; }
-.provider-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: 13px; color: var(--text-3); }
+.provider-meta { display: flex; flex: 1; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--text-3); }
+.cli-install { margin-left: auto; }
+.cli-install .btn-ghost { margin-right: -14px; }
 .provider .banner { margin: 10px 0 6px; }
 .profile { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 20px 48px; padding: 18px 0; }
 .profile + .profile { border-top: 1px solid var(--border); }
@@ -184,7 +191,7 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 
 /* ---------- 用量 ---------- */
 
-.chart { padding-top: 14px; }
+.chart { padding: 24px 20px 16px; }
 .vchart { --axis: 48px; display: flex; flex-direction: column; gap: 8px; }
 .vchart-plot { position: relative; height: 240px; margin-left: var(--axis); }
 .vchart-grid { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
@@ -216,16 +223,19 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 
 /* ---------- 設定 ---------- */
 
-body[data-page="settings"] #view > * { max-width: 900px; }
-.settings { border-top: 1px solid var(--border); }
-.setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 40px; padding: 18px 0; border-bottom: 1px solid var(--border); }
+body[data-page="settings"] #view { max-width: 1120px; }
+.settings-page > .section { display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: 12px 32px; align-items: start; }
+.settings-page > .section > .section-head { display: block; padding-top: 18px; }
+.settings-page .section-meta { margin-top: 4px; text-wrap: pretty; }
+.setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 40px; padding: 18px 20px; }
+.settings > * + * { border-top: 1px solid var(--border); }
 .setting-title { font-weight: 500; }
 .setting-desc { margin-top: 2px; font-size: 13px; color: var(--text-2); max-width: 60ch; text-wrap: pretty; }
 .setting-control { display: flex; align-items: center; min-width: 0; }
 .setting-extra { grid-column: 1 / -1; display: flex; }
 .setting-extra .act-confirm, .setting-extra .act-error { width: 100%; }
 .runtime-path { font-size: 13px; }
-.runtime-form { display: grid; gap: 14px; padding: 18px 0; border-bottom: 1px solid var(--border); }
+.runtime-form { display: grid; gap: 14px; padding: 18px 20px; }
 .runtime-form > .form-hint { margin-top: -6px; }
 .runtime-picks { display: flex; gap: 4px; margin-left: -11px; }
 .runtime-picks .btn { height: 28px; padding: 0 10px; font-size: 13px; }
@@ -235,7 +245,8 @@ body[data-page="settings"] #view > * { max-width: 900px; }
 .runtime-form .act-confirm { width: 100%; }
 .runtime-form .act-confirm code { width: fit-content; max-width: 100%; }
 .tokens { margin: 0; padding: 0; list-style: none; }
-.token { display: flex; align-items: center; justify-content: space-between; gap: 10px 24px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.token { display: flex; align-items: center; justify-content: space-between; gap: 10px 24px; padding: 12px 20px; }
+.token + .token { border-top: 1px solid var(--border); }
 .token-name { font-size: 14px; }
 .token-form, .token-new { display: grid; gap: 12px; width: 100%; }
 .token-form .form-input { max-width: 320px; }
@@ -267,8 +278,9 @@ body[data-page="settings"] #view > * { max-width: 900px; }
 @media (max-width: 1180px) {
   .card-layout { grid-template-columns: minmax(0, 1fr); gap: 36px; }
   .card-aside { position: static; order: -1; }
-  .projects-layout { grid-template-columns: minmax(0, 1fr); gap: 44px; }
-  .projects-layout form { max-width: 560px; }
+  .projects-layout { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .settings-page > .section { grid-template-columns: minmax(0, 1fr); }
+  .settings-page > .section > .section-head { padding-top: 0; }
   .profile { grid-template-columns: 200px minmax(0, 1fr); gap: 20px 28px; }
 }
 
@@ -289,6 +301,15 @@ body[data-page="settings"] #view > * { max-width: 900px; }
   .tiers { flex-direction: column; }
   .profile .login-row .btn, .row-action .btn, .runtime-picks .btn { height: 40px; }
   .row-action { align-self: end; }
+  .page-actions > .project-filter { flex: 1; }
+  .page-actions .search { width: 100%; }
+  .provider-meta { flex-basis: 100%; }
+  .card-aside { padding: 16px; }
+  .roles-table.is-stack tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .roles-table .row-action { grid-column: 1 / -1; }
+  .roles-table .row-action .btn { width: 100%; }
+  .setting, .runtime-form, .token, .draft, .project-list li, .provider { padding-inline: 16px; }
+  .chart { padding-inline: 14px; }
   .vchart { --axis: 38px; }
   .vchart-plot { height: 190px; }
   .hbar { grid-template-columns: 96px minmax(0, 1fr) 52px; gap: 10px; }
@@ -321,7 +342,7 @@ body[data-page="settings"] #view > * { max-width: 900px; }
 
 .login-card {
   width: 100%;
-  max-width: 360px;
+  max-width: 380px;
   padding: 28px;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -338,7 +359,8 @@ body[data-page="settings"] #view > * { max-width: 900px; }
   margin-bottom: 14px;
 }
 
-.login-card h1 { font-size: 20px; margin: 0 0 18px; }
+.login-card h1 { font-size: 20px; margin: 0; }
+.login-lead { margin: 4px 0 20px; font-size: 13.5px; color: var(--text-2); }
 .login-form { display: grid; gap: 14px; }
 .login-error { margin: 0; font-size: 13px; color: var(--bad-ink); }
 .login-submit { width: 100%; justify-content: center; }

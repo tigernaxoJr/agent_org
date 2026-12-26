@@ -1,6 +1,6 @@
 // 各頁共用的小元件。
 
-import { cls, h } from "./dom.js";
+import { cls, h, icon } from "./dom.js";
 import { full, relative, STATE_LABEL } from "./format.js";
 
 export function pageHead(title, subtitle, ...extra) {
@@ -21,8 +21,15 @@ export function section(title, meta, ...children) {
   );
 }
 
+// 任務狀態的圖示：看板、清單、對話與工作頁共用，不必讀字也分得出來。
+const STATE_ICON = { queued: "queue", claimed: "gear", in_review: "search", done: "done", blocked: "reply" };
+
+export function stateIcon(state, size = 16) {
+  return h("span", { class: `state-icon st-${state}`, "aria-hidden": "true" }, icon(STATE_ICON[state] ?? "queue", size));
+}
+
 export function statePill(state, text) {
-  return h("span", { class: cls("pill", `st-${state}`) }, h("span", { class: cls("dot", `st-${state}`) }), text ?? STATE_LABEL[state] ?? state);
+  return h("span", { class: cls("pill", `st-${state}`) }, stateIcon(state), text ?? STATE_LABEL[state] ?? state);
 }
 
 // tone: ok | warn | bad | muted | info

@@ -232,7 +232,7 @@ class Worktree:
             raise IncompleteCheckout(
                 f"工作目錄缺少檔案，而且無法補回：{short_list(left or absent)}。"
                 f"請到執行資料下的 worktrees/{self.path.name}，移走擋住它們的同名檔案或資料夾，"
-                "並確認磁碟還有空間，再解除封鎖。"
+                "並確認磁碟還有空間，再重新開始這個任務。"
             )
         os.replace(partial, admin / "index")
 
@@ -291,7 +291,7 @@ class Worktree:
 
     def head(self) -> str:
         if self._current_branch() != self.branch:
-            raise ValueError(f"工作資料夾目前未使用這張卡的工作版本「{self.branch}」。請切回該版本後再儲存成果。")
+            raise ValueError(f"工作資料夾目前未使用這個任務的工作版本「{self.branch}」。請切回該版本後再儲存成果。")
         return git(self.path, "rev-parse", "HEAD").stdout.strip()
 
     def _rebasing(self) -> bool:
@@ -308,11 +308,11 @@ class Worktree:
         if current == self.branch:
             return
         if self._rebasing():
-            raise ValueError("工作資料夾有尚未完成的版本操作。請先完成或取消，再切回這張卡的工作版本。")
+            raise ValueError("工作資料夾有尚未完成的版本操作。請先完成或取消，再切回這個任務的工作版本。")
         if self.branch_exists() and not self.contains(f"refs/heads/{self.branch}"):
             head = git(self.path, "rev-parse", "--short", "HEAD").stdout.strip()
             raise ValueError(
-                f"成果儲存在「{current or '未選定的版本'}」（{head}），與這張卡的工作版本「{self.branch}」無關。"
+                f"成果儲存在「{current or '未選定的版本'}」（{head}），與這個任務的工作版本「{self.branch}」無關。"
                 f"請切回「{self.branch}」並帶回所需的變更。手動處理時可使用 git cherry-pick。"
             )
         git(self.path, "checkout", "--quiet", "-B", self.branch, timeout=SLOW_GIT_SECONDS)
@@ -554,7 +554,7 @@ class Worktree:
         head = self.head()
         if head == base_head or not self._is_ancestor(base_head, head):
             raise ValueError(
-                f"沒有找到這張卡的新版本紀錄。請從版本 {base_head[:12]} 接續工作並儲存需要的變更。"
+                f"沒有找到這個任務的新版本紀錄。請從版本 {base_head[:12]} 接續工作並儲存需要的變更。"
             )
         if pending := self.pending():
             raise ValueError(f"這些變更尚未存入版本紀錄：{short_list(pending)}。請儲存或移除它們。")

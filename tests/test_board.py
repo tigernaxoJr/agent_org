@@ -17,6 +17,19 @@ from agent_org.runner.worktree import safe_component
 from agent_org.validation import card_error, valid_card_id
 
 
+def test_existing_board_adds_request_tables_without_losing_cards(board, card):
+    with closing(sqlite3.connect(board.path)) as db:
+        db.execute("DROP TABLE request_revisions")
+        db.execute("DROP TABLE request_acceptances")
+        db.commit()
+
+    reopened = Board(board.path)
+    assert reopened.get(card["id"])["title"] == card["title"]
+    with closing(sqlite3.connect(board.path)) as db:
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    assert {"request_revisions", "request_acceptances"} <= names
+
+
 def test_submit_and_review(board, card):
     card_id = card["id"]
     assert board.get(card_id)["state"] == "queued"
@@ -412,7 +425,7 @@ def test_spent_card_is_blocked_and_unblocking_gives_a_new_budget(board, card):
     blocked = board.get(card_id)
     assert (blocked["state"], blocked["dispatch_hold"]) == ("blocked", "card_token_budget")
     reason = board.history(card_id)[-1]["reason"]
-    assert "1,234" in reason and "上限 100" in reason and "解除封鎖" in reason
+    assert "1,234" in reason and "上限 100" in reason and "重新開始" in reason
 
     for note in ("continue", "once more"):
         assert board.unblock_by_human(card_id, note=note)["dispatch_hold"] is None

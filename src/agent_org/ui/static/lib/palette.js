@@ -3,14 +3,27 @@
 import { get } from "./api.js";
 import { h, icon } from "./dom.js";
 import { STATE_LABEL } from "./format.js";
+import { requestTitle, STATUS, workHref } from "./requests.js";
 import { PAGE_LIST, setTheme } from "./shell.js";
 
 const CARD_LIMIT = 12;
 
+function workItems(requests) {
+  return (requests?.requests ?? []).map((request) => ({
+    group: "工作",
+    title: requestTitle(request),
+    meta: STATUS[request.status]?.text,
+    text: [request.title, ...(request.projects ?? [])].filter(Boolean).join(" ").toLowerCase(),
+    state: STATUS[request.status]?.dot.slice(3),
+    open: request.status !== "accepted",
+    href: workHref(request),
+  }));
+}
+
 function cardItems(board) {
   const order = ["claimed", "in_review", "blocked", "queued", "done"];
   return order.flatMap((state) => (board?.cards?.[state] ?? []).map((card) => ({
-    group: "卡片",
+    group: "任務",
     title: card.title ?? card.id,
     meta: `${card.id} · ${STATE_LABEL[state]}`,
     text: [card.id, card.title, card.project, card.role_id].filter(Boolean).join(" ").toLowerCase(),
@@ -27,18 +40,19 @@ const THEME_ITEMS = [["light", "切換為淺色", "sun"], ["dark", "切換為深
   group: "主題", title, text: `${title} 主題 theme ${value}`, icon: iconName, run: () => setTheme(value),
 }));
 
-function search(query, board) {
+function search(query, { board, requests }) {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const cards = cardItems(board);
-  if (!words.length) return [...PAGE_ITEMS, ...cards.filter((card) => ["claimed", "in_review", "blocked"].includes(card.state)).slice(0, 6)];
+  const works = workItems(requests);
+  if (!words.length) return [...PAGE_ITEMS, ...works.filter((work) => work.open).slice(0, 6)];
   const hit = (item) => words.every((word) => item.text.includes(word));
-  return [...PAGE_ITEMS.filter(hit), ...cards.filter(hit).slice(0, CARD_LIMIT), ...THEME_ITEMS.filter(hit)];
+  return [...PAGE_ITEMS.filter(hit), ...works.filter(hit).slice(0, CARD_LIMIT), ...cards.filter(hit).slice(0, CARD_LIMIT), ...THEME_ITEMS.filter(hit)];
 }
 
-export function createPalette(getBoard) {
+export function createPalette(getData) {
   const input = h("input", {
     type: "text", role: "combobox", "aria-expanded": "true", "aria-controls": "palette-list", "aria-autocomplete": "list",
-    "aria-label": "搜尋頁面或卡片", placeholder: "輸入頁面、卡片標題或 ID", autocomplete: "off", spellcheck: "false",
+    "aria-label": "搜尋工作、任務或頁面", placeholder: "輸入工作、任務或頁面", autocomplete: "off", spellcheck: "false",
   });
   const list = h("ul", { class: "palette-list", id: "palette-list", role: "listbox", "aria-label": "結果" });
   const dialog = h("dialog", { class: "palette", "aria-label": "搜尋或跳到" }, h("div", { class: "palette-input" }, icon("search", 18), input, h("kbd", null, "Esc")), list);
@@ -65,9 +79,9 @@ export function createPalette(getBoard) {
   }
 
   function draw() {
-    items = search(input.value, everything ?? getBoard());
+    items = search(input.value, everything ?? getData());
     if (!items.length) {
-      list.replaceChildren(h("li", { class: "palette-none" }, "找不到。可以輸入頁面名稱、卡片標題、ID、專案或職位。"));
+      list.replaceChildren(h("li", { class: "palette-none" }, "找不到。可以輸入工作內容、任務標題、ID、專案或職位。"));
       select(0);
       return;
     }
@@ -106,8 +120,8 @@ export function createPalette(getBoard) {
     draw();
     dialog.showModal();
     input.focus();
-    get("/board?done=all").then((board) => {
-      everything = board;
+    Promise.all([get("/board?done=all"), get("/requests?all=1")]).then(([board, requests]) => {
+      everything = { board, requests };
       if (dialog.open && input.value.trim()) draw();
     }, () => {});
   }

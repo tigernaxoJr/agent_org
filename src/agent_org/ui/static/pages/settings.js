@@ -11,7 +11,7 @@ import { agentAccess } from "./settings-agents.js";
 const ACTION_LABEL = {
   approve_role: "核准職位",
   set_role_routing: "調整職位路由",
-  unblock_card: "解除封鎖",
+  unblock_card: "重新開始任務",
   set_max_concurrency: "調整同時執行的任務上限",
   set_review: "切換獨立審查",
   login: "啟動登入",
@@ -20,10 +20,11 @@ const ACTION_LABEL = {
   remove_project: "刪除專案",
   set_project_remote: "設定遠端伺服器",
   propose_role: "提出職位草稿",
+  accept_request: "接受成果",
   chat_send: "送出訊息",
   chat_stop: "停止回覆",
   chat_new: "開新對話",
-  create_card: "開卡",
+  create_card: "建立任務",
   resolve: "標為已處理",
   set_dispatch: "切換派工",
   token_create: "建立存取權杖",
@@ -37,6 +38,7 @@ function targetLink(target) {
   if (!target) return h("span", { class: "muted" }, "—");
   const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
   if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
+  if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, "工作");
   if (kind === "role") return h("a", { class: "mono link", href: "#/roles" }, id);
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
@@ -179,10 +181,10 @@ export default {
   },
   mount(root, route) {
     if (route.param === "projects") return projects.mount(root, route);
-    const body = h("div", { class: "page-body" });
+    const body = h("div", { class: "page-body settings-page" });
     const runtime = runtimeManagement();
     const agents = agentAccess();
-    root.append(pageHead("設定"), body);
+    root.append(pageHead("設定", "決定 AI 何時開工、同時做幾件事，以及專案與資料放在哪裡。"), body);
     let data = null;
     let draft = null; // 尚未儲存的並發上限
     let saving = null; // "concurrency" | "review" | "dispatch"
@@ -277,7 +279,7 @@ export default {
     }
 
     function dispatchControl(s) {
-      return switchControl("派工", !s.stopped, s.stopped ? "已暫停" : "派工中", saving === "dispatch", () =>
+      return switchControl("派工", !s.stopped, s.stopped ? "已暫停" : "運作中", saving === "dispatch", () =>
         send("dispatch", "/dispatch", { enabled: s.stopped }, s.stopped ? "已恢復派工。" : "已暫停派工，進行中的工作會做完。"));
     }
 
@@ -298,7 +300,7 @@ export default {
           },
         },
         h("div", { class: "act-title" }, "關閉獨立審查？"),
-        h("div", { class: "act-body" }, "之後完成的卡只經過自動檢查，會標記為「未審查」。正在審查中的卡不受影響。"),
+        h("div", { class: "act-body" }, "之後完成的任務只經過自動檢查，會標記為「未審查」。正在審查中的任務不受影響。"),
         errors.review ? errorBlock(errors.review) : null,
         h(
           "div",
@@ -310,7 +312,7 @@ export default {
     }
 
     function auditTable(rows) {
-      if (!rows.length) return empty("history", "還沒有任何操作", "核准職位、解除封鎖、調整設定、送出訊息或由 agent 開卡後，會記錄在這裡。");
+      if (!rows.length) return empty("history", "還沒有任何操作", "核准職位、重新開始任務、調整設定、送出訊息或由 agent 建立任務後，會記錄在這裡。");
       return h(
         "div",
         { class: "table-wrap" },
@@ -347,14 +349,14 @@ export default {
       const kept = [runtime.element, agents.element].some((element) => element.contains(active)) ? active : null;
       body.replaceChildren(
         section(
-          "派工",
+          "任務執行",
           null,
           h(
             "div",
             { class: "settings" },
             settingRow(
-              "派工",
-              "暫停後不再開始新的卡片，進行中的工作會做完。關閉再開啟 Agent Org 不會改變這個設定。",
+              "自動派工",
+              "暫停後不再開始新的任務，進行中的工作會做完。重新啟動後仍會維持這個設定。",
               dispatchControl(s),
               errors.dispatch ? errorBlock(errors.dispatch) : null,
             ),
@@ -366,16 +368,19 @@ export default {
             ),
             settingRow(
               "獨立審查",
-              "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入驗收的卡。",
+              "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入驗收的任務。",
               reviewControl(s),
               reviewConfirm(),
             ),
           ),
         ),
-        section("專案管理", null,
-          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "建立或管理專案")),
-        section("外部 agent", null, agents.element),
-        section("執行資料", null, runtime.element),
+        section("專案管理", null, h("div", { class: "settings" }, settingRow(
+          "專案與排程",
+          "建立、匯入或移除專案，並設定各專案的遠端伺服器與排程。",
+          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "管理專案"),
+        ))),
+        section("外部 agent", "讓其他工具幫你交辦", agents.element),
+        section("執行資料", "進階", runtime.element),
         section("操作紀錄", data.audit.length ? `最近 ${data.audit.length} 筆，來自這個介面、調度助理與外部 agent` : null, auditTable(data.audit)),
       );
       if (focused) body.querySelector(focused)?.focus({ preventScroll: true });

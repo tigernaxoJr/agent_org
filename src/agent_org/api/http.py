@@ -29,7 +29,8 @@ _PRIVATE_TEXT = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|\bBearer[ \t]+\S+"
     r"|\b(?:org(?:anization)?(?:[ _-]name)?|session[ _-]?id|config(?:uration)?[ _-]?(?:dir(?:ectory)?|path)"
-    r"|api[ _-]?key|password|(?:access[ _-]?)?token)\s*[:=]\s*[^\r\n]+"
+    r"|api[ _-]?key|password|(?:access[ _-]?)?token)\s*[:：=]\s*[^\r\n]+"
+    r"|(?:組織名稱|工作階段識別碼|憑證|密碼|權杖)\s*[:：=]\s*[^\r\n]+"
     # A folder name may contain spaces when a separator follows it.
     # Chinese punctuation ends a path, because no space follows it.
     r"|(?:\b[A-Z]:|(?<![\w\\])\\{2}[\w.$-]+)\\+(?:[^\\/:*?\"<>|\r\n]+\\+)*[^\s\"'<>，。；：、）」]*"

@@ -327,9 +327,10 @@ export function maskedText(value) {
   return publicText(String(value ?? "").slice(0, MAX_LENGTH).replace(LOCAL_LINK, "$1"));
 }
 
-export function renderMarkdown(value) {
+// masked：伺服器已經遮蔽過的成果，不再遮一次，否則 API 路徑也會被當成本機路徑。
+export function renderMarkdown(value, { masked = false } = {}) {
   const fragment = document.createDocumentFragment();
-  const text = maskedText(value).replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+  const text = (masked ? String(value ?? "").slice(0, MAX_LENGTH).replace(LOCAL_LINK, "$1") : maskedText(value)).replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
   fragment.append(...blocks(text.split("\n"), 0));
   return fragment;
 }

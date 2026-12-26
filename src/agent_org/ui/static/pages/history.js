@@ -19,6 +19,7 @@ import {
   totalTokens,
 } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
+import { requestTitle, workHref } from "../lib/requests.js";
 import { figures, keyValues, mono, pageHead, roleCell, section, segmented, statePill, tag } from "../lib/ui.js";
 
 const dayFormat = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric" });
@@ -42,7 +43,7 @@ function mountIndex(root, route) {
   let cards = null;
   let projects = [];
   let filters = readFilters(route);
-  const input = h("input", { class: "search", type: "search", value: filters.text, placeholder: "搜尋標題、ID、專案或職位", "aria-label": "搜尋卡片" });
+  const input = h("input", { class: "search", type: "search", value: filters.text, placeholder: "搜尋標題、ID、專案或職位", "aria-label": "搜尋任務" });
   const projectPicker = projectFilter((project) => change({ project }));
   const controls = h("div", { class: "history-filters" });
   const list = h("div", { class: "page-body" });
@@ -77,7 +78,7 @@ function mountIndex(root, route) {
       h("td", null, roleCell(card.role_id)),
       h("td", { class: "is-extra is-wide" }, card.project ?? "—"),
       h("td", { class: "is-extra is-wide" }, label(TIER_LABEL, card.model_tier)),
-      h("td", { class: "history-review" }, card.rejection_count ? h("span", { class: "warn-text" }, `打回 ${card.rejection_count} 次`) : card.review_skipped ? h("span", { class: "muted" }, "未審查") : null),
+      h("td", { class: "history-review" }, card.rejection_count ? h("span", { class: "warn-text" }, `退回 ${card.rejection_count} 次`) : card.review_skipped ? h("span", { class: "muted" }, "未審查") : null),
     );
   }
 
@@ -91,20 +92,20 @@ function mountIndex(root, route) {
         h("input", { type: "checkbox", checked: filters.unreviewed, "data-key": "unreviewed", onchange: (event) => change({ unreviewed: event.target.checked }) }), "只看未審查"),
     );
     if (!cards.length) {
-      list.replaceChildren(empty("history", "還沒有任何卡片", "卡片建立後，從開卡到完成的每一步都會記錄在這裡。"));
+      list.replaceChildren(empty("history", "還沒有任何任務", "從建立到完成的每一步都會記錄在這裡。"));
       return;
     }
     const rows = cards.filter((card) => matches(card));
     swap(list, rows.length
       ? h("div", { class: "table-wrap" }, h("table", { class: "table is-lines history-table" },
-          h("thead", null, h("tr", null, ["卡片", "狀態", "職位", "專案", "等級", "驗收"].map((text) => h("th", { class: ["專案", "等級"].includes(text) ? "is-wide" : null }, text)))),
+          h("thead", null, h("tr", null, ["任務", "狀態", "職位", "專案", "模型等級", "檢查結果"].map((text) => h("th", { class: ["專案", "模型等級"].includes(text) ? "is-wide" : null }, text)))),
           h("tbody", null, rows.map(row))))
-      : [empty("search", "沒有符合條件的卡片", "換個關鍵字，或清除篩選再試一次。"),
+      : [empty("search", "沒有符合條件的任務", "換個關鍵字，或清除篩選再試一次。"),
          h("div", { class: "history-clear" }, h("button", { type: "button", class: "btn btn-quiet", onclick: () => ((input.value = ""), change({ state: "all", project: "", unreviewed: false, text: "" })) }, "清除篩選"))]);
   }
 
   input.addEventListener("input", () => change({ text: input.value }));
-  root.append(pageHead("任務歷史", null, projectPicker.element, input), controls, list);
+  root.append(pageHead("任務清單", "工作拆成的每個任務，以及它們的執行與檢查過程。", projectPicker.element, input), controls, list);
   const update = ({ board, projects: registered }) => {
     projects = registered;
     cards = STATES.flatMap((state) => board.cards[state] ?? []).sort((x, y) => PLACE[x.state] - PLACE[y.state] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
@@ -121,17 +122,17 @@ function mountIndex(root, route) {
 // ---------- 單卡時間軸 ----------
 
 const TRANSITIONS = {
-  "null>queued": ["開卡", "進入佇列，等待領取", "neutral"],
-  "queued>claimed": ["領單", null, "info"],
+  "null>queued": ["建立任務", "開始排隊，等 AI 接手", "neutral"],
+  "queued>claimed": ["開始處理", null, "info"],
   "claimed>in_review": ["交付成果", "執行完成，等待驗收", "review"],
-  "in_review>done": ["檢查通過", "卡片完成", "ok"],
-  "in_review>queued": ["打回", "重新排隊，下次執行會帶上教訓", "warn"],
-  "in_review>blocked": ["封鎖", "需要人處理", "bad"],
-  "claimed>queued": ["退回佇列", "租約逾期或暫時性失敗，不計入打回", "neutral"],
-  "claimed>blocked": ["封鎖", "需要人處理", "bad"],
-  "queued>blocked": ["封鎖", "需要人處理", "bad"],
-  "blocked>queued": ["解除封鎖", "重新排隊", "info"],
-  "blocked>in_review": ["解除封鎖", "重新驗收已完成的成果，通過後更新專案", "info"],
+  "in_review>done": ["檢查通過", "任務完成", "ok"],
+  "in_review>queued": ["退回重做", "重新排隊，下次會參考這次的檢討", "warn"],
+  "in_review>blocked": ["卡住了", "需要人處理", "bad"],
+  "claimed>queued": ["重新排隊", "執行中斷或暫時失敗，不計入退回次數", "neutral"],
+  "claimed>blocked": ["卡住了", "需要人處理", "bad"],
+  "queued>blocked": ["卡住了", "需要人處理", "bad"],
+  "blocked>queued": ["重新開始", "重新排隊", "info"],
+  "blocked>in_review": ["重新開始", "重新驗收已完成的成果，通過後更新專案", "info"],
   "queued>done": ["已處理", "由人結案", "ok"],
   "blocked>done": ["已處理", "由人結案", "ok"],
   "done>queued": ["重新開啟", "同樣的事又需要處理", "warn"],
@@ -216,15 +217,15 @@ function timeline(data, opened) {
     const extras = [];
     const reason = (t.from_state === "in_review" && t.has_reason ? takeReason(t) : null) ?? t.reason;
     const humanNote = t.note;
-    if (t.has_lesson) extras.push(tag("附教訓", "muted", "下次執行會帶上這則教訓"));
+    if (t.has_lesson) extras.push(tag("附檢討", "muted", "下次執行會參考這則檢討"));
     if (run) placed.add(run.run_id);
-    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason, reasonTitle: t.to_state === "blocked" ? "封鎖原因" : "打回原因", humanNote });
+    events.push({ at: t.occurred_at, title, note, tone, extras, run, reason, reasonTitle: t.to_state === "blocked" ? "卡住原因" : "退回原因", humanNote });
   }
   for (const run of runs) {
     if (!placed.has(run.run_id)) events.push({ at: run.claimed_at, title: run.phase === "review" ? "獨立審查" : "執行", tone: "info", extras: [], run });
   }
   events.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
-  if (!events.length) return empty("history", "這張卡還沒有任何紀錄");
+  if (!events.length) return empty("history", "這個任務還沒有任何紀錄");
   const isLive = (run) => run.recorded_at == null && (data.card.run_id === run.run_id || (run.phase === "review" && data.card.state === "in_review"));
   const last = runs.at(-1)?.run_id;
   // 預設只展開最後一次與失敗的執行；使用者開合過的以使用者為準。
@@ -260,7 +261,7 @@ function cardSummary(data) {
   const card = data.card;
   return figures(
     { label: "執行次數", value: String(runs.length) },
-    { label: "打回", value: String(card.rejection_count ?? 0), note: card.retry_count ? `重試 ${card.retry_count} 次` : null, tone: card.rejection_count ? "warn" : null },
+    { label: "退回重做", value: String(card.rejection_count ?? 0), note: card.retry_count ? `重試 ${card.retry_count} 次` : null, tone: card.rejection_count ? "warn" : null },
     { label: "累計執行時間", value: totals.seconds ? duration(totals.seconds) : "—" },
     { label: "Token", value: compact(total), note: total != null ? null : "尚無用量回報" },
     { label: "快取命中率", value: pct(cacheRate(totals)) },
@@ -274,7 +275,7 @@ function cardContent(card) {
     card.description ? h("section", null, h("h2", null, "描述"), h("p", { class: "card-text" }, card.description)) : null,
     acceptance.length
       ? h("section", null, h("h2", null, "驗收標準"), h("ul", { class: "checklist" }, acceptance.map((item) =>
-          h("li", null, h("span", { class: cls("check", card.state === "done" && "is-done") }), h("span", null, item)))))
+          h("li", null, h("span", { class: "bullet", "aria-hidden": "true" }), h("span", null, item)))))
       : null,
   );
 }
@@ -282,24 +283,24 @@ function cardContent(card) {
 function unblockPanel(card, keep) {
   const control = keep(`unblock:${card.id}`, () =>
     action({
-      text: "放回佇列",
+      text: "處理好了，重新開始",
       iconName: "unlock",
       tone: "quiet",
       confirm: {
-        title: "把這張卡放回佇列？",
-        body: `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新驗收成果。打回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再次封鎖。`,
-        okText: "放回佇列",
+        title: "重新開始這個任務？",
+        body: `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新驗收成果。退回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再停下來等你處理。`,
+        okText: "重新開始",
         tone: "warn",
       },
       fields: () => ({ note: noteField("備註（選填，記在時間軸與操作紀錄）", "例如：已補上測試資料，可以重跑") }),
       run: ({ note }) => post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note }),
-      success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收成果。` : `${card.id} 已放回佇列。`,
+      success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收成果。` : `${card.id} 已重新排隊。`,
     }),
   );
   return h("div", { class: "blocked" },
-    h("div", null, h("strong", null, icon("alert", 16), "這張卡已封鎖，需要人處理"),
+    h("div", null, h("strong", null, icon("alert", 16), "這個任務卡住了，需要你處理"),
       h("p", { class: "blocked-reason" }, card.blocked_reason ?? "沒有記錄原因，請看時間軸裡最後一次執行。"),
-      h("p", null, "處理好之後再放回佇列，可以在備註裡告訴下一次執行該怎麼做。")),
+      h("p", null, "排除原因後按「重新開始」，也可以附上備註，告訴 AI 這次該怎麼做。")),
     control);
 }
 
@@ -313,7 +314,7 @@ function requestPanel(card, keep) {
     success: () => `${card.id} 已結案。`,
   }));
   return h("div", { class: "blocked" },
-    h("div", null, h("strong", null, icon("alert", 16), card.kind === "human_action" ? "這張卡在等你動手" : "這是新職位的申請"),
+    h("div", null, h("strong", null, icon("alert", 16), card.kind === "human_action" ? "這個任務在等你動手" : "這是新職位的申請"),
       h("p", null, card.kind === "human_action" ? "照描述處理好之後，把它標為已處理。" : "可以在對話裡請調度助理設計這個職位，或直接結案。")),
     control);
 }
@@ -323,7 +324,7 @@ function mountCard(root, route) {
   const opened = new Map(); // run_id → 使用者選擇的開合狀態
   const head = h("div");
   const body = h("div", { class: "page-body card-page" });
-  root.append(h("a", { class: "back", href: "#/history", onclick: goBack }, icon("arrow", 15), "任務歷史"), head, body);
+  root.append(h("a", { class: "back", href: "#/history", onclick: goBack }, icon("arrow", 15), "任務清單"), head, body);
 
   // 從索引點進來的，返回時保留原本的篩選。
   function goBack(event) {
@@ -334,7 +335,7 @@ function mountCard(root, route) {
 
   const update = (data) => {
     const card = data.card;
-    document.title = `${card.title ?? card.id} · 任務歷史 · Agent Org`;
+    document.title = `${card.title ?? card.id} · 任務 · Agent Org`;
     const facts = [
       h("span", { class: "mono" }, card.id),
       card.role_id ? roleCell(card.role_id, 22) : null,
@@ -342,9 +343,10 @@ function mountCard(root, route) {
       card.kind === "role_request" ? h("span", null, "職位申請") : null,
       card.model_tier ? h("span", null, `${label(TIER_LABEL, card.model_tier)}等級`) : null,
       card.review_skipped ? h("span", null, "未審查") : null,
-      card.has_lesson ? h("span", null, "附有教訓") : null,
+      card.has_lesson ? h("span", null, "附有檢討") : null,
     ];
     head.replaceChildren(h("header", { class: "card-head" },
+      data.request ? h("a", { class: "card-parent", href: workHref(data.request) }, "屬於工作：", h("strong", null, requestTitle(data.request))) : null,
       h("h1", null, card.title ?? card.id ?? route.param),
       h("div", { class: "card-facts" }, statePill(card.state), facts)));
     const holds = [
@@ -365,15 +367,19 @@ function mountCard(root, route) {
   };
   update.notFound = () => {
     head.replaceChildren(pageHead(h("span", { class: "mono" }, route.param)));
-    body.replaceChildren(empty("inbox", "找不到這張卡", "ID 可能打錯，或這張卡不在目前的看板上。"));
+    body.replaceChildren(empty("inbox", "找不到這個任務", "ID 可能打錯，或這個任務不在目前的看板上。"));
   };
   return update;
 }
 
 export default {
-  title: (route) => (route.param ? `${route.param} · 任務歷史` : "任務歷史"),
+  title: (route) => (route.param ? `${route.param} · 任務` : "任務清單"),
   async load(route) {
-    if (route.param) return get(`/card_history/${encodeURIComponent(route.param)}`);
+    if (route.param) {
+      const [card, requests] = await Promise.all([get(`/card_history/${encodeURIComponent(route.param)}`), get("/requests?all=1").catch(() => null)]);
+      const parent = requests?.requests.find((request) => request.cards.some((item) => item.id === route.param));
+      return { ...card, request: parent ? { id: parent.id, title: parent.title } : null };
+    }
     const [board, projects] = await Promise.all([get("/board?done=all"), get("/projects").catch(() => [])]);
     return { board, projects };
   },

@@ -220,10 +220,10 @@ export default {
     );
     view.append(
       h("a", { class: "back", href: "#/settings" }, icon("arrow", 15), "設定"),
-      pageHead("專案管理", null, h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
+      pageHead("專案管理", "專案是 AI 員工工作的資料夾。先建立或匯入一個，就能開始交辦。", h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
       h("div", { class: "page-body projects-layout" },
         section("我的專案", null, list.root),
-        section("建立空白專案", null, projectForm(onAdded, { create: true }), importPanel),
+        section("建立空白專案", null, h("div", { class: "panel pad form-panel" }, projectForm(onAdded, { create: true }), importPanel)),
       ),
     );
     return (data) => {

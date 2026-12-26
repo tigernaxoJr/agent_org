@@ -1466,7 +1466,7 @@ def test_no_new_commit_is_rejected(org_repo, card):
     runner = _runner(org_repo, FakeAdapter([RunResult(0)]))
     runner.store.create_card(card)
     runner.run_once()
-    assert "沒有找到這張卡的新版本紀錄" in runner.store.get(card["id"])["rejections"][0]
+    assert "沒有找到這個任務的新版本紀錄" in runner.store.get(card["id"])["rejections"][0]
 
 
 def _role_verification(root, verify):
@@ -2317,7 +2317,7 @@ def test_check_that_changes_the_cards_own_file_is_rejected(org_repo, card):
     )
     runner.store.create_card(card)
     runner.run_once()
-    assert "檢查指令改動了這張卡已儲存的檔案：source.txt" in runner.store.get(card["id"])["rejections"][0]
+    assert "檢查指令改動了這個任務已儲存的檔案：source.txt" in runner.store.get(card["id"])["rejections"][0]
     _run_until(runner, card["id"], "done", passes=1)
 
 
@@ -2373,7 +2373,7 @@ def test_unrelated_commits_are_rejected_and_the_next_attempt_starts(org_repo, ca
     )
     runner.store.create_card(card)
     finished = _run_until(runner, card["id"], "done")
-    assert "這張卡的工作版本" in finished["rejections"][1] and adapter.attempts == 3
+    assert "這個任務的工作版本" in finished["rejections"][1] and adapter.attempts == 3
 
 
 def test_ignored_artifact_is_kept_after_the_worktree_is_gone(org_repo, card):

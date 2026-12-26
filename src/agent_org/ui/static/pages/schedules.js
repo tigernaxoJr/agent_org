@@ -123,7 +123,7 @@ function scheduleRow(row, project, roles, keep, edit, onSave) {
       ["結束日期", row.end_date],
       ["下次執行", next],
       ["最近一次", latest],
-      ["最近卡片", lastCard ?? "—"],
+      ["最近任務", lastCard ?? "—"],
     ].filter(([, value]) => value != null)),
     row.problem ? h("p", { class: "form-hint" }, PROBLEMS[row.problem]) : null,
     row.status !== "ended" ? h("div", { class: "form-actions" },
@@ -155,7 +155,7 @@ export default {
     }
     function edit(row) {
       editor.replaceChildren(section(row ? "修改排程" : "新增排程", null,
-        formFor(project, data.roles, row, () => { editor.hidden = true; }, onSave)));
+        h("div", { class: "panel pad" }, formFor(project, data.roles, row, () => { editor.hidden = true; }, onSave))));
       editor.hidden = false;
       editor.querySelector("input")?.focus();
     }
@@ -169,7 +169,7 @@ export default {
     }
     view.append(
       h("a", { class: "back", href: "#/settings/projects" }, icon("arrow", 15), "專案管理"),
-      pageHead("排程", publicText(project), add),
+      pageHead("排程", `${publicText(project)}：時間一到就自動建立任務。`, add),
       h("div", { class: "page-body projects-layout schedules-layout" }, section("已設定的排程", null, list), editor),
     );
     const update = (payload) => { data = payload; draw(); };

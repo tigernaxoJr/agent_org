@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="currentColor" fill-opacity=".12">
+    <circle cx="76" cy="64" r="9"/>
+    <circle cx="120" cy="51" r="9"/>
+    <circle cx="164" cy="64" r="9"/>
+    <path d="M60 94c0-9 6-15 16-15s16 6 16 15m12 0V81c0-9 6-15 16-15s16 6 16 15v13m12 0c0-9 6-15 16-15s16 6 16 15"/>
+  </g>
+  <rect x="50" y="94" width="140" height="10" rx="5" fill="currentColor" fill-opacity=".08"/>
+  <path d="M68 104v14m104-14v14" stroke-opacity=".58"/>
+  <path d="M110 118h20" stroke-opacity=".26"/>
+  <path d="M110 118h12" stroke="var(--art-accent, #d99a3c)"/>
+</svg>

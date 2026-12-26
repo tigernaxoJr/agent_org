@@ -47,7 +47,7 @@ def _require_default_branch(project: Project) -> None:
     if _checked_out(project) != project.default_branch:
         raise MergeBlocked(
             f"專案資料夾目前未使用指定的更新目標「{project.default_branch}」，成果尚未套用。"
-            f"請在專案資料夾切回「{project.default_branch}」，再解除封鎖。"
+            f"請在專案資料夾切回「{project.default_branch}」，再重新開始這個任務。"
         )
 
 
@@ -62,7 +62,7 @@ def target_head(project: Project) -> str:
         "rebase-apply",
     )):
         raise MergeBlocked(
-            "專案資料夾有一項尚未完成的版本操作。請先完成或取消該操作，再解除封鎖。"
+            "專案資料夾有一項尚未完成的版本操作。請先完成或取消該操作，再重新開始這個任務。"
         )
     dirty = git(
         project.repo,
@@ -78,7 +78,7 @@ def target_head(project: Project) -> str:
         names = [entry[3:] for entry in dirty.split("\0") if entry]
         raise MergeBlocked(
             f"專案資料夾有尚未存入版本紀錄的變更：{short_list(names)}。"
-            "請先儲存這些變更、還原或移走檔案，再解除封鎖。"
+            "請先儲存這些變更、還原或移走檔案，再重新開始這個任務。"
         )
     return git(project.repo, "rev-parse", "HEAD").stdout.strip()
 
@@ -113,7 +113,7 @@ def rebase(worktree: Worktree, base: str, target: str) -> None:
         "下次執行會準備好兩邊的內容。請檢查這些檔案，決定要保留的內容，再執行測試。"
         "非文字檔須換成正確的版本，檔案內不會顯示衝突標記。"
         "測試通過後可將變更存入版本紀錄，或將修好的檔案留給系統儲存。"
-        f"若要手動重新整合，可先執行 git merge --abort，再將卡片分支 rebase 到 refs/heads/{branch}。"
+        f"若要手動重新整合，可先執行 git merge --abort，再將任務分支 rebase 到 refs/heads/{branch}。"
     )
 
 
@@ -131,15 +131,15 @@ def fast_forward(worktree: Worktree, candidate: str) -> None:
         return
     if result.returncode:
         raise MergeBlocked(
-            "目前無法更新專案，成果仍保存在這張卡的工作版本。"
-            f"請先處理技術訊息指出的問題，再解除封鎖。技術訊息：{git_reason(result)}"
+            "目前無法更新專案，成果仍保存在這個任務的工作版本。"
+            f"請先處理技術訊息指出的問題，再重新開始這個任務。技術訊息：{git_reason(result)}"
         )
     branch = _checked_out(project) or "未選定的版本"
     before = git(project.repo, "rev-parse", "--short", "ORIG_HEAD", check=False).stdout.strip()
     raise MergeBlocked(
         f"套用成果時專案剛好被切換，成果進了 {branch}。原本的更新目標是「{project.default_branch}」。"
         f"若要撤回這次套用，請在 {branch} 執行 git reset --keep {before} 還原。"
-        f"請切回「{project.default_branch}」，再解除封鎖。"
+        f"請切回「{project.default_branch}」，再重新開始這個任務。"
     )
 
 

@@ -110,7 +110,7 @@ def ingest(
         for card, created in zip(cards, results, strict=True):
             if "error" in created:
                 title = str(card.get("title") or card.get("id") or "未命名")[:120]
-                notes.append(f"卡片「{title}」沒有開成：{created['error']}")
+                notes.append(f"任務「{title}」沒有開成：{created['error']}")
     if card_id and submission is not None:
         if notes:
             submission["summary"] += "\n\n系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)

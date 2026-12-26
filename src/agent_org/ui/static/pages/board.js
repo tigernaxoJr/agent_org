@@ -4,21 +4,29 @@ import { action } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { attentionItems } from "../lib/attention.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
+import { arrange } from "../lib/keyed.js";
 import { HOLD_LABEL, label, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
-import { monogram, pageHead, rel, tag } from "../lib/ui.js";
+import { monogram, pageHead, rel, stateIcon, tag } from "../lib/ui.js";
 
 const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
 const FIRST_ON_PHONE = ["claimed", "in_review", "blocked", "queued", "done"];
 const COLUMN_LIMIT = { done: 14, blocked: 20 };
 const ATTENTION_LIMIT = 4;
 const KIND_LABEL = { human_action: "需要你動手", role_request: "職位申請" };
+const HINT = {
+  queued: "排隊等 AI 接手",
+  claimed: "AI 正在處理",
+  in_review: "正在檢查成果",
+  blocked: "等你處理後才能繼續",
+  done: "已通過檢查",
+};
 const EMPTY_TEXT = {
-  queued: "沒有等待中的卡",
-  claimed: "目前沒有人在做",
-  in_review: "沒有等待驗收的卡",
-  blocked: "沒有卡住的事",
-  done: "還沒有完成的卡",
+  queued: "目前沒有任務在排隊",
+  claimed: "目前沒有進行中的任務",
+  in_review: "目前沒有成果要檢查",
+  blocked: "一切順利",
+  done: "還沒有完成的任務",
 };
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -33,8 +41,8 @@ function noteLines(card) {
   if (card.waiting_capacity) add("warn", "等待額度", card.capacity_reset_at ? ["，", rel(card.capacity_reset_at, "額度重置："), "重置"] : "恢復");
   if (card.dispatch_hold) add("warn", label(HOLD_LABEL, card.dispatch_hold));
   const history = [
-    card.rejection_count ? `打回 ${card.rejection_count} 次` : card.retry_count ? `重試 ${card.retry_count} 次` : null,
-    card.has_lesson ? "附教訓" : null,
+    card.rejection_count ? `退回 ${card.rejection_count} 次` : card.retry_count ? `重試 ${card.retry_count} 次` : null,
+    card.has_lesson ? "附檢討" : null,
     card.review_skipped ? "未審查" : null,
   ].filter(Boolean);
   if (history.length) add(card.rejection_count ? "warn" : null, history.join("，"));
@@ -53,11 +61,11 @@ function cardItem(card, run, showProject) {
   return h("a", { ...props, class: cls("card", run && "is-live") },
     h("span", { class: "card-top" }, id,
       run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, shortDuration(Date.now() / 1000 - run.started)))
-        : card.model_tier ? h("span", { "data-tip": "路由等級" }, `${label(TIER_LABEL, card.model_tier)}等級`) : null),
+        : null),
     h("span", { class: "card-title" }, card.title ?? card.id),
     h("span", { class: "card-who" },
       card.role_id ? [monogram(card.role_id, { size: 22 }), h("span", { class: "card-role" }, card.role_id)] : null,
-      showProject && card.project ? h("span", { class: "card-project" }, card.project) : null),
+      showProject && card.project ? h("span", { class: "card-project", "data-tip": card.project }, card.project) : null),
     run ? h("span", {
       class: "card-run",
       "data-tip": [
@@ -106,15 +114,6 @@ function attentionPanel() {
   };
 }
 
-// 只搬動位置不對的節點，已經就位的卡片不碰，焦點與懸停狀態才不會中斷。
-function arrange(parent, nodes) {
-  const keep = new Set(nodes);
-  for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
-  nodes.forEach((node, i) => {
-    if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] ?? null);
-  });
-}
-
 export default {
   title: () => "看板",
   async load(route) {
@@ -130,11 +129,12 @@ export default {
   },
   mount(root) {
     const status = h("div", { class: "page-actions" });
+    const summary = h("span");
     const filter = projectFilter((project) => {
       location.hash = project ? `/board?${new URLSearchParams({ project })}` : "/board";
     });
     const banner = h("div", { class: "banner tone-bad board-banner", hidden: true }, icon("alert", 16),
-      h("span", null, "派工已暫停：進行中的工作會做完，但不會再領新卡。"),
+      h("span", null, "已暫停派工：進行中的任務會做完，但不會開始新的任務。"),
       action({
         text: "恢復派工",
         run: () => post("/dispatch", { enabled: true }),
@@ -143,10 +143,10 @@ export default {
     const todo = attentionPanel();
     const tabs = h("div", { class: "board-tabs", role: "group", "aria-label": "選擇要看的狀態" });
     const grid = h("div", { class: "board", hidden: true });
-    const blank = h("div", { hidden: true }, empty("inbox", "看板上還沒有卡片", "到對話告訴調度助理你想完成什麼，它開的卡會出現在這裡。"),
-      h("div", { class: "board-start" }, h("a", { class: "btn btn-primary", href: "#/chat" }, "開始對話")));
-    const projectBlank = h("div", { hidden: true }, empty("inbox", "這個專案還沒有卡片", "可以從上方切換專案，或查看全部專案。"));
-    root.append(pageHead("看板", null, filter.element, status), banner, todo.root, tabs, grid, blank, projectBlank);
+    const blank = h("div", { hidden: true }, empty("inbox", "看板上還沒有任務", "到工作台寫下你想完成什麼，拆出來的任務會出現在這裡。"),
+      h("div", { class: "board-start" }, h("a", { class: "btn btn-primary", href: "#/home" }, "交辦工作")));
+    const projectBlank = h("div", { hidden: true }, empty("inbox", "這個專案還沒有任務", "可以從上方切換專案，或查看全部專案。"));
+    root.append(pageHead("看板", summary, filter.element, status), banner, todo.root, tabs, grid, blank, projectBlank);
 
     const columns = new Map(COLUMNS.map((state) => {
       const count = h("span", { class: "col-count" });
@@ -154,10 +154,10 @@ export default {
       const none = h("p", { class: "col-empty" }, EMPTY_TEXT[state]);
       const more = h("a", { class: "col-more" });
       const node = h("section", { class: cls("col", `is-${state}`), "aria-label": STATE_LABEL[state] },
-        h("header", { class: "col-head" }, h("span", { class: `dot st-${state}` }), h("h2", null, STATE_LABEL[state]), count), body);
+        h("header", { class: "col-head" }, stateIcon(state, 17), h("h2", null, STATE_LABEL[state]), count, h("p", { class: "col-hint" }, HINT[state])), body);
       grid.append(node);
       const tabCount = h("span", { class: "col-count" });
-      const tab = h("button", { type: "button", class: "board-tab", onclick: () => choose(state, true) }, h("span", { class: `dot st-${state}` }), STATE_LABEL[state], tabCount);
+      const tab = h("button", { type: "button", class: "board-tab", onclick: () => choose(state, true) }, stateIcon(state, 15), STATE_LABEL[state], tabCount);
       tabs.append(tab);
       return [state, { node, body, count, none, more, tab, tabCount }];
     }));
@@ -202,12 +202,13 @@ export default {
           cards.set(card.id, { key, node, state });
           return node;
         });
+        column.node.classList.toggle("is-empty", !total);
         if (!nodes.length) nodes.push(column.none);
         if (total > shown.length) {
           const query = new URLSearchParams({ state });
           if (project) query.set("project", project);
           column.more.href = `#/history?${query}`;
-          column.more.textContent = `另有 ${total - shown.length} 張`;
+          column.more.textContent = `另有 ${total - shown.length} 件`;
           nodes.push(column.more);
         }
         arrange(column.body, nodes);
@@ -244,8 +245,8 @@ export default {
       if (nextStatus !== statusKey) {
         statusKey = nextStatus;
         status.replaceChildren(
-          board.stopped ? tag("已暫停派工", "bad") : tag("派工中", "ok"),
-          h("a", { class: "board-review", href: "#/settings", "data-tip": "到設定切換" }, board.review_enabled ? "獨立審查已開啟" : "獨立審查已關閉"),
+          board.stopped ? tag("已暫停派工", "bad") : tag("自動派工中", "ok", "等待中的任務會自動交給 AI 處理"),
+          h("a", { class: "board-review", href: "#/settings", "data-tip": "由另一個 AI 再檢查一次成果。點這裡到設定切換" }, board.review_enabled ? "獨立審查：開啟" : "獨立審查：關閉"),
         );
         banner.hidden = !board.stopped;
       }
@@ -253,7 +254,11 @@ export default {
       const scoped = project ? { ...board, counts: null, cards: Object.fromEntries(
         COLUMNS.map((state) => [state, (board.cards[state] ?? []).filter((card) => card.project === project)]),
       ) } : board;
-      todo.update(attentionItems({ board: scoped, roles, providers }));
+      const items = attentionItems({ board: scoped, roles, providers });
+      const size = (state) => scoped.cards[state]?.length ?? 0;
+      const text = `${size("claimed")} 件進行中，${size("in_review")} 件檢查中，${size("queued")} 件等待中。${items.length ? `有 ${items.length} 件事需要你處理。` : "目前沒有需要你處理的事。"}`;
+      if (summary.textContent !== text) summary.textContent = text;
+      todo.update(items);
       latest = { board: scoped, project, runs: liveRuns(board.active_runs) };
       commit();
     };

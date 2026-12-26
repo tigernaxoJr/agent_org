@@ -63,7 +63,7 @@ def verify_scope(changes: Iterable[str], paths: list[str]) -> None:
             outside.append(name)
     if outside:
         raise ValueError(
-            f"改到卡片範圍以外的檔案：{short_list(outside)}。請還原這些檔案，或回報需要擴大範圍。"
+            f"改到任務範圍以外的檔案：{short_list(outside)}。請還原這些檔案，或回報需要擴大範圍。"
         )
 
 
@@ -191,7 +191,7 @@ def review_input(criteria: list[str], evidence: str, checks: list[str]) -> str:
 def review_result(text: str, count: int) -> dict[str, str]:
     invalid = {
         "status": "unsure",
-        "reason": "獨立審查的回覆格式無法解析，沒有判定結果。請人工檢視卡片分支的成果。",
+        "reason": "獨立審查的回覆格式無法解析，沒有判定結果。請人工檢視任務分支的成果。",
     }
     # Models often wrap the answer in a code fence.
     fenced = re.fullmatch(r"\s*```(?:json)?[ \t]*\n(.*)\n[ \t]*```\s*", text, re.DOTALL)

@@ -227,7 +227,7 @@ export default {
   mount(root) {
     const body = h("div", { class: "page-body" });
     const editor = routingEditor();
-    root.append(pageHead("職位"), body, editor.dialog);
+    root.append(pageHead("職位", "每個職位是一位分工明確的 AI 員工。在這裡核准新職位，或調整它使用的模型。"), body, editor.dialog);
     const keep = keeper();
     return ({ roles, load, defaults }) => {
       if (!roles.length) {
@@ -244,7 +244,7 @@ export default {
           ? section("等你核准", "核准前請先讀過職位包的 role.yaml 與 soul.md", h("div", { class: "drafts" }, drafts.map((role) => draftCard(role, keep))))
           : null,
         section("所有職位", [`${active} 個啟用`, unregistered.length ? `${unregistered.length} 個未登記` : null].filter(Boolean).join("，"),
-          h("div", { class: "table-wrap" }, h("table", { class: "table is-stack" },
+          h("div", { class: "table-wrap" }, h("table", { class: "table is-stack roles-table" },
             h("thead", null, h("tr", null, h("th", null, "職位"), h("th", null, "狀態"), h("th", null, "模型"), h("th", { class: "is-wide" }, "預設等級"), h("th", { class: "num" }, "執行中"), h("th", { class: "num" }, "未完成"), h("th", { class: "num is-wide" }, "已完成"), h("th", null, h("span", { class: "sr-only" }, "操作")))),
             h("tbody", null, all.map((role) => {
               const [text, dot] = STATUS[role.status] ?? [role.status ?? "未知", "queued"];
@@ -252,7 +252,7 @@ export default {
               const model = role.resolved?.[role.routing?.preferred_cli];
               return h("tr", null,
                 h("td", { class: "stack-title" }, h("span", { class: "role-cell" }, monogram(role.id, { size: 32 }), h("span", null, h("strong", null, role.id ?? "—"), h("span", { class: "cell-sub" }, role.version != null ? ` v${role.version}` : "")))),
-                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": role.status === "unregistered" ? "看板上有這個職位的卡，但 registry 沒有登記" : null }, h("span", { class: `dot st-${dot}` }), text)),
+                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": role.status === "unregistered" ? "看板上有這個職位的任務，但 registry 沒有登記" : null }, h("span", { class: `dot st-${dot}` }), text)),
                 h("td", { "data-label": "模型" }, role.preferred_cli ? [h("div", null, mono([model?.model, model?.effort].filter(Boolean).join(" · ") || "—")), h("div", { class: "cell-sub" }, role.preferred_cli, model?.source === "override" ? "，自訂" : "，依等級")] : "—"),
                 h("td", { class: "is-wide", "data-label": "預設等級" }, label(TIER_LABEL, role.model_tier)),
                 h("td", { class: "num", "data-label": "執行中" }, work.active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), String(work.active)) : h("span", { class: "muted" }, "0")),

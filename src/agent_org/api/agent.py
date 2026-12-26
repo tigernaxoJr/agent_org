@@ -320,7 +320,7 @@ class AgentApi:
         def read() -> dict[str, Any]:
             card = self.store.get(card_id)
             if card is None:
-                raise ActionError(404, "找不到這張卡。")
+                raise ActionError(404, "找不到這個任務。")
             return card
 
         card = self._until(call, read, lambda value: value["state"] in ("done", "blocked"))

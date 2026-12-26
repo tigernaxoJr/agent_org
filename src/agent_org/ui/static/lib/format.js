@@ -5,15 +5,15 @@ const integer = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 0 });
 export const STATES = ["queued", "claimed", "in_review", "done", "blocked"];
 
 export const STATE_LABEL = {
-  queued: "待領取",
-  claimed: "執行中",
-  in_review: "驗收中",
+  queued: "等待中",
+  claimed: "進行中",
+  in_review: "檢查中",
   done: "完成",
-  blocked: "已封鎖",
+  blocked: "需要協助",
 };
 
 export const HOLD_LABEL = {
-  card_token_budget: "已達單卡 token 上限",
+  card_token_budget: "已達單一任務 token 上限",
   daily_token_budget: "已達每日 token 上限",
 };
 

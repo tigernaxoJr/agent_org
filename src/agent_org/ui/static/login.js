@@ -1,8 +1,9 @@
 try {
   const theme = localStorage.getItem("agent-org-theme");
-  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  if (theme === "dark") document.documentElement.dataset.theme = theme;
+  else if (theme === "auto") document.documentElement.removeAttribute("data-theme");
 } catch {
-  // Ignore storage errors and follow system theme.
+  // Ignore storage errors and keep the light theme.
 }
 
 const form = document.getElementById("login-form");

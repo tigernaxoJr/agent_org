@@ -13,10 +13,10 @@ export function attentionItems({ board, roles, providers }) {
       key: `card:${card.id}`,
       page: "board",
       tone: "bad",
-      title: card.title ?? card.id ?? "（無法顯示的卡片）",
-      detail: [REQUEST[card.kind] ?? "已封鎖", card.rejection_count ? `打回 ${card.rejection_count} 次` : null].filter(Boolean).join("，"),
+      title: card.title ?? card.id ?? "（無法顯示的任務）",
+      detail: [REQUEST[card.kind] ?? "任務卡住了", card.rejection_count ? `退回 ${card.rejection_count} 次` : null].filter(Boolean).join("，"),
       href: `#/history/${encodeURIComponent(card.id)}`,
-      action: "查看",
+      action: "去處理",
     });
   }
   for (const profile of providers?.profiles ?? []) {

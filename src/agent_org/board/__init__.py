@@ -102,6 +102,9 @@ class Board:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
+            # Work that ended before this moment must not all ask to be reviewed.
+            with db:
+                db.execute("INSERT OR IGNORE INTO request_acceptances VALUES ('', ?)", (time(),))
 
     @classmethod
     def from_config(cls, config: RunnerConfig) -> Self:
@@ -197,8 +200,7 @@ class Board:
         with self._write() as db:
             project = self._card_author(db, run_id, card_id)
             created = self._create_card(db, card, project)
-            if run_id is not None and card_id is None:
-                self._link_chat_card(db, run_id, created["id"])
+            self._link_origin(db, created["id"], run_id, card_id)
             return created
 
     def create_cards(
@@ -243,8 +245,7 @@ class Board:
                     **card["context"], "related_cards": [ref for ref in related if ref is not None],
                 }
                 self._create_card(db, card, project)
-                if run_id is not None and card_id is None:
-                    self._link_chat_card(db, run_id, card["id"])
+                self._link_origin(db, card["id"], run_id, card_id)
             return results
 
     def _card_author(
@@ -271,6 +272,14 @@ class Board:
         return next(
             card_id for number in count(last + 1) if (card_id := f"T-{number:04d}") not in taken
         )
+
+    def _link_origin(
+        self, db: sqlite3.Connection, created: str, run_id: str | None, parent: str | None,
+    ) -> None:
+        if parent is not None:
+            db.execute("INSERT OR IGNORE INTO card_parents VALUES (?, ?)", (created, parent))
+        elif run_id is not None:
+            self._link_chat_card(db, run_id, created)
 
     @staticmethod
     def _link_chat_card(db: sqlite3.Connection, run_id: str, card_id: str) -> None:
@@ -535,8 +544,8 @@ class Board:
             # Only a person can give the card more, so it must not wait in the queue.
             self._move(
                 db, row, "blocked", now, hold="card_token_budget",
-                reason=f"這張卡已用 {card_spent:,} 個 token，達到單卡上限 {limits.tokens_per_card:,}。"
-                       "解除封鎖後會再給一份相同的額度。",
+                reason=f"這個任務已用 {card_spent:,} 個 token，達到單一任務上限 {limits.tokens_per_card:,}。"
+                       "重新開始後會再給一份相同的額度。",
             )
         elif row is not None:
             hold = "daily_token_budget" if day_left <= 0 else None
@@ -1042,7 +1051,88 @@ class Board:
                 db.execute("UPDATE api_tokens SET last_used_at = ? WHERE hash = ?", (now, digest))
         return cast(str, row["name"])
 
-    def begin_chat(self, lane: str, text: str, author: str | None = None) -> tuple[int, str]:
+    def request_data(self) -> dict[str, Any]:
+        """What the views of requests need, read at one moment in a fixed number of queries."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            cards = db.execute(
+                """WITH moves AS (
+                       SELECT card_id, MIN(occurred_at) AS created_at, MAX(occurred_at) AS updated_at,
+                              MAX(CASE WHEN to_state = 'done' THEN occurred_at END) AS finished_at,
+                              MAX(CASE WHEN to_state = 'blocked' THEN id END) AS blocked_id
+                       FROM transitions GROUP BY card_id)
+                   SELECT c.id, c.title, c.description, c.kind, c.state, c.run_id, c.lease_expires_at,
+                          c.waiting_capacity, c.capacity_reset_at, c.dispatch_hold, c.review_skipped,
+                          json_extract(c.body, '$.project') AS project,
+                          json_extract(c.body, '$.role_id') AS role_id,
+                          json_extract(c.body, '$.retry_count') AS retry_count,
+                          m.created_at, m.updated_at, m.finished_at,
+                          t.reason AS blocked_reason, t.from_state AS blocked_from,
+                          r.exit_code, r.error_kind
+                   FROM cards AS c LEFT JOIN moves AS m ON m.card_id = c.id
+                   LEFT JOIN transitions AS t ON t.id = m.blocked_id
+                   LEFT JOIN runs AS r ON r.run_id = t.run_id
+                   -- An expired login has its own notice and closes by itself.
+                   WHERE c.id NOT LIKE 'provider-login-%' ORDER BY c.rowid"""
+            ).fetchall()
+            return {
+                "cards": [
+                    {**dict(row), "waiting_capacity": bool(row["waiting_capacity"]),
+                     "review_skipped": bool(row["review_skipped"])}
+                    for row in cards
+                ],
+                "links": [dict(row) for row in db.execute(
+                    "SELECT run_id, card_id FROM chat_cards ORDER BY rowid"
+                )],
+                "parents": dict(db.execute(
+                    "SELECT card_id, parent_id FROM card_parents"
+                ).fetchall()),
+                "turns": [dict(row) for row in db.execute(
+                    """SELECT m.turn, m.run_id, m.text, m.at, m.status, r.request_id
+                       FROM chat_messages AS m LEFT JOIN request_revisions AS r USING (run_id)
+                       WHERE m.role = 'user' AND (r.request_id IS NOT NULL
+                         OR m.run_id IN (SELECT run_id FROM chat_cards)) ORDER BY m.turn"""
+                )],
+                "accepted": dict(db.execute(
+                    "SELECT request_id, accepted_at FROM request_acceptances"
+                ).fetchall()),
+            }
+
+    def request_messages(self, run_ids: builtins.list[str]) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT turn, role, text, at, status, error FROM chat_messages
+                   WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY turn""",
+                (json.dumps(run_ids),),
+            )]
+
+    def accept_request(self, request_id: str) -> None:
+        with self._write() as db:
+            db.execute(
+                """INSERT INTO request_acceptances VALUES (?, ?)
+                   ON CONFLICT (request_id) DO UPDATE SET accepted_at = excluded.accepted_at""",
+                (request_id, time()),
+            )
+
+    def delivery_base(self, run_id: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT base_sha FROM run_deliveries WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def chat_request(self, turn: int) -> str | None:
+        """The request that this turn follows up on, if any."""
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT r.request_id FROM request_revisions AS r
+                   JOIN chat_messages AS m USING (run_id) WHERE m.turn = ?""", (turn,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def begin_chat(
+        self, lane: str, text: str, author: str | None = None, request: str | None = None,
+    ) -> tuple[int, str]:
         """Start a turn while holding the OS lock for this lane."""
         with self._write() as db:
             self._recover_chat(db, lane)
@@ -1058,6 +1148,8 @@ class Board:
                    VALUES (?, 'user', ?, ?, ?, 'running', ?) RETURNING turn""",
                 (lane, text, now, run_id, author),
             ).fetchone()[0]
+            if request is not None:
+                db.execute("INSERT INTO request_revisions VALUES (?, ?)", (run_id, request))
             return turn, run_id
 
     @staticmethod
@@ -1151,9 +1243,10 @@ class Board:
             return [
                 {**dict(row), "cards": cards.get(row["run_id"], [])}
                 for row in db.execute(
-                    """SELECT m.*, r.provider, r.profile, r.model, r.effort
+                    """SELECT m.*, r.provider, r.profile, r.model, r.effort, q.request_id
                        FROM chat_messages AS m JOIN interactive_runs AS r
-                       ON m.run_id = r.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
+                       ON m.run_id = r.run_id
+                       LEFT JOIN request_revisions AS q ON q.run_id = m.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
                     (lane, after),
                 )
             ]
@@ -1399,6 +1492,14 @@ class Board:
             now = time()
             row = self._require_run(db, card_id, "in_review", run_id, now)
             db.execute("UPDATE cards SET review_skipped = ? WHERE id = ?", (review_skipped, card_id))
+            db.execute(
+                """INSERT OR REPLACE INTO run_deliveries
+                   SELECT run_id, json_extract(merge_progress, '$.base') FROM runs
+                   WHERE run_id = ? AND json_extract(merge_progress, '$.base') IS NOT NULL
+                     -- A person may have merged another commit, which starts elsewhere.
+                     AND json_extract(merge_progress, '$.candidate') = ?""",
+                (run_id, sha),
+            )
             db.execute(
                 "UPDATE runs SET merged_sha = ?, merge_progress = NULL, merge_error = NULL"
                 " WHERE run_id = ?", (sha, run_id),

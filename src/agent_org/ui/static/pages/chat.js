@@ -6,14 +6,14 @@ import { cls, h, icon } from "../lib/dom.js";
 import { full, STATES, STATE_LABEL } from "../lib/format.js";
 import { maskedText, renderMarkdown } from "../lib/markdown.js";
 import { publicText } from "../lib/public-text.js";
-import { monogram } from "../lib/ui.js";
+import { monogram, stateIcon } from "../lib/ui.js";
 import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
 
 const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" };
 const PROVIDER_NOTES = { codex: "OpenAI", claude: "Anthropic 的 Claude Code", agy: "Google" };
 const NO_REPLY = "這輪已停止或沒有完成";
-const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些卡片被封鎖？原因是什麼？"];
+const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些任務卡住了？原因是什麼？"];
 const DRAFT = "agent-org-chat-draft";
 const NEAR_BOTTOM = 32;
 const PAGE_TURNS = 50;
@@ -35,7 +35,7 @@ function modelLabel(route) {
 function cardLink(card) {
   const state = STATES.includes(card.state) ? card.state : "queued";
   return h("a", { class: "work", href: "#/history/" + encodeURIComponent(card.id) },
-    h("span", { class: state === "claimed" ? "live-dot" : `dot st-${state}` }),
+    stateIcon(state),
     h("span", { class: "work-title" }, publicText(card.title) || publicText(card.id)),
     h("span", { class: "work-meta" }, h("span", { class: "mono" }, publicText(card.id)), STATE_LABEL[card.state] ?? "未知"),
   );
@@ -70,7 +70,7 @@ function onboarding() {
       form,
       h("a", { class: "link", href: "#/settings/projects?import=1" }, "匯入現有專案")),
     chat: h("div", { class: "guide-body" },
-      h("p", null, "告訴調度助理你想達成什麼，它會拆成卡片並派給合適的職位。"),
+      h("p", null, "告訴調度助理你想達成什麼，它會拆成任務並派給合適的職位。"),
       h("a", { class: "btn btn-primary guide-start", href: "#/chat" }, "開始對話")),
   };
   const titles = { login: "登入 AI 帳號", project: "建立專案", chat: "開始對話" };
@@ -232,11 +232,12 @@ function assistantRow(message, pending = false) {
     body.hidden = !body.childElementCount;
     if (waiting) waiting.hidden = !body.hidden;
     copy.hidden = time.hidden = pending;
-    const nextCards = JSON.stringify(value.cards);
+    const nextCards = JSON.stringify([value.cards, value.request]);
     if (nextCards !== cardKey) {
       cardKey = nextCards;
       cards.replaceChildren(...value.cards.filter((card) => card.id).map(cardLink));
       cards.hidden = !cards.childElementCount;
+      if (value.request && !cards.hidden) cards.append(h("a", { class: "work-all", href: `#/work/${encodeURIComponent(value.request)}` }, "看這件工作的進度與成果", icon("chevron", 14)));
     }
   };
   update(message);
@@ -273,7 +274,9 @@ export default {
     const welcome = h("div", { class: "welcome" },
       monogram("orchestrator", { size: 44 }),
       h("h2", null, "今天要完成什麼？"),
-      h("p", null, "把目標告訴調度助理，它會拆成卡片、派給合適的職位，並在這裡回報。"),
+      h("p", null, "用平常說話的方式描述就好，例如「幫登入頁加上忘記密碼」。調度助理會安排其餘的事。"),
+      h("ol", { class: "flow" }, [["你說需求", "不用寫規格"], ["AI 分工執行", "拆成任務，交給合適的職位"], ["檢查後交付", "通過檢查才算完成"]].map(([title, note], i) =>
+        h("li", null, h("span", { class: "flow-mark" }, String(i + 1)), h("strong", null, title), h("span", null, note)))),
       h("div", { class: "starters" }, STARTERS.map((text) => h("button", { type: "button", class: "starter", onclick: () => fill(text) }, text, icon("arrow", 15)))),
     );
     const earlier = h("div", { class: "chat-earlier", hidden: true }, button("顯示更早的訊息", {
@@ -289,7 +292,7 @@ export default {
 
     const area = h("textarea", {
       class: "composer-input", rows: 1, maxlength: 12000,
-      "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "輸入要交給調度助理的工作",
+      "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "描述你想完成的事",
     });
     const provider = h("select", { class: "composer-select", "aria-label": "使用的服務" }, h("option", { value: "" }, "自動選擇"));
     const routePreview = h("span", { class: "composer-route", "aria-live": "polite" });
@@ -329,11 +332,11 @@ export default {
     const status = h("span", { class: "chat-status", role: "status" });
     const sideCards = h("div", { class: "works is-plain" });
     const side = h("aside", { class: "chat-side", id: "chat-side", "aria-labelledby": "chat-side-title" },
-      h("header", null, h("h2", { id: "chat-side-title" }, "進行中的卡片"), h("a", { class: "link small", href: "#/board" }, "查看看板")),
+      h("header", null, h("h2", { id: "chat-side-title" }, "未完成的任務"), h("a", { class: "link small", href: "#/board" }, "查看看板")),
       sideCards,
     );
     const sideToggle = h("button", { type: "button", class: "btn btn-ghost chat-side-toggle", "aria-expanded": "false", "aria-controls": "chat-side", onclick: () => toggleSide() },
-      icon("panel", 16), h("span", null, "進行中的卡片"));
+      icon("panel", 16), h("span", null, "未完成的任務"));
     const layout = h("div", { class: "chat", hidden: true },
       h("header", { class: "chat-bar" }, h("h1", null, "調度助理"), status, h("div", { class: "chat-bar-tools" }, create, sideToggle)),
       h("section", { class: "chat-main", "aria-label": "與調度助理對話" },
@@ -721,7 +724,7 @@ export default {
       if (key !== sideKey) {
         sideKey = key;
         sideCards.replaceChildren(...(cards?.length ? cards.map(cardLink) : [
-          h("p", { class: "chat-side-empty" }, cards ? "目前沒有進行中的卡片。調度助理開卡後會列在這裡。" : "暫時讀不到看板。"),
+          h("p", { class: "chat-side-empty" }, cards ? "目前沒有未完成的任務。交辦工作後，任務會列在這裡。" : "暫時讀不到看板。"),
         ]));
       }
       const snapshot = next.history;

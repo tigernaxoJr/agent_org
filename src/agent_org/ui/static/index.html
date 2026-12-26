@@ -1,18 +1,19 @@
 <!DOCTYPE html>
-<html lang="zh-Hant-TW">
+<html lang="zh-Hant-TW" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <meta name="org-token" content="">
-  <title>對話 · Agent Org</title>
+  <title>工作台 · Agent Org</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script src="boot.js"></script>
   <link rel="stylesheet" href="css/base.css">
   <link rel="stylesheet" href="css/chat.css">
   <link rel="stylesheet" href="css/board.css">
   <link rel="stylesheet" href="css/pages.css">
+  <link rel="stylesheet" href="css/work.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -24,13 +25,15 @@
       <button type="button" class="icon-btn" id="topbar-jump" aria-label="搜尋或跳到"></button>
     </header>
     <aside class="nav" aria-label="主要導覽">
-      <a class="brand" href="#/chat" aria-label="Agent Org 對話首頁">
+      <a class="brand" href="#/home" aria-label="Agent Org 工作台">
         <svg class="brand-mark" viewBox="0 0 22 22" aria-hidden="true"><rect x="1" y="2" width="5.5" height="18" rx="1.5"/><rect x="8.25" y="2" width="5.5" height="12" rx="1.5"/><rect x="15.5" y="2" width="5.5" height="7" rx="1.5"/></svg>
         <span>Agent Org</span>
       </a>
+      <a class="btn btn-primary assign" id="assign" href="#/home"></a>
       <button type="button" class="jump" id="jump"></button>
       <nav class="nav-links" id="nav"></nav>
-      <section class="roster" id="roster" aria-label="當班" hidden></section>
+      <section class="roster" id="roster" aria-label="AI 員工" hidden></section>
+      <nav class="nav-links nav-manage" id="nav-manage" aria-label="設定"></nav>
       <div class="nav-foot">
         <div class="sync" id="sync" data-tip="每 5 秒讀取一次"></div>
         <div class="theme" role="group" aria-label="主題"></div>
@@ -38,6 +41,7 @@
     </aside>
     <main class="main" id="main" tabindex="-1">
       <div class="offline" id="offline" role="status" hidden></div>
+      <nav class="subnav" id="subnav" aria-label="這個區塊的頁面" hidden></nav>
       <div id="view"><p class="boot-wait">介面還沒有載入完成。如果一直停在這裡，請重新整理頁面。</p><noscript><p>這個介面需要 JavaScript。</p></noscript></div>
     </main>
     <nav class="tabbar" id="tabbar" aria-label="主要導覽"></nav>

@@ -171,6 +171,29 @@ CREATE TABLE IF NOT EXISTS chat_cards (
     PRIMARY KEY (run_id, card_id)
 );
 
+CREATE TABLE IF NOT EXISTS request_revisions (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES interactive_runs(run_id),
+    request_id TEXT NOT NULL
+);
+
+-- Where a merged run's own commits start; the commits before it belong to other cards.
+CREATE TABLE IF NOT EXISTS run_deliveries (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id),
+    base_sha TEXT NOT NULL
+);
+
+-- The card whose run opened this one, so that both stay in the same request.
+CREATE TABLE IF NOT EXISTS card_parents (
+    card_id TEXT PRIMARY KEY NOT NULL REFERENCES cards(id),
+    parent_id TEXT NOT NULL REFERENCES cards(id)
+);
+
+-- The row with an empty id marks when the board began to track acceptance.
+CREATE TABLE IF NOT EXISTS request_acceptances (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    accepted_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project TEXT NOT NULL,

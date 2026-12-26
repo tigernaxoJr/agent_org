@@ -9,6 +9,7 @@ import { figures, mono, pageHead, rel, tag } from "../lib/ui.js";
 
 const STALE_SECONDS = 30 * 60;
 const AUTH_DOT = { ok: "done", expired: "blocked", unknown: "queued" };
+const BUCKET_NAME = { "5h": "每 5 小時額度", weekly: "每週額度" };
 const BUCKET_TONE = { ok: "ok", low: "warn", exhausted: "bad", unknown: "muted" };
 
 function source(value) {
@@ -26,7 +27,7 @@ function bucketCell(bucket, now) {
     h("div", { class: "bucket-head" },
       h("span", { class: "bucket-value" }, known ? pct(bucket.remaining) : "未知"),
       ["low", "exhausted"].includes(bucket.state) ? h("span", { class: "bucket-state" }, label(BUCKET_LABEL, bucket.state)) : null),
-    h("div", { class: "bucket-name mono" }, bucket.bucket ?? "—"),
+    h("div", { class: "bucket-name" }, label(BUCKET_NAME, bucket.bucket, bucket.bucket ?? "—")),
     h("div", {
       class: cls("meter", !known && "is-unknown"), role: "meter", "aria-valuemin": 0, "aria-valuemax": 100,
       "aria-valuenow": known ? Math.round(bucket.remaining * 100) : null,
@@ -338,7 +339,7 @@ function installControl(provider, installed) {
     const labelText = busy ? (installed ? "更新中…" : "安裝中…") : (installed ? "更新工具" : "安裝工具");
     root.replaceChildren(
       button(labelText, { tone: installed ? "ghost" : "primary", disabled: busy, onclick: run }),
-      error ? errorBlock(error) : null,
+      ...(error ? [errorBlock(error)] : []),
     );
   }
   draw();
@@ -397,7 +398,7 @@ export default {
     const body = h("div", { class: "page-body" });
     const openSet = new Set();
     const keep = keeper();
-    root.append(pageHead("帳號與額度"), body);
+    root.append(pageHead("帳號與額度", "各家 AI 服務的登入狀態與剩餘額度。登入過期時，在這裡重新登入。"), body);
     return (data) => {
       const now = Date.now() / 1000;
       const profiles = data.profiles ?? [];

@@ -4,7 +4,9 @@
   const RETRIES = "agent-org-boot-retries";
   try {
     const theme = localStorage.getItem("agent-org-theme");
-    if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+    // 預設淺色；只有選了「跟隨系統」才交給系統決定。
+    if (theme === "dark") root.dataset.theme = theme;
+    else if (theme === "auto") root.removeAttribute("data-theme");
   } catch {
     // 讀不到偏好時跟隨系統。
   }

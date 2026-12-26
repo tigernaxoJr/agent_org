@@ -140,7 +140,7 @@ def _check_usable(repo: Path, config: Path, runtime: Path) -> None:
         raise RuntimeRefused("系統會定期清理暫存資料夾。請為執行資料選擇其他位置。")
     for name, project in _projects(repo, config).items():
         if runtime.is_relative_to(project) or project.is_relative_to(runtime):
-            raise RuntimeRefused(f"這個路徑和專案「{name}」的資料夾重疊，卡片會無法執行。請換一個路徑。")
+            raise RuntimeRefused(f"這個路徑和專案「{name}」的資料夾重疊，任務會無法執行。請換一個路徑。")
 
 
 @dataclass(frozen=True)

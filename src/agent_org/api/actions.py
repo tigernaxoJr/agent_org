@@ -27,6 +27,7 @@ from jsonschema import ValidationError
 from agent_org import api
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
+from agent_org.api import requests
 from agent_org.api.projects import (
     ProjectBusy,
     get_project_remote,
@@ -36,6 +37,7 @@ from agent_org.api.projects import (
     remove_project,
     set_project_remote,
 )
+from agent_org.api.requests import REQUEST_ID
 from agent_org.api.schedules import prepare_schedule
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
@@ -440,6 +442,8 @@ class Actions:
                 return self.set_concurrency(body.get("max_concurrency"))
             if parts == ["settings", "review"]:
                 return self.set_review(body.get("enabled"))
+            if parts == ["requests", "accept"]:
+                return self.accept_requests(body.get("ids"))
             if parts == ["dispatch"]:
                 return self.set_dispatch(body.get("enabled"))
             if parts == ["cards"]:
@@ -541,12 +545,38 @@ class Actions:
         except (TypeError, ValueError) as error:
             raise ActionError(400, str(error)) from error
 
+    def _known_request(self, request_id: object) -> None:
+        if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            raise ActionError(400, "工作 ID 格式不正確。")
+        if not requests.exists(self.store, request_id):
+            raise ActionError(404, "找不到這件工作。")
+
+    def accept_requests(self, ids: object) -> dict[str, Any]:
+        """Note that the person has seen these results. Only finished work can be accepted."""
+        if (
+            not isinstance(ids, list) or not 1 <= len(ids) <= 500
+            or not all(isinstance(value, str) and REQUEST_ID.fullmatch(value) for value in ids)
+        ):
+            raise ActionError(400, "請指定 1 到 500 件工作。")
+        ready = {
+            row["id"] for row in requests.listing(self.store)["requests"]
+            if row["status"] == "to_review"
+        }
+        accepted = [value for value in dict.fromkeys(ids) if value in ready]
+        for value in accepted:
+            self.store.accept_request(value)
+            self._audit("accept_request", f"request:{value}")
+        return {"accepted": accepted, "skipped": [value for value in ids if value not in ready]}
+
     def _chat_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
         assert self.chat is not None
         try:
             if parts == ["chat"]:
+                request = body.get("request")
+                if request is not None:
+                    self._known_request(request)
                 turn = self.chat.submit(
-                    body.get("text"), body.get("provider"),
+                    body.get("text"), body.get("provider"), request=request,
                     author=None if self.who == WHO else self.who.removeprefix("agent:"),
                 )
                 self._audit("chat_send", f"chat:{turn}")
@@ -679,7 +709,7 @@ class Actions:
 
     def unblock(self, card_id: str, note: object) -> dict[str, Any]:
         if not _CARD_ID.fullmatch(card_id):
-            raise ActionError(400, "卡片 ID 格式不正確。")
+            raise ActionError(400, "任務 ID 格式不正確。")
         if note is not None and not isinstance(note, str):
             raise ActionError(400, "備註必須是文字。")
         text = (note or "").strip()
@@ -688,9 +718,9 @@ class Actions:
         try:
             card = self.store.unblock_by_human(card_id, note=text or None)
         except KeyError as error:
-            raise ActionError(404, "找不到這張卡。") from error
+            raise ActionError(404, "找不到這個任務。") from error
         except InvalidTransition as error:
-            raise ActionError(409, "這張卡已經不是封鎖狀態。") from error
+            raise ActionError(409, "這個任務已經不是需要協助的狀態。") from error
         self._audit(
             "unblock_card",
             f"card:{card_id}",
@@ -702,13 +732,13 @@ class Actions:
     def resolve(self, card_id: str) -> dict[str, Any]:
         """Finish a card that asked a person for something."""
         if not _CARD_ID.fullmatch(card_id):
-            raise ActionError(400, "卡片 ID 格式不正確。")
+            raise ActionError(400, "任務 ID 格式不正確。")
         try:
             card = self.store.resolve_card(card_id, by=self.who)
         except KeyError as error:
-            raise ActionError(404, "找不到這張卡。") from error
+            raise ActionError(404, "找不到這個任務。") from error
         except InvalidTransition as error:
-            raise ActionError(409, "只有等待處理的「請人處理」與「職位申請」卡可以標為已處理。") from error
+            raise ActionError(409, "只有等待處理的「請人處理」與「職位申請」任務可以標為已處理。") from error
         self._audit("resolve", f"card:{card_id}")
         return {"ok": True, "card": card_id, "state": card["state"]}
 
@@ -757,7 +787,7 @@ class Actions:
             validate_card(card)
         except ValidationError as error:
             detail = card_error(error).replace("scope.paths", "paths")
-            raise ActionError(400, f"卡片內容不正確：{detail}") from error
+            raise ActionError(400, f"任務內容不正確：{detail}") from error
         projects = [project["id"] for project in self.projects()]
         if card["project"] not in projects:
             raise ActionError(400, f"沒有這個專案。已登記：{'、'.join(projects) or '無，請先登記專案'}。")
@@ -767,7 +797,7 @@ class Actions:
         try:
             created = self.store.create_card(card)
         except sqlite3.IntegrityError as error:
-            raise ActionError(409, f"卡片 {card['id']} 已經存在。") from error
+            raise ActionError(409, f"任務 {card['id']} 已經存在。") from error
         self._audit("create_card", f"card:{created['id']}")
         return {"id": created["id"], "state": created["state"]}
 
