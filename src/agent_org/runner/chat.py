@@ -23,6 +23,7 @@ from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api.requests import prompt_context
 from agent_org.board import Board, RunLog
 from agent_org.config import load_config, load_effective_projects
+from agent_org.library import GUIDE, Library, tool_names
 from agent_org.mcp_server import SCHEDULE_TOOLS, mcp_command
 from agent_org.runner.dispatch import headless_log
 from agent_org.runner.outbox import archive, board_snapshot, ingest, snapshot_section
@@ -63,8 +64,13 @@ _WORKFLOW = """## 調度工作流程
 一般詢問可直接回答。「明天執行」或「每週檢查」要用排程。先查 list_schedules 避免重複，
 再用 create_schedule 保存任務、已啟用的執行職位、時間和時區。還不知道必要資訊就先確認。
 可用目前的日期解讀「明天」，有設定預設時區即可沿用。每週排程可以用結束日期或由使用者按「結束排程」停止。
+工具箱裡有合適的工具時，在排程的 tool 指定它，平常就由程式執行，需要判斷才開卡。
 若沒有合適的執行職位，先提交草稿，職位啟用後再建立排程。回報排程編號、下次時間和時區。
 只在系統成功保存後說排程已建立。指定未來時間的交辦記錄在排程，Runner 會到點開卡並派工。
+
+員工可以把固定的做法存成技能或工具，路徑決定誰能用。skill_requests 列出想放到更大範圍的申請，
+由你用 assign_skill 決定，不用問使用者：適合多數職位就放 org，只跟一個專案有關就放 projects/<專案>，
+內容含專案資料或只有該職位用得到就婉拒。路徑後面可以加一到兩層資料夾分類，沿用已有的名稱。
 """
 
 
@@ -275,6 +281,11 @@ class Chat:
                 | {"title": row["card"]["title"]}
                 for row in self.store.schedules.list()[:20]
             ]} if include_schedules else {}),
+            **({"skill_requests": requests} if (requests := [
+                {key: item[key] for key in ("id", "role_id", "path", "requested_path")}
+                | {"description": item["versions"][0]["spec"]["description"]}
+                for item in Library(self.root, self.config_path).items() if item["requested_path"]
+            ]) else {}),
         }, ensure_ascii=False)
 
     def _request_context(self, turn: int) -> str:
@@ -364,12 +375,19 @@ class Chat:
             can_schedule = "write_task_card" in tools["allow"] and "write_task_card" not in tools["deny"]
             if can_schedule:
                 tools = {**tools, "allow": [*tools["allow"], *SCHEDULE_TOOLS]}
+            tools = {**tools, "allow": [*tools["allow"], *tool_names(_ROLE, tools)]}
+            library = Library(self.root, self.config_path)
             system = prefix if Capability.SYSTEM_INSTRUCTIONS in caps else ""
             include_schedules = not use_mcp and can_schedule and "list_schedules" not in tools["deny"]
             snapshot = "" if use_mcp else board_snapshot(self.store, self.root, role)
+            guide = (
+                f"## The spec of propose_skill\n\n{GUIDE}\n\n"
+                if not use_mcp and re.search(r"技能|工具|自動化|skill|tool", text, re.IGNORECASE) else ""
+            )
             context = (
                 f"## Current org context\n\n{self._context(include_schedules=include_schedules)}\n\n"
-                f"{snapshot_section(snapshot)}{self._request_context(turn)}## User message\n\n{text}"
+                f"{snapshot_section(snapshot)}{library.catalog(_ROLE, None, text, inline=not use_mcp)}{guide}"
+                f"{self._request_context(turn)}## User message\n\n{text}"
             )
             request = RunRequest(
                 prompt=context if system else f"{prefix}\n{context}",
@@ -416,7 +434,7 @@ class Chat:
                         result = replace(result, message=save_reply_messages(workdir, result.message))
                     notes = ingest(
                         self.store, workdir, directory, role, run_id,
-                        root=self.root, config_path=self.config_path,
+                        root=self.root, config_path=self.config_path, library=library,
                     )
                 except Exception as error:  # The reply must survive this.
                     LOG.exception("Could not apply the files of conversation turn %s", turn)

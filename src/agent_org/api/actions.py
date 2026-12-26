@@ -28,6 +28,8 @@ from agent_org import api
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api import requests
+from agent_org.api.library import detail as library_detail
+from agent_org.api.library import listing as library_listing
 from agent_org.api.projects import (
     ProjectBusy,
     get_project_remote,
@@ -42,6 +44,7 @@ from agent_org.api.schedules import prepare_schedule
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, load_effective_projects, read_yaml
+from agent_org.library import Library
 from agent_org.roles_admin import (
     ROLE_ID,
     append_audit,
@@ -100,6 +103,13 @@ _ACTIONS = {
     "pause_schedule",
     "resume_schedule",
     "end_schedule",
+    "propose_skill",
+    "assign_skill",
+    "pause_skill",
+    "resume_skill",
+    "withdraw_skill",
+    "allow_skill",
+    "deny_skill",
     "chat_send",
     "chat_stop",
     "chat_new",
@@ -305,7 +315,44 @@ class Actions:
                 {"id": role["id"], "title": role["title"]} for role in api.roles(self.root)
                 if role["status"] == "active" and role["id"] != "orchestrator"
             ],
+            "tools": [
+                {"id": item["id"], "title": item["title"]} for item in self.library() if item["kind"] == "tool"
+            ],
         }
+
+    def library(self, id: str | None = None) -> Any:
+        if id is None:
+            return library_listing(self.store, self.root, self.config_path)
+        if (found := library_detail(self.store, self.root, self.config_path, id)) is None:
+            raise ActionError(404, "找不到這個技能或工具。")
+        return found
+
+    def _library_action(self, id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        library = Library(self.root, self.config_path)
+        detail: dict[str, object] = {}
+        try:
+            if action == "assign":
+                path = body.get("path")
+                library.decline_move(id) if path is None else library.move(id, path)
+                detail["path"] = path
+            elif action in ("pause", "resume"):
+                library.pause(id, "person" if action == "pause" else None)
+            elif action == "withdraw" and type(body.get("version")) is int:
+                library.withdraw(id, body["version"])
+                detail["version"] = body["version"]
+            elif action in ("allow", "deny") and isinstance(names := body.get("permissions"), list):
+                if not all(isinstance(name, str) for name in names):
+                    raise ActionError(400, "權限格式不正確。")
+                library.answer(id, names, action == "allow")
+                detail["permissions"] = names
+            else:
+                raise ActionError(404, "沒有這個操作。")
+        except KeyError as error:
+            raise ActionError(404, str(error.args[0])) from error
+        except ValueError as error:
+            raise ActionError(400, str(error)) from error
+        self._audit(f"{action}_skill", f"skill:{id}", **detail)
+        return {"ok": True, "id": id}
 
     def _schedule_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
         project = parts[1]
@@ -327,7 +374,9 @@ class Actions:
                 elif action == "resume":
                     current = self.store.schedules.get(project, id)
                     prepare_schedule(self.root, self.config_path, {
-                        key: current[key] for key in ("card", "timezone", "start_date", "time", "weekdays", "end_date")
+                        key: current[key] for key in (
+                            "card", "timezone", "start_date", "time", "weekdays", "end_date", "tool",
+                        ) if key in current
                     }, project=project)
                 result = self.store.schedules.change(project, id, action, template=template)
             else:
@@ -402,6 +451,10 @@ class Actions:
                     if (entry.get("who"), entry.get("action")) in {
                         ("orchestrator", "propose_role"), ("orchestrator", "add_project"),
                     }
+                    or (
+                        entry.get("action") in ("propose_skill", "assign_skill")
+                        and isinstance(entry.get("who"), str) and ROLE_ID.fullmatch(entry["who"])
+                    )
                     or entry.get("who") == WHO
                     or (isinstance(entry.get("who"), str) and _AGENT.fullmatch(entry["who"]))
                     else None,
@@ -480,6 +533,8 @@ class Actions:
                 return self._remove_project(parts[1], body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "remote":
                 return self.project_remote(parts[1], body)
+            if len(parts) == 3 and parts[0] == "library":
+                return self._library_action(parts[1], parts[2], body)
             if parts[0] == "chat" and self.chat is not None:
                 return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")

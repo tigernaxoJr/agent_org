@@ -53,6 +53,7 @@
 - `settings`：目前啟用的 `runtime_root`、並發上限（`max_concurrency`）。
 - `projects`：透過 UI、外部 agent API 或 orchestrator 登記的本機專案（讀取時與 `projects.yaml` 合併）。
 - `role_routing`：透過 UI 調整的職位路由與模型覆寫（讀取時疊加於 `roles/*/role.yaml` 之上，不改寫版控檔）。
+- `library`、`library_versions`、`library_grants`：員工自製的技能與工具、各版本內容，以及人對額外權限的決定（見 [roles.md](roles.md)）。
 
 位置規則：
 

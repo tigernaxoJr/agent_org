@@ -9,6 +9,7 @@ from agent_org.adapters.outbox import OUTBOX_DIRECTORY, read_outbox
 from agent_org.api.projects import register_project
 from agent_org.api.schedules import prepare_schedule
 from agent_org.board import Board, Card
+from agent_org.library import Library, tool_names
 from agent_org.roles_admin import append_audit, propose_role
 
 
@@ -71,6 +72,7 @@ def ingest(
     *,
     root: Path | None = None,
     config_path: Path | None = None,
+    library: Library | None = None,
 ) -> list[str]:
     """Apply the run's outbox and return one plain-text note per outcome worth reporting.
 
@@ -78,11 +80,14 @@ def ingest(
     instead, because its reply is already on the screen.
     """
     access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+    if library:
+        access |= set(tool_names(role["id"], role["tools"]))
     notes: list[str] = []
     cards: list[Card] = []
     projects: list[dict[str, Any]] = []
     roles: list[dict[str, Any]] = []
     schedules: list[dict[str, Any]] = []
+    skills: list[dict[str, Any]] = []
     submission = None
     for path, message in read_outbox(workdir, None if card_id else notes):
         if message["kind"] == "card" and "write_task_card" in access:
@@ -99,6 +104,11 @@ def ingest(
                 submission["blocked_reason"] = reason
             elif submission["outcome"] == "blocked":
                 raise ValueError("A blocked result needs a blocked_reason")
+        elif library and (
+            (message["kind"] == "skill" and "propose_skill" in access)
+            or (message["kind"] == "skill_path" and "assign_skill" in access)
+        ):
+            skills.append(message)
         elif message["kind"] == "project" and root and "register_project" in access:
             projects.append(message["project"])
         elif message["kind"] == "role" and root and "propose_role" in access:
@@ -116,6 +126,21 @@ def ingest(
             notes.append(f"檔案 {path.name} 沒有處理：這個職位不能使用 {message['kind']}。")
     archive(workdir, directory / "outbox")
     runtime = store.path.parent
+    for message in skills if library else ():
+        assert library is not None
+        try:
+            if message["kind"] == "skill":
+                saved = library.propose(message["spec"], who=role["id"], runtime_root=runtime)
+                notes.append(f"已儲存技能「{saved['id']}」第 {saved['version']} 版。")
+                if card_id and message["spec"].get("tool"):
+                    store.schedules.attach_tool(card_id, saved["id"])
+            else:
+                target = message.get("path")
+                library.move(message["id"], target) if target else library.decline_move(message["id"])
+                append_audit(runtime, role["id"], "assign_skill", f"skill:{message['id']}", path=target)
+                notes.append(f"已更新技能「{message['id']}」的路徑。")
+        except (KeyError, ValueError) as error:
+            notes.append(f"技能沒有儲存：{error.args[0]}")
     if root is not None:
         config = config_path or root / "runner" / "config.yaml"
         for body in projects:
@@ -129,7 +154,8 @@ def ingest(
         for spec in roles:
             outcome = propose_role(spec, root=root, runtime_root=runtime, who=role["id"])
             role_spec = spec.get("role") if isinstance(spec, dict) else None
-            name = role_spec.get("id") if isinstance(role_spec, dict) else None
+            role_spec = role_spec if isinstance(role_spec, dict) else {}
+            name = role_spec.get("id")
             if outcome.get("ok"):
                 notes.append(f"已建立職位草稿「{role_spec.get('title') or name}」，待核准。")
             else:

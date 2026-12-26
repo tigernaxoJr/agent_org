@@ -99,7 +99,7 @@ class Calendar:
 
 def schedule_template(body: dict[str, Any]) -> dict[str, Any]:
     """Normalize an editable schedule and leave runtime fields to the board."""
-    if body.keys() - {"timezone", "start_date", "time", "weekdays", "end_date", "card"}:
+    if body.keys() - {"timezone", "start_date", "time", "weekdays", "end_date", "card", "tool"}:
         raise ValueError("排程含有未知的欄位。")
     if not isinstance(card := body.get("card"), dict):
         raise TypeError("請填寫這個排程的任務內容。")
@@ -120,4 +120,12 @@ def schedule_template(body: dict[str, Any]) -> dict[str, Any]:
         item.strip() for item in card["acceptance"]
     ):
         raise ValueError("請填寫任務名稱、工作內容與至少一項驗收條件。")
-    return {**asdict(Calendar.parse(body)), "card": card}
+    template = {**asdict(Calendar.parse(body)), "card": card}
+    if (tool := body.get("tool")) is not None:
+        if (
+            not isinstance(tool, dict) or tool.keys() - {"id", "input"} or not isinstance(tool.get("id"), str)
+            or not isinstance(tool.get("input", {}), dict)
+        ):
+            raise ValueError("排程使用的工具格式不正確。")
+        template["tool"] = tool
+    return template

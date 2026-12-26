@@ -5,6 +5,7 @@ import { STATE_LABEL } from "../lib/format.js";
 import { publicText } from "../lib/public-text.js";
 import { keyValues, pageHead, section, tag } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
+import { toolResult } from "./tools.js";
 
 const DAYS = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 const STATUS = { active: ["已啟用", "ok"], paused: ["已暫停", "warn"], ended: ["已結束", "muted"] };
@@ -15,7 +16,7 @@ function field(label, input) {
   return h("label", { class: "field" }, h("span", { class: "field-label" }, label), input);
 }
 
-function formFor(project, roles, schedule, onClose, onSave) {
+function formFor(project, { roles, tools }, schedule, onClose, onSave) {
   const card = schedule?.card;
   const weekly = Boolean(schedule?.weekdays.length);
   const input = (name, value, attrs = {}) => h("input", { class: "form-input", name, value, ...attrs });
@@ -37,6 +38,11 @@ function formFor(project, roles, schedule, onClose, onSave) {
   end.hidden = !weekly;
   type.addEventListener("change", () => { weekdays.hidden = end.hidden = type.value !== "weekly"; });
 
+  const current = schedule?.tool?.id;
+  const tool = tools.length || current ? h("select", { class: "form-input", name: "tool" },
+    h("option", { value: "" }, "不使用，每次都交給 AI"),
+    tools.map((item) => h("option", { value: item.id, selected: item.id === current }, item.title)),
+    current && !tools.some((item) => item.id === current) ? h("option", { value: current, selected: true }, current) : null) : null;
   const errors = h("div");
   const submit = button(schedule ? "儲存變更" : "建立排程", { tone: "primary" });
   submit.type = "submit";
@@ -45,6 +51,7 @@ function formFor(project, roles, schedule, onClose, onSave) {
     field("執行職位", role),
     field("工作內容", area("description", card?.description, "這個職位需要做哪些事？")),
     field("驗收條件（每行一項）", area("acceptance", card?.acceptance.join("\n"), "要交付什麼、如何判斷做完？")),
+    tool ? field("先用工具執行（需要判斷時才交給 AI）", tool) : null,
     field("頻率", type),
     weekdays,
     h("div", { class: "schedule-datetime" },
@@ -80,6 +87,7 @@ function formFor(project, roles, schedule, onClose, onSave) {
       weekdays: selected,
     };
     if (selected.length && values.get("end_date")) body.end_date = values.get("end_date");
+    if (values.get("tool")) body.tool = values.get("tool") === current ? schedule.tool : { id: values.get("tool") };
     fields.disabled = true;
     errors.replaceChildren();
     try {
@@ -103,12 +111,12 @@ function timestamp(seconds, zone) {
   return new Intl.DateTimeFormat("zh-TW", options).format(new Date(seconds * 1000));
 }
 
-function scheduleRow(row, project, roles, keep, edit, onSave) {
+function scheduleRow(row, project, { tools }, keep, edit, onSave) {
   const [status, tone] = STATUS[row.status];
-  const role = roles.find((item) => item.id === row.card.role_id);
   const frequency = row.weekdays.length ? row.weekdays.map((day) => DAYS[day - 1]).join("、") : "單次";
   const next = row.next_at != null ? `${timestamp(row.next_at, row.timezone)}（${row.timezone}）` : "—";
   const latest = row.last_at != null ? `${timestamp(row.last_at, row.timezone)}${row.last_skipped ? "，上一輪未完成，已略過" : ""}` : "—";
+  const [resultText, resultTone] = row.last_tool_status ? toolResult(row.last_tool_status) : [];
   const lastCard = row.last_card_id ? h("a", { href: `#/history/${encodeURIComponent(row.last_card_id)}` },
     `${row.last_card_id} · ${STATE_LABEL[row.last_card_state] ?? row.last_card_state}`) : null;
   const control = (name, label, message, confirm) => keep(`${row.id}:${name}`, () => action({
@@ -121,9 +129,12 @@ function scheduleRow(row, project, roles, keep, edit, onSave) {
     keyValues([
       ["執行職位", roleName(row.card.role_id)],
       ["頻率", `${frequency} ${row.time}`],
+      ["先用工具", row.tool ? h("a", { class: "link", href: `#/tools/${encodeURIComponent(row.tool.id)}` },
+        tools.find((item) => item.id === row.tool.id)?.title ?? row.tool.id) : null],
       ["結束日期", row.end_date],
       ["下次執行", next],
       ["最近一次", latest],
+      ["工具結果", resultText ? [tag(resultText, resultTone), " ", publicText(row.last_tool_summary ?? "")] : null],
       ["最近任務", lastCard ?? "—"],
     ].filter(([, value]) => value != null)),
     row.problem ? h("p", { class: "form-hint" }, PROBLEMS[row.problem]) : null,
@@ -147,7 +158,7 @@ export default {
     const list = h("div", { class: "project-list" });
     const editor = h("div", { hidden: true });
     const add = button("新增排程", { tone: "primary", iconName: "plus", disabled: true, onclick: () => edit() });
-    let data = { schedules: [], roles: [] };
+    let data = { schedules: [], roles: [], tools: [] };
 
     function onSave(row) {
       data = { ...data, schedules: [row, ...data.schedules.filter((item) => item.id !== row.id)]
@@ -156,7 +167,7 @@ export default {
     }
     function edit(row) {
       editor.replaceChildren(section(row ? "修改排程" : "新增排程", null,
-        h("div", { class: "panel pad" }, formFor(project, data.roles, row, () => { editor.hidden = true; }, onSave))));
+        h("div", { class: "panel pad" }, formFor(project, data, row, () => { editor.hidden = true; }, onSave))));
       editor.hidden = false;
       editor.querySelector("input")?.focus();
     }
@@ -165,7 +176,7 @@ export default {
       swap(list,
         data.roles.length ? null : h("p", { class: "form-hint" }, "先在對話請執行長安排執行職位，並核准職位草稿。"),
         data.schedules.length
-          ? h("ul", null, data.schedules.map((row) => scheduleRow(row, project, data.roles, keep, edit, onSave)))
+          ? h("ul", null, data.schedules.map((row) => scheduleRow(row, project, data, keep, edit, onSave)))
           : empty("projects", "還沒有排程", "可在這裡新增，或請執行長從對話安排。"));
     }
     view.append(

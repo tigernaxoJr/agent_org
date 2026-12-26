@@ -45,9 +45,20 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 | 完整內容 | 其他 skill 的 `SKILL.md` 全文 | 對話中 | 職位呼叫 `get_skill(名稱)` 時 |
 | 附屬檔案 | skill 內的範例、參考資料、腳本 | 對話中 | `SKILL.md` 提到、真的要用時 |
 
-- `get_skill` 由看板 MCP 提供，不在該職位 `skills:` 清單內的一律拒絕。
+- `get_skill` 由看板 MCP 提供。不在該職位 `skills:` 清單，也不在工具箱可用範圍內的一律拒絕。
 - 取用了哪些 skill、哪個版本，記進 run log。
 - `SKILL.md` 採通用格式（開頭有 `name` 與 `description`），將來若改用 CLI 內建的 skill 功能也不必重寫。
+
+## 員工自製的技能與工具（工具箱）
+
+職位可以用 `propose_skill` 把重複的做法存下來。技能是文字說明。附上 `tool` 就是工具：一段只用 Python 標準函式庫的程式，由排程直接執行，不用 AI（見 [runner.md](runner.md#排程工具)）。內容、版本與權限決定存在 `settings.db`，不寫進 `role.yaml`。設計理由見[提案 15](../../proposal/15-org-toolbox/org-toolbox.md)。
+
+- **路徑決定誰能用**：`roles/<職位>`、`projects/<專案>` 或 `org`（全公司），後面可再加兩層資料夾。員工做的先放在自己的職位下，馬上可用。要擴大範圍時送出申請，由執行長用 `assign_skill` 決定。人也可以在網頁調整。
+- **權限**：工具只能要求讀取本專案的任務卡，以及固定的 https 網頁。負責職位原本就能做的，自動允許；超出的部分才問人。等待或被拒絕時，繼續用權限齊全的舊版本，沒有舊版本就由 AI 處理。
+- **測試**：工具至少附 3 個案例，其中一個的結果不是 `ok`。每個案例在沙盒跑兩次，輸出都要與預期完全相同才會儲存。
+- **版本**：每次更新都是新版本，舊版本不修改，可在網頁還原。只有負責的職位與執行長能更新。
+- **載入**：可用的項目以一行說明附在提示的變動部分。超過 12 項時，只列出與任務最相關的 8 項，其他用 `search_skills` 查詢。全文由 `get_skill` 取得。沒有 MCP 的 CLI 直接附上最相關的 3 份全文。
+- `get_skill`、`search_skills`、`propose_skill` 每個職位都有，不用寫進 `role.yaml`，可用 `deny` 關閉。`assign_skill` 只給執行長。
 
 ## role.yaml 最小欄位規格
 

@@ -5,7 +5,7 @@ import { roleName } from "./roles.js";
 
 const REQUEST = { human_action: "需要你動手", role_request: "職位申請待處理" };
 
-export function attentionItems({ board, roles, providers }) {
+export function attentionItems({ board, roles, providers, library }) {
   const items = [];
   // 請人處理的卡不會被派工，留在待領取也要列出；登入過期另有自己的一項。
   const requests = (board?.cards?.queued ?? []).filter((card) => REQUEST[card.kind] && !card.id?.startsWith("provider-login-"));
@@ -42,6 +42,18 @@ export function attentionItems({ board, roles, providers }) {
       detail: "核准後才會被派工",
       href: "#/roles",
       action: "前往核准",
+    });
+  }
+  for (const item of library ?? []) {
+    if (!item.asked.length) continue;
+    items.push({
+      key: `skill:${item.id}`,
+      page: "tools",
+      tone: "warn",
+      title: `工具「${item.title}」要求額外權限`,
+      detail: "決定前，工作仍由 AI 照原本的方式做",
+      href: "#/tools",
+      action: "查看",
     });
   }
   const exhausted = new Map();

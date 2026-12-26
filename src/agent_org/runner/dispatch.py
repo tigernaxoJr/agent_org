@@ -40,6 +40,7 @@ from agent_org.config import (
     projects_file,
 )
 from agent_org.index import KnowledgeIndex
+from agent_org.library import GUIDE, Library, tool_names
 from agent_org.mcp_server import mcp_command
 from agent_org.runner.merge import (
     MergeBlocked,
@@ -59,6 +60,7 @@ from agent_org.runner.providers import (
     reads_web_pages,
 )
 from agent_org.runner.sessions import execute_session
+from agent_org.runner.tools import run_pending
 from agent_org.runner.verification import (
     REVIEW_INSTRUCTIONS,
     check_commands,
@@ -241,6 +243,8 @@ class Runner:
         # their own (private) project paths outside the org repo.
         self.projects_path = projects_path or projects_file(self.root, self.config_path)
         self._settings = SettingsStore.for_config(self.config_path)
+        self.library = Library(self.root, self.config_path)
+        self._tools: Thread | None = None
         self.projects: dict[str, Project] = load_effective_projects(
             self.root, self.config_path, projects_path=self.projects_path,
         )
@@ -533,6 +537,7 @@ class Runner:
         self._reclaim(starting=True)
         self._maintenance()
         self._attempt("Could not release scheduled tasks", self._release_schedules)
+        self._attempt("Could not run scheduled tools", self._run_tools)
         with ThreadPoolExecutor(max_workers=self.limits.max_concurrency) as pool:
             for _ in pool.map(
                 self._process_safely,
@@ -565,6 +570,18 @@ class Runner:
             roles = {role["id"] for role in api.roles(self.root) if role["status"] == "active"}
             self.store.schedules.release_due(now, self.projects, roles)
 
+    def _run_tools(self) -> None:
+        run_pending(self.store, self.root, self.config_path)
+
+    def _start_tools(self) -> None:
+        """Tools may wait for a website, so they must not hold up dispatch."""
+        if (self._tools is None or not self._tools.is_alive()) and self.store.schedules.pending_tools():
+            self._tools = Thread(
+                target=lambda: self._attempt("Could not finish scheduled tools", self._run_tools),
+                name="org-tools", daemon=True,
+            )
+            self._tools.start()
+
     def run(self, shutdown: Event | None = None) -> None:
         """Observe commits with data_version, with a periodic lease/retry sweep."""
         active: dict[str, Future[bool]] = {}
@@ -596,6 +613,7 @@ class Runner:
                         reloaded = self._reload_concurrency()
                         projects_changed = self._reload_projects()
                         self._attempt("Could not release scheduled tasks", self._release_schedules)
+                        self._attempt("Could not run scheduled tools", self._start_tools)
                         if reloaded:
                             pool.shutdown(wait=False)
                             pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)
@@ -640,6 +658,8 @@ class Runner:
             stopping.set()
             pool.shutdown()
             wait(active.values())
+            if self._tools:
+                self._tools.join(5)  # A run that is cut short starts again next time.
 
     def _pause(self) -> None:
         """Wait for a run to end, or look for changes from other processes again."""
@@ -944,7 +964,14 @@ class Runner:
                     target_context,
                     human_note=human_note,
                     read_only=route.read_only,
-                    board=snapshot_section(snapshot) + (
+                    board=snapshot_section(snapshot)
+                    + self.library.catalog(
+                        role["id"], card["project"], f"{card['title']} {card['description']}", inline=not use_mcp,
+                    )
+                    + (
+                        f"## The spec of propose_skill\n\n{GUIDE}\n\n"
+                        if not use_mcp and "propose_skill" in card["description"] else ""
+                    ) + (
                         _SEARCH_ONLY if "web" in role["tools"]["allow"]
                         and "web" not in role["tools"]["deny"]
                         and not reads_web_pages(route.adapter) else ""
@@ -997,7 +1024,10 @@ class Runner:
                     saved,
                     max_idle=settings["max_idle_seconds"],
                     rotate_after=settings["rotate_after_compactions"],
-                    tools=role["tools"],
+                    tools={
+                        **role["tools"],
+                        "allow": [*role["tools"]["allow"], *tool_names(role["id"], role["tools"])],
+                    },
                     directory=directory,
                     parent=parent,
                 )
@@ -1022,7 +1052,9 @@ class Runner:
                         result = replace(
                             result, message=save_reply_messages(worktree.path, result.message),
                         )
-                    ingest(self.store, worktree.path, directory, role, run_id, card_id)
+                    ingest(
+                        self.store, worktree.path, directory, role, run_id, card_id, library=self.library,
+                    )
                 except (OSError, ValueError, ValidationError) as error:
                     result = replace(
                         result,

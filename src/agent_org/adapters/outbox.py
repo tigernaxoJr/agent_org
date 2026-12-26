@@ -37,6 +37,8 @@ _KINDS = """Use only the kinds whose tool your role allows:
   Omit weekdays for one execution. For weekly execution set "weekdays":[1,3,5] (Monday=1),
   and optionally "end_date":"YYYY-MM-DD". The card must name a registered project and
   an active execution role. The runner reports the resulting schedule and next time.
+- propose_skill: {"kind":"skill","spec":{...}}. Only when the prompt explains the spec.
+- assign_skill: {"kind":"skill_path","id":"...","path":"org"}. Leave out path to decline.
 The runner applies them after your reply, in the order projects, roles, schedules, cards,
 results, so a card may target a project registered in the same reply. The
 runner reports each outcome to the user.
@@ -103,6 +105,20 @@ _SCHEMAS = {
         "properties": {
             "kind": {"const": "schedule"},
             "schedule": {"type": "object"},
+        },
+    },
+    "skill": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "spec"],
+        "properties": {"kind": {"const": "skill"}, "spec": {"type": "object"}},
+    },
+    "skill_path": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "id"],
+        "properties": {
+            "kind": {"const": "skill_path"}, "id": {"type": "string"}, "path": {"type": "string"},
         },
     },
 }

@@ -258,7 +258,7 @@ def role_revision(definition: str, soul: str) -> str:
     return sha256(f"{definition}\0{soul}".encode()).hexdigest()
 
 
-def role_document(root: Path, role_id: str) -> dict[str, Any] | None:
+def role_document(root: Path, role_id: str, *, config_path: Path | None = None) -> dict[str, Any] | None:
     """What a role is told and may do, for the person who edits or approves it."""
     entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
     if entry is None:
@@ -279,6 +279,13 @@ def role_document(root: Path, role_id: str) -> dict[str, Any] | None:
         ]
     except (OSError, TypeError, ValueError, YAMLError):
         skills = None
+    if skills is not None:
+        from agent_org.library import Library  # It reads the roles through this module.
+
+        skills += [
+            {"name": item["id"], "description": item["current"]["spec"]["description"], "preload": False, "library": True}
+            for item in Library(root, config_path).visible(role_id, None)
+        ]
     return {
         "id": role_id, "title": role["title"], "version": role["version"], "status": entry["status"],
         "soul": soul, "tools": role["tools"], "skills": skills,

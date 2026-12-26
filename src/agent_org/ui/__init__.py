@@ -346,6 +346,16 @@ def server(
                 except ActionError as error:
                     self._json(error.status, {"error": str(error)})
                 return
+            library = re.fullmatch(r"/api/library(?:/([^/]+))?", url.path)
+            if library:
+                try:
+                    self._json(200, actions.library(unquote(library[1]) if library[1] else None))
+                except ActionError as error:
+                    self._json(error.status, {"error": str(error)})
+                except Exception:
+                    LOG.exception("Request failed: GET %s", url.path)
+                    self._json(500, {"error": "internal error"})
+                return
             if url.path == "/api/login/status":
                 session_id = parse_qs(url.query, max_num_fields=4).get("id", [""])[0]
                 status_data = actions.login_status(session_id) if session_id else None

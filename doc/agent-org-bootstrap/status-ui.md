@@ -47,11 +47,12 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 單件工作 | 原始需求、所在階段、各任務的成果（摘要、驗收標準、檢查、變更的檔案、是否已套用到專案）與這件工作的對話。驗收時可接受成果，或寫下要改的地方交給執行長；修改開出的任務仍屬於同一件工作 |
 | 對話 | 與 orchestrator 對話（回覆以 Markdown 顯示，只產生固定幾種元素，連結限 http 與 https）、開新 session、停止目前這輪、查看建立的卡片。每則回覆顯示 CLI、模型、effort 與 profile，服務選單旁顯示下一輪的路由設定；有職位草稿時在輸入框上方列出並可直接核准。外部 agent 送的訊息標示其名稱；沒送出的草稿留在該分頁，重新整理後還在 |
 | 設定 → 專案管理 | 建立、匯入或移除專案，也可設定個別專案的遠端伺服器。建立或匯入時，可在進階設定自訂檢查指令及是否在驗收通過後自動套用成果。自動套用只會更新本機專案。 |
-| 專案管理 → 排程 | 在專案內新增、修改、暫停、繼續及結束排程。顯示下次執行、最近一次是否略過與最近卡片。執行長也可在對話中建立排程。 |
+| 專案管理 → 排程 | 在專案內新增、修改、暫停、繼續及結束排程。可指定先執行的工具。顯示下次執行、最近一次是否略過、工具結果與最近卡片。執行長也可在對話中建立排程。 |
 | 看板 | 一句話的進度摘要、「需要你處理」清單，以及五個等寬的狀態欄；卡片同一版型、同一高度，列出編號、專案、標題、職位、一行現況（執行中為 provider/模型）與已執行時間，完整資訊在提示與任務頁；可依專案篩選卡片，從欄位跳到任務清單時會帶入該專案；頁首顯示派工狀態與獨立審查開關，暫停時可直接恢復 |
 | 任務清單 | 每張卡的時間軸與「未審查」標示；索引可搜尋、依專案、狀態或未審查篩選，條件保存在網址 |
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
 | 職位 | registry、版本、偏好 CLI 的模型與 effort。草稿與啟用職位可調整允許的 CLI、偏好與備援 CLI、預設等級，以及各 CLI 的模型與 effort，並可閱讀與修改工作說明（`soul.md`）和職稱。工具權限與技能只列出，不能修改 |
+| 工具箱 | 依路徑列出員工自製的技能與工具，以及唯讀的內建技能。顯示用途、執行次數、失敗次數與估計省下的 token。單項頁有說明、程式、權限、版本與最近執行，可以暫停、還原上一版、改路徑。要求額外權限的工具列在最上方，可允許或拒絕 |
 | 用量 | token 用量與快取命中率 |
 | 設定 → 任務執行 | 派工開關、並發上限與獨立審查開關。設定的每個分頁只處理一件事，職位、帳號與額度、用量與專案也是其中的分頁 |
 | 設定 → 外部工具 | 建立與撤銷外部 agent 的存取權杖 |
@@ -101,9 +102,12 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/projects/{id}/remote` | 回傳 `{configured,url}`。含憑證的既有網址以 `null` 表示。 |
 | `POST /api/projects/{id}/remote` | 接受 `{url}`，設定專案的主要遠端伺服器並回傳 `{configured,url}`。此操作只儲存連線資訊。 |
 | `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案，並保留本機專案資料夾。若有進行中的任務、未結束的排程，或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
-| `GET /api/projects/{id}/schedules` | 回傳 `{schedules,roles}`，包含本專案的排程與可接任務的職位。 |
-| `POST /api/projects/{id}/schedules` | 建立排程，接受 `{card,timezone,start_date,time,weekdays?,end_date?}`。日期用 `YYYY-MM-DD`，時間用指定時區的 `HH:MM`。星期一是 1，星期日是 7。空星期清單表示單次。 |
+| `GET /api/projects/{id}/schedules` | 回傳 `{schedules,roles,tools}`，包含本專案的排程、可接任務的職位與可用的工具。 |
+| `POST /api/projects/{id}/schedules` | 建立排程，接受 `{card,timezone,start_date,time,weekdays?,end_date?,tool?}`。`tool` 為 `{id,input?}`。日期用 `YYYY-MM-DD`，時間用指定時區的 `HH:MM`。星期一是 1，星期日是 7。空星期清單表示單次。 |
 | `POST /api/projects/{id}/schedules/{schedule}/{action}` | `edit` 使用與建立相同的資料。另有 `pause`、`resume`、`end`。修改與繼續會依未來時間計算下次觸發。 |
+| `GET /api/library` | 工具箱的所有項目。每筆有 `id`、`title`、`description`、`kind`、`path`、`requested_path`、`role_id`、`version`、`newest`、`paused`、`permissions`、`asked`、`denied`、`usage`、`schedules`。`asked` 是等人決定的權限。內建技能標 `built_in:true`。 |
+| `GET /api/library/{id}` | 同上，另有 `text`、`code`、`cases`、`versions`、`runs`。找不到回傳 404。 |
+| `POST /api/library/{id}/{action}` | `assign` 接受 `{path}`，`path` 為 `null` 表示不同意擴大範圍。`allow` 與 `deny` 接受 `{permissions}`。`withdraw` 接受 `{version}`，停用該版並回到前一版。另有 `pause`、`resume`。 |
 | `GET /api/chat?after=N&limit=M` | `{busy,provider,earlier,messages}`。`limit` 只取最近 M 輪，`earlier` 表示還有更早的訊息沒有回傳。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，屬於某件工作時另有 `request`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。停止或失敗的那一輪保留已顯示的文字，回覆標 `partial:true`；失敗原因在使用者訊息的 `error`。由外部 agent 送出的訊息另含 `author`。未指定 `after` 時從頭回傳。 |
 | `POST /api/chat` | 接受 `{text,provider?,request?}`，`request` 是這則訊息要修改的工作 ID，執行長會收到該工作的摘要。回傳 202 與 `{turn}`；已有一輪進行時回傳 409。省略 provider 時用職位路由。 |
 | `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。閒置約 5 秒送一行 SSE 註解，用來發現已關閉的連線。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |

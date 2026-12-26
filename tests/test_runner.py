@@ -1242,6 +1242,8 @@ def test_stdio_open_dispatch_accept_and_cleanup(org_repo, card):
                 "get_capacity",
                 "create_schedule",
                 "list_schedules",
+                "propose_skill",
+                "assign_skill",
             }
             assert not (
                 await session.call_tool("write_task_card", {"card": card})
@@ -1287,6 +1289,7 @@ def test_submit_is_self_assessment_and_skills_are_logged(org_repo, card):
                 "get_card",
                 "submit_result",
                 "get_skill",
+                "propose_skill",
             }
             assert (
                 await session.call_tool("get_skill", {"name": "../unlisted"})

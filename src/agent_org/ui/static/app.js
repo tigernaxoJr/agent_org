@@ -15,11 +15,12 @@ import home from "./pages/home.js";
 import roles from "./pages/roles.js";
 import schedules from "./pages/schedules.js";
 import settings from "./pages/settings.js";
+import tools from "./pages/tools.js";
 import usage from "./pages/usage.js";
 import work from "./pages/work.js";
 
 const POLL_MS = 5000;
-const PAGES = { home, work, chat, board, history, accounts, roles, schedules, usage, settings };
+const PAGES = { home, work, chat, board, history, accounts, roles, schedules, tools, usage, settings };
 
 const view = document.getElementById("view");
 const offline = document.getElementById("offline");
@@ -75,8 +76,8 @@ function setOffline(message) {
 }
 
 async function refreshShell() {
-  const [boardData, rolesData, providersData, requestsData] = await Promise.all(["/board", "/roles", "/providers", "/requests"].map((path) => get(path).catch(() => null)));
-  shell.update({ board: boardData, roles: rolesData, providers: providersData, requests: requestsData });
+  const [boardData, rolesData, providersData, requestsData, libraryData] = await Promise.all(["/board", "/roles", "/providers", "/requests", "/library"].map((path) => get(path).catch(() => null)));
+  shell.update({ board: boardData, roles: rolesData, providers: providersData, requests: requestsData, library: libraryData });
 }
 
 async function refresh() {

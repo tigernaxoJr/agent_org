@@ -213,3 +213,22 @@ CREATE TABLE IF NOT EXISTS schedule_occurrences (
     card_id TEXT REFERENCES cards(id),
     PRIMARY KEY (schedule_id, scheduled_at)
 );
+
+-- Each time a schedule runs a tool instead of opening a card at once.
+CREATE TABLE IF NOT EXISTS tool_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_id TEXT NOT NULL,
+    version INTEGER,
+    schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+    scheduled_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'ok', 'needs_ai', 'needs_person', 'failed', 'unavailable')),
+    summary TEXT,
+    output TEXT,
+    seconds REAL,
+    finished_at REAL,
+    card_id TEXT REFERENCES cards(id),
+    UNIQUE (schedule_id, scheduled_at)
+);
+CREATE INDEX IF NOT EXISTS tool_runs_by_tool ON tool_runs(tool_id, id);
+CREATE INDEX IF NOT EXISTS tool_runs_pending ON tool_runs(id) WHERE status = 'pending';

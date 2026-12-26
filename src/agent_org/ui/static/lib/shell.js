@@ -19,17 +19,17 @@ const SETTINGS_PAGES = ["projects", "agents", "data", "audit"];
 const SECTIONS = {
   work: [["work", "依工作", "work"], ["board", "看板", "board"], ["history", "依任務", "history"]],
   settings: [
-    ["settings", "任務執行", "settings"], ["settings/projects", "專案", "projects"], ["roles", "職位", "roles"],
+    ["settings", "任務執行", "settings"], ["settings/projects", "專案", "projects"], ["roles", "職位", "roles"], ["tools", "工具箱", "flask"],
     ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], ["settings/agents", "外部工具", "key"],
     ["settings/data", "資料", "inbox"], ["settings/audit", "操作紀錄", "history"],
   ],
 };
 export const PAGE_LIST = [
   ...NAV, ["board", "看板", "board"], ["history", "任務清單", "history"],
-  ["roles", "職位", "roles"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], MANAGE,
+  ["roles", "職位", "roles"], ["tools", "工具箱", "flask"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], MANAGE,
 ];
 const sectionOf = (name) => (["work", "board", "history"].includes(name) ? "work"
-  : ["settings", "roles", "accounts", "usage", "schedules"].includes(name) ? "settings" : name);
+  : ["settings", "roles", "tools", "accounts", "usage", "schedules"].includes(name) ? "settings" : name);
 const CREW_LIMIT = 8;
 
 const THEMES = [
@@ -161,7 +161,7 @@ export function createShell({ openPalette }) {
   topJump.append(icon("search", 19));
   topJump.addEventListener("click", openPalette);
 
-  let data = { board: null, roles: null, providers: null, requests: null };
+  let data = { board: null, roles: null, providers: null, requests: null, library: null };
   let route = null;
   let navKey;
   let crewKey;

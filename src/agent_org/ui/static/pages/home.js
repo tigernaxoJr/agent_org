@@ -44,15 +44,16 @@ function needsItem(request) {
 export default {
   title: () => "工作台",
   async load() {
-    const [requests, guide, board, roles, providers] = await Promise.all([
+    const [requests, guide, board, roles, providers, library] = await Promise.all([
       get("/requests"), get("/onboarding").catch(() => null), get("/board").catch(() => null), get("/roles").catch(() => null), get("/providers").catch(() => null),
+      get("/library").catch(() => null),
     ]);
     return {
       requests: requests.requests,
       setup: guide?.steps.some((step) => !step.done && step.id !== "chat") ?? false,
       stopped: Boolean(board?.stopped),
       // 任務本身的問題已經列在工作裡，這裡只補帳號與職位。
-      issues: attentionItems({ board: null, roles, providers }),
+      issues: attentionItems({ board: null, roles, providers, library }),
     };
   },
   mount(view) {

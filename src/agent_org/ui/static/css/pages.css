@@ -145,6 +145,7 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 .project-commands summary:hover { color: var(--text); }
 .project-commands > div { display: grid; gap: 14px; padding: 10px 0 4px 20px; }
 .project-toggle { display: flex; align-items: center; gap: 9px; width: fit-content; cursor: pointer; }
+.schedules-layout li > .form-actions { gap: 8px; }
 .schedules-layout .kv { margin-block: 12px; }
 .schedule-datetime { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .schedule-days { min-width: 0; padding: 0; margin: 0; border: 0; }
@@ -407,3 +408,17 @@ body[data-page="settings"] #view { max-width: 1120px; }
 }
 .login-input-row { display: flex; gap: 8px; align-items: center; }
 .login-input-row .form-input { flex: 1; min-width: 0; }
+
+/* ---------- 工具箱 ---------- */
+
+.tool-list, .permission-list, .tool-versions { margin: 0; padding: 0; list-style: none; }
+.tool-list li + li { border-top: 1px solid var(--border); }
+.tool-page > .page-head h1:not(:has(*)) { position: static; width: auto; height: auto; clip-path: none; white-space: normal; }
+.tool-use { font-size: 12.5px; color: var(--text-3); }
+.permission-list li { overflow-wrap: anywhere; }
+.tool-path { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; }
+.tool-path > div { grid-column: 1 / -1; }
+.tool-path > div:empty { display: none; }
+.tool-code { margin: 0; padding: 14px 18px; overflow: auto; max-height: 480px; border-top: 1px solid var(--border); font: 12.5px/1.6 var(--mono); }
+.tool-versions li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; padding: 6px 0; font-size: 13.5px; }
+@media (max-width: 720px) { .tool-path { grid-template-columns: minmax(0, 1fr); } }

@@ -55,7 +55,7 @@ function abilities({ tools, skills }) {
     h("section", { class: "role-tools" }, h("h3", null, "技能"),
       !skills ? h("p", { class: "field-hint" }, "目前讀不到這個職位的技能。")
         : skills.length ? h("ul", { class: "role-skills" }, skills.map((skill) => h("li", null,
-          h("strong", null, skill.name), skill.preload ? tag("每次載入") : null, h("p", null, skill.description))))
+          skill.library ? h("a", { class: "link", href: `#/tools/${encodeURIComponent(skill.name)}` }, skill.name) : h("strong", null, skill.name), skill.preload ? tag("每次載入") : null, h("p", null, skill.description))))
           : h("p", { class: "field-hint" }, "沒有另外指定技能")),
   ];
 }

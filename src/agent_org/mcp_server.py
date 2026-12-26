@@ -16,6 +16,14 @@ from agent_org.api.projects import register_project as save_project
 from agent_org.api.schedules import prepare_schedule
 from agent_org.board import Board, Card, State
 from agent_org.index import Filters, Kind, KnowledgeIndex
+from agent_org.library import (
+    CATALOG_LIMIT,
+    GUIDE,
+    GUIDE_NAME,
+    Library,
+    describe,
+    tool_names,
+)
 from agent_org.mcp_stdio import Schema, ToolServer
 from agent_org.roles_admin import append_audit
 from agent_org.roles_admin import propose_role as save_role_proposal
@@ -121,6 +129,7 @@ def create_server(
         Omit weekdays for a one-time task. For a weekly task use ISO weekdays,
         Monday=1 through Sunday=7. start_date and optional end_date are YYYY-MM-DD.
         time is local HH:MM in the IANA timezone. Report the returned next_local.
+        tool is optional: an org tool that runs first and opens the card only when needed.
         """
         template = prepare_schedule(root, config_path or root / "runner/config.yaml", schedule)
         created = store.schedules.create(template, run_id=run_id)
@@ -271,17 +280,53 @@ def create_server(
 
     def get_skill(name: str) -> str:
         """Load a skill by its catalog name, and record the version used."""
-        skill = skills.get(name)
+        if name == GUIDE_NAME:
+            return GUIDE
+        skill = skills.get(name) or library.skill(role_id, project, name)
         if skill is None:
             raise PermissionError(f"Skill is outside the role's allow list: {name}")
         store.record_skill(role_id, run_id, skill.log_entry(), card_id=card_id)
         return skill.text
+
+    def search_skills(query: str) -> str:
+        """Find skills and tools made in this org that fit a task. Returns one line for each."""
+        found = library.search(role_id, project, query)
+        return "\n".join(describe(item) for item in found) or "(no match)"
+
+    def propose_skill(spec: dict[str, Any]) -> dict[str, Any]:
+        """Save steps that repeat as a skill, or as a tool that a schedule runs without AI.
+        First call get_skill("making-skills") for the format.
+        """
+        try:
+            saved = library.propose(spec, who=role_id, runtime_root=store.path.parent)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        if card_id is not None and spec.get("tool"):
+            saved["schedule"] = store.schedules.attach_tool(card_id, saved["id"])
+        return saved
+
+    def assign_skill(id: str, path: str | None = None) -> dict[str, Any]:
+        """Decide who may use a skill or tool: org, projects/<project> or roles/<role>, plus up
+        to two folders. Leave out path to decline a request for a wider path.
+        """
+        try:
+            library.move(id, path) if path else library.decline_move(id)
+        except (KeyError, ValueError) as error:
+            return {"ok": False, "error": str(error.args[0])}
+        append_audit(store.path.parent, role_id, "assign_skill", f"skill:{id}", path=path)
+        return {"ok": True, "id": id, "path": path}
 
     def get_capacity() -> str:
         """Read a one-line summary of recorded provider capacity."""
         return api.capacity_summary(store.path.parent, root=root)
 
     skills = load_skills(root, role) if "get_skill" in allowed else {}
+    library = Library(root, config_path)
+    offered_library = set(tool_names(role_id, role["tools"]))
+    visible = library.visible(role_id, project)
+    if len(visible) <= CATALOG_LIMIT:
+        offered_library.discard("search_skills")  # The prompt already lists all of them.
+    allowed |= offered_library
     card_schema, lesson_schema = tool_schemas()
     offered: tuple[tuple[Callable[..., object], dict[str, Schema], tuple[str, ...]], ...] = (
         (write_task_card, {"card": card_schema}, ("card",)),
@@ -302,6 +347,9 @@ def create_server(
             ("outcome", "summary"),
         ),
         (get_skill, {"name": _TEXT}, ("name",)),
+        (search_skills, {"query": _TEXT}, ("query",)),
+        (propose_skill, {"spec": {"type": "object"}}, ("spec",)),
+        (assign_skill, {"id": _TEXT, "path": _TEXT}, ("id",)),
         (get_capacity, {}, ()),
         (
             propose_role,
@@ -337,6 +385,10 @@ def create_server(
                     "card": scheduled_card, "timezone": _TEXT, "time": _TEXT, "start_date": _TEXT,
                     "end_date": _TEXT,
                     "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7}},
+                    "tool": {
+                        "type": "object", "additionalProperties": False, "required": ["id"],
+                        "properties": {"id": _TEXT, "input": {"type": "object"}},
+                    },
                 },
                 "required": ["card", "timezone", "time", "start_date"],
             }}, ("schedule",))

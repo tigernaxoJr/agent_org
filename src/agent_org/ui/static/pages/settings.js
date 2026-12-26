@@ -7,7 +7,7 @@ import { clock, full } from "../lib/format.js";
 import { pageHead } from "../lib/ui.js";
 import projects from "./projects.js";
 import { agentAccess } from "./settings-agents.js";
-import { roleName } from "../lib/roles.js";
+import { roleName, roleNames } from "../lib/roles.js";
 
 const ACTION_LABEL = {
   approve_role: "核准職位",
@@ -22,6 +22,13 @@ const ACTION_LABEL = {
   remove_project: "刪除專案",
   set_project_remote: "設定遠端伺服器",
   propose_role: "提出職位草稿",
+  propose_skill: "儲存技能或工具",
+  assign_skill: "調整技能路徑",
+  pause_skill: "暫停技能或工具",
+  resume_skill: "恢復技能或工具",
+  withdraw_skill: "還原技能版本",
+  allow_skill: "允許工具權限",
+  deny_skill: "拒絕工具權限",
   accept_request: "接受成果",
   chat_send: "送出訊息",
   chat_stop: "停止回覆",
@@ -42,6 +49,7 @@ function targetLink(target) {
   if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
   if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, "工作");
   if (kind === "role") return h("a", { class: "link", href: `#/roles/${encodeURIComponent(id)}` }, roleName(id));
+  if (kind === "skill") return h("a", { class: "mono link", href: `#/tools/${encodeURIComponent(id)}` }, id);
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");
@@ -52,7 +60,7 @@ const WHO_LABEL = { "human-ui": "你", "human-cli": "你（命令列）", orches
 
 function auditWho(who) {
   if (who?.startsWith("agent:")) return h("span", { class: "mono" }, who.slice(6));
-  return WHO_LABEL[who] ?? "—";
+  return WHO_LABEL[who] ?? (roleNames().some(([id]) => id === who) ? roleName(who) : "—");
 }
 
 function auditDetail(row) {

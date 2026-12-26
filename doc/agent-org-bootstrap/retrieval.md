@@ -55,6 +55,8 @@
 
 `filters` 可用 `project`、`role_id`、`paths`、`labels`、`outcome`、`since`。職位能用哪些工具由 `role.yaml` 的 `tools.allow` 控制。
 
+工具箱的技能與工具也用同一套全文檢索（trigram），比對名稱、說明與路徑。項目少，因此每次查詢時在記憶體建索引，不使用向量（見 [roles.md](roles.md)）。
+
 ## 使用流程
 
 1. **orchestrator 開卡時**：用 `search_history`、`search_lessons` 查詢，把結果寫進卡片的 `context.related_cards` 與 `context.lessons`。
