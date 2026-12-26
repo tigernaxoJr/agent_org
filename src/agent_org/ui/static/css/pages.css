@@ -87,13 +87,27 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 .row-action { text-align: right; }
 .row-action .btn { height: 30px; padding: 0 12px; }
 
-.routing-dialog { width: min(640px, calc(100vw - 32px)); max-height: min(820px, 92dvh); padding: 0; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-lift); }
+.routing-dialog { width: min(680px, calc(100vw - 32px)); height: min(820px, 92dvh); max-height: none; padding: 0; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-lift); }
 .routing-dialog[open] { display: flex; animation: rise 160ms var(--ease); }
 .routing-dialog form { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .routing-dialog header { display: flex; align-items: center; gap: 12px; padding: 20px 24px 14px; }
 .routing-dialog h2 { font-size: 17px; }
 .routing-dialog h3 { font-size: 14px; }
-.routing-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 20px; }
+.routing-body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 24px 20px; }
+.role-tabs { padding: 0 24px 14px; border-bottom: 1px solid var(--border); }
+.role-panel { display: flex; flex-direction: column; gap: 14px; }
+.role-panel[hidden] { display: none; }
+.soul-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: -10px; }
+.soul-view { padding: 16px 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); font-size: 14px; line-height: 1.75; }
+.soul-input { height: min(420px, 48dvh); padding: 12px 14px; resize: vertical; font: 13.5px/1.75 var(--mono); }
+.role-tools ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 14px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13.5px; }
+.role-tools li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.role-tools.tone-ok .icon { color: var(--ok-ink); }
+.role-tools.tone-bad .icon { color: var(--bad-ink); }
+.role-tools .role-skills { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.role-skills li { flex-wrap: wrap; }
+.role-skills p { flex-basis: 100%; font-size: 13px; color: var(--text-2); }
+.routing-dialog footer p { margin-right: auto; align-self: center; font-size: 13px; color: var(--text-2); }
 .routing-body .act-error { width: 100%; margin-top: 14px; }
 .routing-dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 24px; border-top: 1px solid var(--border); }
 .routing-options { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0; padding: 0; border: 0; }

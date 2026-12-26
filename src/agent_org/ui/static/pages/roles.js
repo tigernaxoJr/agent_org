@@ -2,9 +2,10 @@
 
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
-import { empty, h, swap } from "../lib/dom.js";
+import { empty, h, icon, swap } from "../lib/dom.js";
 import { label, STATES, TIER_LABEL } from "../lib/format.js";
-import { mono, monogram, pageHead, section } from "../lib/ui.js";
+import { renderMarkdown } from "../lib/markdown.js";
+import { mono, monogram, pageHead, section, skeleton, tag } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
 const CLI = ["codex", "claude", "agy"];
@@ -19,11 +20,105 @@ function field(title, input) {
   return h("label", { class: "field" }, h("span", { class: "field-label" }, title), input);
 }
 
-function routingEditor() {
-  const dialog = h("dialog", { class: "routing-dialog", "aria-label": "調整職位路由" });
+const TOOL_LABEL = {
+  read_repo: "讀取專案",
+  write_repo: "修改專案",
+  run_tests: "執行測試",
+  web: "查詢網路",
+  write_task_card: "建立任務",
+  get_card: "查看任務",
+  list_cards: "查看看板",
+  submit_result: "提交成果",
+  get_skill: "使用技能",
+  get_capacity: "查看額度",
+  search_history: "搜尋過去的任務",
+  search_lessons: "搜尋過去的檢討",
+  propose_role: "提出新職位",
+  register_project: "登記專案",
+  create_schedule: "安排排程",
+  destructive_shell: "執行破壞性指令",
+  write_roles: "修改職位設定",
+};
+
+function toolList(title, names, iconName, tone) {
+  return h("section", { class: `role-tools tone-${tone}` }, h("h3", null, title),
+    names.length
+      ? h("ul", null, names.map((name) => h("li", { "data-tip": name }, icon(iconName, 15), TOOL_LABEL[name] ?? name)))
+      : h("p", { class: "field-hint" }, "沒有列出項目"));
+}
+
+function abilities({ tools, skills }) {
+  return [
+    h("p", { class: "field-hint" }, "這裡只能查看。權限改錯可能讓 AI 做出不該做的事，需要調整時請修改伺服器上的職位檔案。"),
+    toolList("可以做", tools.allow, "check", "ok"),
+    toolList("不能做", tools.deny, "close", "bad"),
+    h("section", { class: "role-tools" }, h("h3", null, "技能"),
+      !skills ? h("p", { class: "field-hint" }, "目前讀不到這個職位的技能。")
+        : skills.length ? h("ul", { class: "role-skills" }, skills.map((skill) => h("li", null,
+          h("strong", null, skill.name), skill.preload ? tag("每次載入") : null, h("p", null, skill.description))))
+          : h("p", { class: "field-hint" }, "沒有另外指定技能")),
+  ];
+}
+
+// 工作說明：預設用讀的，按「編輯」才換成文字框。
+function soulPanel(role) {
+  const root = h("div", { class: "role-panel" }, skeleton(4));
+  let saved = null;
+  let title = null;
+  let area = null;
+  return {
+    root,
+    show(data) {
+      saved = data;
+      // 執行長的職稱是固定的，不提供欄位。
+      title = role.id === "orchestrator" ? null : h("input", { class: "form-input", maxlength: 30, value: data.title });
+      area = h("textarea", { class: "form-input soul-input", maxlength: 20000, spellcheck: false, "aria-label": "工作說明" });
+      area.value = data.soul;
+      const view = h("div", { class: "md soul-view" });
+      const toggle = button("編輯", { onclick: () => edit(area.hidden) });
+      function edit(on) {
+        area.hidden = !on;
+        view.hidden = on;
+        toggle.lastChild.textContent = on ? "預覽" : "編輯";
+        if (on) area.focus();
+        else view.replaceChildren(area.value.trim() ? renderMarkdown(area.value, { masked: true }) : h("p", { class: "field-hint" }, "還沒有工作說明。"));
+      }
+      root.replaceChildren(
+        ...(title ? [field("職稱", title)] : []),
+        h("div", { class: "soul-head" }, h("h3", null, "工作說明"), toggle),
+        h("p", { class: "field-hint" }, "這位員工每次開始工作前都會先讀這份說明。儲存後版本會加一，從下一次工作開始生效。"),
+        view, area,
+      );
+      edit(false);
+    },
+    body() {
+      if (!saved) return null;
+      const next = { soul: area.value, revision: saved.revision };
+      if (title && title.value.trim() !== saved.title) next.title = title.value.trim();
+      return next.soul === saved.soul && next.title === undefined ? null : next;
+    },
+    // 後面的模型設定若失敗，再按一次儲存時不能重送已經寫入的說明。
+    stored(text, revision) {
+      saved = { ...saved, soul: text.soul, title: text.title ?? saved.title, revision };
+    },
+  };
+}
+
+const TABS = [["soul", "工作說明"], ["model", "模型"], ["abilities", "權限與技能"]];
+
+function roleEditor() {
+  const dialog = h("dialog", { class: "routing-dialog", "aria-label": "員工設定" });
   let saving = false;
+  let leave = () => dialog.close();
   dialog.addEventListener("cancel", (event) => {
-    if (saving) event.preventDefault();
+    event.preventDefault();
+    if (!saving) leave();
+  });
+  // 連按兩次 Esc 時瀏覽器會略過 cancel 直接關閉，所以按鍵這一層就先攔下。
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    if (!saving) leave();
   });
   return {
     dialog,
@@ -118,7 +213,7 @@ function routingEditor() {
         }
       }
       const errorBox = h("div");
-      const cancel = button("取消", { tone: "ghost", onclick: () => dialog.close() });
+      const cancel = button("取消", { tone: "ghost", onclick: () => leave() });
       const submit = button("儲存", { tone: "primary" });
       submit.type = "submit";
       const fields = h("fieldset", { class: "form-fields" },
@@ -144,46 +239,121 @@ function routingEditor() {
         submit.disabled = !values.length;
       }
 
-      async function save(event) {
-        event.preventDefault();
-        if (saving) return;
+      function routingBody() {
         const allowed_cli = allowed();
-        const body = {
+        return {
           allowed_cli, preferred_cli: preferred.value, fallback_cli: fallback.value, model_tier: tier.value,
           models: Object.fromEntries(models.map(({ cli, value, effort }) => [
             cli,
             allowed_cli.includes(cli) ? { model: value(), ...(effort ? { effort: effort.value } : {}) } : {},
           ])),
         };
-        saving = fields.disabled = submit.disabled = cancel.disabled = true;
+      }
+
+      const path = `/roles/${encodeURIComponent(role.id)}`;
+      const soul = soulPanel(role);
+      const powers = h("div", { class: "role-panel" }, skeleton(4));
+      const panels = { soul: soul.root, model: fields, abilities: powers };
+      let routingSaved;
+          const routingChanged = () => JSON.stringify(routingBody()) !== routingSaved;
+
+      const tabs = h("div", { class: "seg", role: "tablist", "aria-label": "員工設定" }, TABS.map(([key, text], i) => h("button", {
+        type: "button", role: "tab", class: "seg-btn", id: `role-tab-${key}`, "aria-controls": `role-panel-${key}`, onclick: () => choose(key),
+        onkeydown: (event) => {
+          const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+          if (!step) return;
+          const next = TABS[(i + step + TABS.length) % TABS.length][0];
+          choose(next);
+          document.getElementById(`role-tab-${next}`).focus();
+        },
+      }, text)));
+      function choose(key) {
+        TABS.forEach(([name], i) => {
+          const on = name === key;
+          tabs.children[i].setAttribute("aria-selected", String(on));
+          tabs.children[i].tabIndex = on ? 0 : -1;
+          panels[name].hidden = !on;
+        });
+      }
+      for (const [key] of TABS) {
+        panels[key].id = `role-panel-${key}`;
+        panels[key].setAttribute("role", "tabpanel");
+        panels[key].setAttribute("aria-labelledby", `role-tab-${key}`);
+      }
+
+      const footer = h("footer");
+      const usual = () => footer.replaceChildren(cancel, submit);
+      // 需要再確認一次時，直接換掉底部的按鈕，不另外疊視窗。
+      function ask(text, no, yes, tone, run) {
+        const back = button(no, { tone: "ghost", onclick: usual });
+        footer.replaceChildren(h("p", { role: "alert" }, text), back, button(yes, { tone, onclick: () => { usual(); run(); } }));
+        back.focus();
+      }
+      leave = () => {
+        if (!soul.body() && !routingChanged()) dialog.close();
+        else ask("修改還沒有儲存。", "繼續編輯", "放棄修改", "danger", () => dialog.close());
+      };
+
+      async function save(confirmed) {
+        if (saving) return;
+        const text = soul.body();
+        const routingNext = routingChanged() ? routingBody() : null;
+        if (!text && !routingNext) return dialog.close();
+        if (text && role.id === "orchestrator" && !confirmed) {
+          ask("執行長負責分派所有工作，說明寫錯會影響每一件事。確定要儲存？", "再看一下", "確定儲存", "primary", () => save(true));
+          return;
+        }
+        saving = submit.disabled = cancel.disabled = true;
+        for (const panel of [soul.root, fields]) panel.inert = true;
         errorBox.replaceChildren();
+        let part = "soul";
         try {
-          await post(`/roles/${encodeURIComponent(role.id)}/routing`, body);
+          if (text) {
+            soul.stored(text, (await post(`${path}/definition`, text)).revision);
+          }
+          part = "model";
+          if (routingNext) await post(`${path}/routing`, routingNext);
           dialog.close();
-          toast(`已儲存「${roleName(role.id)}」的設定。`);
+          toast(text ? `已儲存「${text.title ?? roleName(role.id)}」的設定，下一次工作開始生效。` : `已儲存「${roleName(role.id)}」的設定。`);
           requestRefresh();
         } catch (error) {
+          choose(part);
           errorBox.replaceChildren(errorBlock(error));
+          errorBox.scrollIntoView({ block: "nearest" });
         } finally {
-          saving = fields.disabled = submit.disabled = cancel.disabled = false;
+          saving = cancel.disabled = false;
+          submit.disabled = !allowed().length;
+          for (const panel of [soul.root, fields]) panel.inert = false;
         }
       }
 
       update();
       preferred.value = routing.preferred_cli;
       fallback.value = routing.fallback_cli;
-      dialog.replaceChildren(h("form", { onsubmit: save },
-        h("header", null, monogram(role.id, { size: 32 }), h("h2", null, `調整「${roleName(role.id)}」`)),
-        h("div", { class: "routing-body" }, fields, errorBox),
-        h("footer", null, cancel, submit),
+      routingSaved = JSON.stringify(routingBody());
+      usual();
+      choose("soul");
+      dialog.replaceChildren(h("form", { onsubmit: (event) => { event.preventDefault(); save(); } },
+        h("header", null, monogram(role.id, { size: 32 }), h("div", null, h("h2", null, roleName(role.id)), h("span", { class: "role-id" }, `${role.id} · v${role.version}`))),
+        h("div", { class: "role-tabs" }, tabs),
+        h("div", { class: "routing-body" }, soul.root, fields, powers, errorBox),
+        footer,
       ));
       dialog.showModal();
       loadModels();
+      get(path).then((data) => {
+        soul.show(data);
+        powers.replaceChildren(...abilities(data));
+      }, (error) => {
+        for (const panel of [soul.root, powers]) panel.replaceChildren(errorBlock(error));
+      });
     },
   };
 }
 
-function draftCard(role, keep) {
+const editable = (role) => Boolean(role.routing) && ["draft", "active"].includes(role.status);
+
+function draftCard(role, keep, read) {
   const control = keep(`approve:${role.id}:${role.version}:${roleName(role.id)}`, () =>
     action({
       text: "核准",
@@ -191,7 +361,7 @@ function draftCard(role, keep) {
       tone: "quiet",
       confirm: {
         title: `核准「${roleName(role.id)}」？`,
-        body: "會把 role.yaml 與 registry 的狀態改為啟用，先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
+        body: "核准後，執行長就可以把工作派給這個職位。",
         okText: "確認核准",
         tone: "warn",
       },
@@ -205,11 +375,10 @@ function draftCard(role, keep) {
       h("strong", null, roleName(role.id)),
       h("span", { class: "role-id" }, [roleName(role.id) !== role.id && role.id, role.version != null && `v${role.version}`].filter(Boolean).join(" · ")),
       h("span", null, `預設${label(TIER_LABEL, role.model_tier)}等級，偏好 ${role.preferred_cli ?? "—"}`)),
+    editable(role) ? button("看工作說明", { tone: "ghost", onclick: () => read(role) }) : null,
     control,
   );
 }
-
-const editable = (role) => Boolean(role.routing) && ["draft", "active"].includes(role.status);
 
 const STATUS = { active: ["啟用", "done"], draft: ["待核准", "in_review"], unregistered: ["未登記", "blocked"] };
 
@@ -230,8 +399,8 @@ export default {
   },
   mount(root, route) {
     const body = h("div", { class: "page-body" });
-    const editor = routingEditor();
-    root.append(pageHead("職位", "每個職位是一位分工明確的 AI 員工。在這裡核准新職位，或調整它使用的模型。"), body, editor.dialog);
+    const editor = roleEditor();
+    root.append(pageHead("職位", "每個職位是一位分工明確的 AI 員工。在這裡核准新職位、修改工作說明，或調整使用的模型。"), body, editor.dialog);
     const keep = keeper();
     // 網址帶職位代號時直接打開它的設定，關閉後回到清單。
     let wanted = route.param;
@@ -250,7 +419,7 @@ export default {
       const all = [...roles, ...unregistered.map((id) => ({ id, status: "unregistered" }))];
       swap(body,
         drafts.length
-          ? section("等你核准", "核准前請先讀過職位包的 role.yaml 與 soul.md", h("div", { class: "drafts" }, drafts.map((role) => draftCard(role, keep))))
+          ? section("等你核准", "核准前請先看過工作說明", h("div", { class: "drafts" }, drafts.map((role) => draftCard(role, keep, (item) => editor.open(item, defaults)))))
           : null,
         section("所有職位", [`${active} 個啟用`, unregistered.length ? `${unregistered.length} 個未登記` : null].filter(Boolean).join("，"),
           h("div", { class: "table-wrap" }, h("table", { class: "table is-stack roles-table" },
@@ -268,7 +437,7 @@ export default {
                 h("td", { class: "num", "data-label": "未完成" }, work.open ? String(work.open) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "num is-wide", "data-label": "已完成" }, work.done ? String(work.done) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "row-action" }, editable(role)
-                  ? h("button", { type: "button", class: "btn btn-quiet", "aria-label": `調整「${roleName(role.id)}」`, "data-key": `edit:${role.id}`, onclick: () => editor.open(role, defaults) }, "調整") : null),
+                  ? h("button", { type: "button", class: "btn btn-quiet", "aria-label": `設定「${roleName(role.id)}」`, "data-key": `edit:${role.id}`, onclick: () => editor.open(role, defaults) }, "設定") : null),
               );
             }))))),
       );

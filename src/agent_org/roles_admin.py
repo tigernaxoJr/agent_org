@@ -65,14 +65,14 @@ def append_audit(
         LOG.warning("Could not record %s %s in audit.jsonl: %s", action, target, error)
 
 
-def _next_version(previous: str) -> str:
+def next_version(previous: str) -> str:
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", previous):
-        raise ValueError("Existing draft version must be numeric or dot-separated numbers")
+        raise ValueError("Existing role version must be numeric or dot-separated numbers")
     prefix, separator, last = previous.rpartition(".")
     return f"{prefix}{separator}{int(last) + 1}"
 
 
-def _registry_text(original: str, registry: dict[str, Any], index: int | None) -> str:
+def registry_text(original: str, registry: dict[str, Any], index: int | None) -> str:
     """Preserve existing block entries and comments outside the updated entry."""
     document = yaml.compose(original)
     if isinstance(document, yaml.MappingNode) and not document.flow_style:
@@ -99,8 +99,9 @@ def _registry_text(original: str, registry: dict[str, Any], index: int | None) -
     return yaml.safe_dump(registry, allow_unicode=True, sort_keys=False)
 
 
-def _publish(
+def publish(
     changes: dict[Path, str], runtime_root: Path, role_id: str, version: str,
+    *, who: str = "orchestrator", action: str = "propose_role",
 ) -> None:
     previous = {
         path: path.read_bytes().decode("utf-8") if path.exists() else None for path in changes
@@ -114,7 +115,7 @@ def _publish(
         for path, text in changes.items():
             atomic_write(path, text)
             written.append(path)
-        append_audit(runtime_root, "orchestrator", "propose_role", f"role:{role_id}", version=version)
+        append_audit(runtime_root, who, action, f"role:{role_id}", version=version)
     except BaseException:
         for path in reversed(written):
             old = previous[path]
@@ -176,7 +177,7 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
             existing = entries[index]
             if existing["status"] != "draft" or existing["path"] != f"roles/{role_id}":
                 raise ValueError("Only a draft at its canonical path can be updated")
-            version = _next_version(existing["version"])
+            version = next_version(existing["version"])
         elif package.exists():
             raise ValueError("A role directory already exists without a matching registry entry")
         role = {**role, "version": version, "status": "draft"}
@@ -200,13 +201,13 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
                 entries.append(entry)
             else:
                 entries[index] = entry
-            registry_update = _registry_text(original, registry, index)
+            registry_update = registry_text(original, registry, index)
             (copy / "roles" / "registry.yaml").write_text(registry_update, encoding="utf-8")
             errors = validate_files(copy, [])
             if errors:
                 return {"ok": False, "errors": [error.replace(str(copy) + os.sep, "") for error in errors]}
         load_skills(root, role)
-        _publish(
+        publish(
             {definition_path: definition, soul_path: soul, registry_path: registry_update},
             runtime_root, role_id, version,
         )

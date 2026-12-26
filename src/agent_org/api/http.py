@@ -265,6 +265,10 @@ def _response(
         return 200, api.model_options(
             root, store.observed_models(), refresh=args.get("refresh", ["0"])[0] == "1", registry=registry,
         )
+    if match := re.fullmatch(r"/roles/([a-z0-9][a-z0-9-]{0,63})", url.path):
+        # The person edits this text, so it is not masked: saving it back would keep the mask.
+        document = api.role_document(root, match[1])
+        return (200, document) if document else (404, {"error": "role not found"})
     if url.path == "/usage":
         args = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
         group = args.get("group_by", ["date"])[0]

@@ -3,11 +3,13 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from time import time
 from typing import Any, Literal, cast
 
+import yaml
 from jsonschema import ValidationError
 from yaml import YAMLError
 
@@ -15,6 +17,7 @@ from agent_org.adapters.base import ModelOption
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.board import Board, Card, State
 from agent_org.config import read_yaml
+from agent_org.runner.prompt import load_skills
 from agent_org.runner.providers import (
     capacity_windows,
     load_model_catalog,
@@ -249,6 +252,38 @@ def role_routing(
             supports_effort=effort,
         )
     return result
+
+
+def role_revision(definition: str, soul: str) -> str:
+    return sha256(f"{definition}\0{soul}".encode()).hexdigest()
+
+
+def role_document(root: Path, role_id: str) -> dict[str, Any] | None:
+    """What a role is told and may do, for the person who edits or approves it."""
+    entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
+    if entry is None:
+        return None
+    base = roles_dir(root)
+    folder = (base.parent / entry["path"]).resolve()
+    if not folder.is_relative_to(base):
+        raise ValueError("Role package is outside roles/")
+    definition = (folder / "role.yaml").read_text(encoding="utf-8")
+    role = yaml.safe_load(definition)
+    validate_role(role)
+    soul_path = folder / "soul.md"
+    soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
+    try:
+        skills = [
+            {"name": skill.name, "description": skill.description, "preload": skill.preload}
+            for skill in load_skills(root, role).values()
+        ]
+    except (OSError, TypeError, ValueError, YAMLError):
+        skills = None
+    return {
+        "id": role_id, "title": role["title"], "version": role["version"], "status": entry["status"],
+        "soul": soul, "tools": role["tools"], "skills": skills,
+        "revision": role_revision(definition, soul),
+    }
 
 
 def role_package(

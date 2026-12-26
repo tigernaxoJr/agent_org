@@ -162,6 +162,7 @@ def server(
                 url.path.rstrip("/") == "/api/chat"
                 or url.path.startswith(f"{PREFIX}/")
                 or re.fullmatch(r"/api/projects/[^/]+/schedules(?:/[^/]+/edit)?/?", url.path)
+                or re.fullmatch(r"/api/roles/[^/]+/definition/?", url.path)
             )
             maximum = MAX_BODY if large else _MAX_BODY
             payload = b""

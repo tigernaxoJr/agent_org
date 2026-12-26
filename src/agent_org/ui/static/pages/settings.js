@@ -11,7 +11,8 @@ import { roleName } from "../lib/roles.js";
 
 const ACTION_LABEL = {
   approve_role: "核准職位",
-  set_role_routing: "調整職位路由",
+  set_role_routing: "調整職位的模型",
+  edit_role: "修改工作說明",
   unblock_card: "重新開始任務",
   set_max_concurrency: "調整同時執行的任務上限",
   set_review: "切換獨立審查",
@@ -40,7 +41,7 @@ function targetLink(target) {
   const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
   if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
   if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, "工作");
-  if (kind === "role") return h("a", { class: "link", href: "#/roles" }, roleName(id));
+  if (kind === "role") return h("a", { class: "link", href: `#/roles/${encodeURIComponent(id)}` }, roleName(id));
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");

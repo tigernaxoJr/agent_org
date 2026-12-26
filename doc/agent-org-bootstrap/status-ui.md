@@ -51,7 +51,7 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 看板 | 一句話的進度摘要、「需要你處理」清單，以及五個等寬的狀態欄；卡片同一版型、同一高度，列出編號、專案、標題、職位、一行現況（執行中為 provider/模型）與已執行時間，完整資訊在提示與任務頁；可依專案篩選卡片，從欄位跳到任務清單時會帶入該專案；頁首顯示派工狀態與獨立審查開關，暫停時可直接恢復 |
 | 任務清單 | 每張卡的時間軸與「未審查」標示；索引可搜尋、依專案、狀態或未審查篩選，條件保存在網址 |
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
-| 職位 | registry、版本、偏好 CLI 的模型與 effort。草稿與啟用職位可調整允許的 CLI、偏好與備援 CLI、預設等級，以及各 CLI 的模型與 effort |
+| 職位 | registry、版本、偏好 CLI 的模型與 effort。草稿與啟用職位可調整允許的 CLI、偏好與備援 CLI、預設等級，以及各 CLI 的模型與 effort，並可閱讀與修改工作說明（`soul.md`）和職稱。工具權限與技能只列出，不能修改 |
 | 用量 | token 用量與快取命中率 |
 | 設定 → 任務執行 | 派工開關、並發上限與獨立審查開關。設定的每個分頁只處理一件事，職位、帳號與額度、用量與專案也是其中的分頁 |
 | 設定 → 外部工具 | 建立與撤銷外部 agent 的存取權杖 |
@@ -123,6 +123,8 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | 端點 | 動作 |
 |---|---|
 | `POST /roles/{id}/approve` | 職位 `draft → active`：同時改 `role.yaml` 與 `registry.yaml`（保留註解），寫入前在副本上跑與 `org validate` 相同的校驗，失敗就不寫入並回傳相對路徑的錯誤 |
+| `GET /api/roles/{id}` | `{id,title,version,status,soul,tools:{allow,deny},skills:[{name,description,preload}],revision}`。`soul` 是供人編輯的原文，不遮蔽。技能讀不到時 `skills` 為 `null` |
+| `POST /roles/{id}/definition` | 接受 `{soul,revision,title?}`，修改草稿或啟用職位的工作說明與職稱。`revision` 取自上一個端點，內容已被更新時回傳 409。版本號加一，所以下一次執行會開新的 session。寫入前跑與 `org validate` 相同的校驗，失敗時三個檔案都不變。`orchestrator` 的職稱不能修改 |
 | `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由覆寫並存入本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`，職位版本號不變）。可只提交要變更的欄位，覆寫欄位送空字串可清除，寫入前依 `schemas/role.schema.json` 校驗。 |
 | `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
 | `POST /cards/{id}/resolve` | 把請人處理（`human_action`）或申請職位（`role_request`）的卡標為已處理，`queued`、`blocked` → `done`。一般工作卡回傳 409，只能由檢查完成 |

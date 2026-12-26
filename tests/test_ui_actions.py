@@ -18,6 +18,7 @@ from typing import ClassVar
 import pytest
 import yaml
 
+from agent_org import api, roles_admin
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
@@ -756,6 +757,76 @@ def test_role_routing_updates_in_settings_db_without_editing_yaml(org):
         ("set_role_routing", "role:reviewer"),
         ("set_role_routing", "role:orchestrator"),
     ]
+
+
+def test_role_instructions_are_saved_as_a_new_version(org):
+    folder = org.root / "roles" / "reviewer"
+    (folder / "soul.md").write_text("# Reviewer\nmail person@example.test\n", encoding="utf-8")
+    with running(org) as client:
+        status, before = client.get("/roles/reviewer")
+        assert status == 200
+        assert before["soul"] == "# Reviewer\nmail person@example.test\n"  # Not masked: it is edited.
+        assert before["tools"] == {"allow": [], "deny": ["write_roles"]}
+        path = "/roles/reviewer/definition"
+        body = {"title": "審查員: \"A\" \\1", "soul": "# 審查員\r\n" + "字" * 3000, "revision": before["revision"]}
+        status, saved, _ = client.post(path, body)
+        after = client.get("/roles/reviewer")[1]
+        assert (status, saved["version"], saved["revision"]) == (200, "0.1.1", after["revision"])
+        assert (after["title"], after["version"], after["status"]) == (body["title"], "0.1.1", "draft")
+        assert after["soul"] == "# 審查員\n" + "字" * 3000 + "\n"
+        # A second tab still holds the old text.
+        assert client.post(path, {**body, "soul": "stale"})[0] == 409
+        assert client.get("/roles/reviewer")[1] == after
+        # Saving without a change does not start a new version.
+        same = {"soul": after["soul"], "revision": after["revision"]}
+        assert client.post(path, same)[1]["version"] == "0.1.1"
+        assert client.post("/roles/reviewer/approve")[0] == 200
+        assert client.get("/roles/missing")[0] == 404
+    entry = next(row for row in api.roles(org.root) if row["id"] == "reviewer")
+    assert (entry["title"], entry["version"], entry["status"]) == (body["title"], "0.1.1", "active")
+    assert "# 職位總表" in (org.root / "roles" / "registry.yaml").read_text(encoding="utf-8")
+    assert validate_files(org.root, []) == []
+    audit = (org.store.path.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["action"] for line in audit] == ["edit_role", "approve_role"]
+
+
+@pytest.mark.parametrize(
+    ("role", "change"),
+    [
+        ("reviewer", {"soul": "  "}),
+        ("reviewer", {"soul": 1}),
+        ("reviewer", {"soul": "x" * 20_001}),
+        ("reviewer", {"title": ""}),
+        ("reviewer", {"title": "a\nb"}),
+        ("reviewer", {"title": "x" * 31}),
+        ("reviewer", {"tools": {}}),
+        ("orchestrator", {"title": "Boss"}),
+    ],
+)
+def test_role_instructions_reject_invalid_updates(org, role, change):
+    files = {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")}
+    with running(org) as client:
+        revision = client.get(f"/roles/{role}")[1]["revision"]
+        assert client.post(f"/roles/{role}/definition", {"soul": "new", "revision": revision, **change})[0] == 400
+        assert client.post("/roles/missing/definition", {"soul": "new", "revision": revision})[0] == 404
+    assert {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")} == files
+
+
+def test_failed_role_write_restores_every_file(org, monkeypatch):
+    (org.root / "roles" / "reviewer" / "soul.md").write_text("old\n", encoding="utf-8")
+    files = {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")}
+    write = roles_admin.atomic_write
+
+    def failing(path, text):
+        if path.name == "registry.yaml":
+            raise OSError("disk full")
+        write(path, text)
+
+    with running(org) as client:
+        revision = client.get("/roles/reviewer")[1]["revision"]
+        monkeypatch.setattr(roles_admin, "atomic_write", failing)
+        assert client.post("/roles/reviewer/definition", {"soul": "new", "revision": revision})[0] == 409
+    assert {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")} == files
 
 
 @pytest.mark.parametrize("body", [

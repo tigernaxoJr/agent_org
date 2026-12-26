@@ -366,10 +366,10 @@ body[data-page="board"] #view { max-width: 1800px; }
 .seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--surface-3); max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .seg-btn { flex: none; height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: none; font-size: 13px; color: var(--text-2); white-space: nowrap; transition: color 100ms; }
 .seg-btn:hover { color: var(--text); }
-.seg-btn[aria-checked="true"] { background: var(--surface); color: var(--text); font-weight: 500; }
+.seg-btn:is([aria-checked="true"], [aria-selected="true"]) { background: var(--surface); color: var(--text); font-weight: 500; }
 .seg-btn .count { margin-left: 5px; color: var(--text-3); }
-:root[data-theme="dark"] .seg-btn[aria-checked="true"] { background: var(--border-strong); }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .seg-btn[aria-checked="true"] { background: var(--border-strong); } }
+:root[data-theme="dark"] .seg-btn:is([aria-checked="true"], [aria-selected="true"]) { background: var(--border-strong); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .seg-btn:is([aria-checked="true"], [aria-selected="true"]) { background: var(--border-strong); } }
 .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; }
 
 .tooltip {
