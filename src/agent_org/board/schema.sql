@@ -170,3 +170,23 @@ CREATE TABLE IF NOT EXISTS chat_cards (
     card_id TEXT NOT NULL REFERENCES cards(id),
     PRIMARY KEY (run_id, card_id)
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'ended')),
+    next_at INTEGER,
+    problem TEXT,
+    CHECK ((status = 'active') = (next_at IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS schedules_project ON schedules(project, id);
+
+CREATE TABLE IF NOT EXISTS schedule_occurrences (
+    schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+    scheduled_at INTEGER NOT NULL,
+    card_id TEXT REFERENCES cards(id),
+    PRIMARY KEY (schedule_id, scheduled_at)
+);

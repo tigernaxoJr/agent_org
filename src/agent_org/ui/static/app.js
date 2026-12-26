@@ -11,11 +11,12 @@ import board from "./pages/board.js";
 import chat from "./pages/chat.js";
 import history from "./pages/history.js";
 import roles from "./pages/roles.js";
+import schedules from "./pages/schedules.js";
 import settings from "./pages/settings.js";
 import usage from "./pages/usage.js";
 
 const POLL_MS = 5000;
-const PAGES = { chat, board, history, accounts, roles, usage, settings };
+const PAGES = { chat, board, history, accounts, roles, schedules, usage, settings };
 
 const view = document.getElementById("view");
 const offline = document.getElementById("offline");

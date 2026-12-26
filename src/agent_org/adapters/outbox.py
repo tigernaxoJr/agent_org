@@ -22,7 +22,12 @@ directory. Use a unique name, write a temporary file first, and rename it to
 - propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
 - register_project: {"kind":"project","project":{"id":"...","repo":"<absolute path>"}}
   with optional "setup", "test" and "lint" commands.
-The runner applies them after your reply, in the order projects, roles, cards,
+- create_schedule (orchestrator with permission to open cards): {"kind":"schedule",
+  "schedule":{"card":{...},"timezone":"Asia/Taipei","start_date":"YYYY-MM-DD","time":"19:00"}}
+  Omit weekdays for one execution. For weekly execution set "weekdays":[1,3,5] (Monday=1),
+  and optionally "end_date":"YYYY-MM-DD". The card must name a registered project and
+  an active execution role. The runner reports the resulting schedule and next time.
+The runner applies them after your reply, in the order projects, roles, schedules, cards,
 results, so a card may target a project registered in the same reply. The
 runner reports each outcome to the user.
 """
@@ -60,6 +65,15 @@ _SCHEMAS = {
         "additionalProperties": False,
         "required": ["kind", "project"],
         "properties": {"kind": {"const": "project"}, "project": {"type": "object"}},
+    },
+    "schedule": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "schedule"],
+        "properties": {
+            "kind": {"const": "schedule"},
+            "schedule": {"type": "object"},
+        },
     },
 }
 _validators = {kind: Draft202012Validator(schema) for kind, schema in _SCHEMAS.items()}

@@ -5,8 +5,9 @@ from typing import Any
 
 from agent_org.adapters.outbox import OUTBOX_DIRECTORY, read_outbox
 from agent_org.api.projects import register_project
+from agent_org.api.schedules import prepare_schedule
 from agent_org.board import Board, Card
-from agent_org.roles_admin import propose_role
+from agent_org.roles_admin import append_audit, propose_role
 
 
 def archive(workdir: Path, destination: Path) -> None:
@@ -43,6 +44,7 @@ def ingest(
     cards: list[Card] = []
     projects: list[dict[str, Any]] = []
     roles: list[dict[str, Any]] = []
+    schedules: list[dict[str, Any]] = []
     submission = None
     for path, message in read_outbox(workdir, None if card_id else notes):
         if message["kind"] == "card" and "write_task_card" in access:
@@ -63,6 +65,11 @@ def ingest(
             projects.append(message["project"])
         elif message["kind"] == "role" and root and "propose_role" in access:
             roles.append(message["spec"])
+        elif (
+            message["kind"] == "schedule" and root and card_id is None and role["id"] == "orchestrator"
+            and "write_task_card" in access and "create_schedule" not in role["tools"]["deny"]
+        ):
+            schedules.append(message["schedule"])
         elif card_id:
             raise PermissionError(
                 "Outbox message is outside the role's tool permissions"
@@ -89,6 +96,15 @@ def ingest(
                 notes.append(f"已建立職位草稿 {outcome['role']} v{outcome['version']}，待核准。")
             else:
                 notes.append(f"職位草稿 {name} 未通過驗證：{'; '.join(outcome.get('errors', []))[:500]}")
+        for schedule in schedules:
+            try:
+                created = store.schedules.create(prepare_schedule(root, config, schedule), run_id=run_id)
+                append_audit(runtime, role["id"], "create_schedule", f"schedule:{created['id']}")
+                notes.append(
+                    f"排程 {created['id']} 已儲存。下次執行時間為 {created['next_local']}（{created['timezone']}）。"
+                )
+            except (OSError, TypeError, ValueError) as error:
+                notes.append(f"排程未建立：{error}")
     if cards:
         results = store.create_cards(cards, run_id=run_id, card_id=card_id)
         for card, created in zip(cards, results, strict=True):

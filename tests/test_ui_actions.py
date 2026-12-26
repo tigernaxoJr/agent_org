@@ -325,8 +325,42 @@ def test_delete_project_rejects_active_run_and_yaml_only(org, card, tmp_path):
         assert client.post("/projects/product/delete", {})[0] == 409
 
 
+def test_project_schedule_can_be_created_edited_paused_and_ended(org, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORG_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    path = "/projects/product/schedules"
+    spec = {
+        "timezone": "Asia/Taipei", "time": "19:00", "start_date": "2099-12-01", "weekdays": [1, 3, 5],
+        "card": {
+            "project": "product", "role_id": "reviewer", "title": "檢查進度",
+            "description": "整理現在的進度。", "acceptance": ["交付一份進度摘要。"],
+        },
+    }
+    with running(org) as client:
+        assert client.get(path)[0] == 404
+        assert client.post("/projects", {"id": "product", "create_empty": True})[0] == 201
+        assert client.post(path, spec)[0] == 400  # The executing role is still a draft.
+        assert client.post("/roles/reviewer/approve")[0] == 200
+        _, result, _ = client.post(path, spec)
+        assert result["status"] == "active" and result["next_local"].endswith("19:00+08:00")
+        schedule = f"{path}/{result['id']}"
+        assert client.post("/projects/product/delete")[0] == 409
+        assert client.post(f"{schedule}/pause")[1]["status"] == "paused"
+        assert client.post(f"{schedule}/edit", {**spec, "time": "08:00"})[1]["time"] == "08:00"
+        resumed = client.post(f"{schedule}/resume")[1]
+        assert resumed["status"] == "active" and resumed["next_local"].endswith("08:00+08:00")
+        assert client.post(f"{schedule}/end")[1]["status"] == "ended"
+        assert client.get(path)[1]["schedules"][0]["status"] == "ended"
+        assert client.post(f"{schedule}/resume")[0] == 400
+        assert client.post("/projects/product/delete")[0] == 200
+
+
 def test_chat_busy_resume_new_stop_and_sse(org, card):
     root = org.root
+    role_path = root / "roles" / "orchestrator" / "role.yaml"
+    role_path.write_text(
+        role_path.read_text(encoding="utf-8").replace("  allow: []", "  allow: [write_task_card]"),
+        encoding="utf-8",
+    )
     (root / "runner" / "projects.yaml").write_text(
         "projects: [{id: example, repo: ../target, default_branch: main}]\n", encoding="utf-8",
     )
@@ -361,6 +395,7 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
                     context["role_directory"]
                 )
                 assert "human_action" in request.prompt or "human_action" in request.instructions
+                assert {"create_schedule", "list_schedules"} <= set(tools["allow"])
                 entered.set()
                 assert release.wait(8)
                 request.on_text("First ")

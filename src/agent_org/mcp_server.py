@@ -13,15 +13,18 @@ from jsonschema import ValidationError
 
 from agent_org import api
 from agent_org.api.projects import register_project as save_project
+from agent_org.api.schedules import prepare_schedule
 from agent_org.board import Board, Card, State
 from agent_org.index import Filters, Kind, KnowledgeIndex
 from agent_org.mcp_stdio import Schema, ToolServer
+from agent_org.roles_admin import append_audit
 from agent_org.roles_admin import propose_role as save_role_proposal
 from agent_org.runner.prompt import load_skills
 from agent_org.settings import data_dir
 from agent_org.validation import card_error, tool_schemas, validate_lesson
 
 LOG = logging.getLogger(__name__)
+SCHEDULE_TOOLS = ("create_schedule", "list_schedules")
 _TEXT: Schema = {"type": "string"}
 _TEXTS: Schema = {"type": "array", "items": _TEXT}
 _NOTES: Schema = {"type": "array", "items": {"type": "object", "additionalProperties": _TEXT}}
@@ -41,7 +44,7 @@ _FILTERS: Schema = {
 def mcp_command(
     root: Path, config: Path, role_id: str, run_id: str, card_id: str | None = None
 ) -> tuple[str, ...]:
-    command = (
+    command: tuple[str, ...] = (
         sys.executable,
         "-m",
         "agent_org",
@@ -110,6 +113,27 @@ def create_server(
         Status and version are assigned by the server.
         """
         return save_role_proposal(spec, root=root, runtime_root=store.path.parent, who=role_id)
+
+    def create_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
+        """Schedule work for an active execution role in a registered project.
+        Omit weekdays for a one-time task. For a weekly task use ISO weekdays,
+        Monday=1 through Sunday=7. start_date and optional end_date are YYYY-MM-DD.
+        time is local HH:MM in the IANA timezone. Report the returned next_local.
+        """
+        template = prepare_schedule(root, config_path or root / "runner/config.yaml", schedule)
+        created = store.schedules.create(template, run_id=run_id)
+        append_audit(store.path.parent, role_id, "create_schedule", f"schedule:{created['id']}")
+        return {
+            key: created.get(key) for key in ("id", "project", "status", "next_local", "timezone")
+        } | {"title": created["card"]["title"]}
+
+    def list_schedules(project: str) -> list[dict[str, Any]]:
+        """List a project's schedules with their next local time and latest card."""
+        return [
+            {key: row.get(key) for key in ("id", "status", "next_local", "last_card_id", "last_skipped")}
+            | {"title": row["card"]["title"], "role_id": row["card"]["role_id"]}
+            for row in store.schedules.list(project)
+        ]
 
     def register_project(
         id: str, repo: str, setup: str | None = None, test: str | None = None,
@@ -298,4 +322,22 @@ def create_server(
             continue
         if tool is not submit_result or card_id is not None:
             server.add(tool, properties, required)
+    if role_id == "orchestrator" and card_id is None and "write_task_card" in allowed:
+        scheduled_card = {
+            **card_schema,
+            "properties": {key: value for key, value in card_schema["properties"].items() if key != "id"},
+            "required": ["title", "description", "acceptance", "project", "role_id"],
+        }
+        if "create_schedule" not in role["tools"]["deny"]:
+            server.add(create_schedule, {"schedule": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "card": scheduled_card, "timezone": _TEXT, "time": _TEXT, "start_date": _TEXT,
+                    "end_date": _TEXT,
+                    "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7}},
+                },
+                "required": ["card", "timezone", "time", "start_date"],
+            }}, ("schedule",))
+        if "list_schedules" not in role["tools"]["deny"]:
+            server.add(list_schedules, {"project": _TEXT}, ("project",))
     return server

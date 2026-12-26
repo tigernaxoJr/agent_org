@@ -156,7 +156,11 @@ def server(
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = -1
-            large = url.path.rstrip("/") == "/api/chat" or url.path.startswith(f"{PREFIX}/")
+            large = (
+                url.path.rstrip("/") == "/api/chat"
+                or url.path.startswith(f"{PREFIX}/")
+                or re.fullmatch(r"/api/projects/[^/]+/schedules(?:/[^/]+/edit)?/?", url.path)
+            )
             maximum = MAX_BODY if large else _MAX_BODY
             payload = b""
             if 0 < length <= maximum:
@@ -329,6 +333,13 @@ def server(
             if project_remote:
                 try:
                     self._json(200, actions.project_remote(unquote(project_remote[1])))
+                except ActionError as error:
+                    self._json(error.status, {"error": str(error)})
+                return
+            project_schedules = re.fullmatch(r"/api/projects/([^/]+)/schedules", url.path)
+            if project_schedules:
+                try:
+                    self._json(200, actions.project_schedules(unquote(project_schedules[1])))
                 except ActionError as error:
                     self._json(error.status, {"error": str(error)})
                 return

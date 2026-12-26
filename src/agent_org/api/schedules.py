@@ -1,0 +1,22 @@
+"""Validate schedule targets against the project's and role's current settings."""
+
+from pathlib import Path
+from typing import Any
+
+from agent_org import api
+from agent_org.config import load_effective_projects
+from agent_org.schedules import schedule_template
+
+
+def prepare_schedule(
+    root: Path, config: Path, body: dict[str, Any], *, project: str | None = None,
+) -> dict[str, Any]:
+    template = schedule_template(body)
+    card = template["card"]
+    if project is not None and card["project"] != project:
+        raise ValueError("排程須屬於目前這個專案。")
+    if card["project"] not in load_effective_projects(root, config):
+        raise ValueError("找不到排程指定的專案。")
+    if not any(role["id"] == card["role_id"] and role["status"] == "active" for role in api.roles(root)):
+        raise ValueError("請選擇已啟用的執行職位。")
+    return template

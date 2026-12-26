@@ -32,15 +32,18 @@ from agent_org.adapters.base import (
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.api.http import _response
-from agent_org.board import Board
+from agent_org.board import Board, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
+from agent_org.mcp_server import create_server
 from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
+from agent_org.runner.outbox import ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
 from agent_org.runner.providers import Model, ProviderRouter
 from agent_org.runner.verification import review_result, verify_scope
 from agent_org.runner.worktree import Worktree, git
+from agent_org.schedules import schedule_template
 
 
 def _write_yaml(path, data):
@@ -213,6 +216,57 @@ def _runner(
     registry.get("codex").capabilities = frozenset()
     registry.get("claude").capabilities = frozenset()
     return Runner(root, root / "runner" / "config.yaml", config, registry)
+
+
+def test_runner_releases_and_executes_a_scheduled_card(org_repo, card):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    task = {key: value for key, value in card.items() if key != "id"}
+    schedule = runner.store.schedules.create(schedule_template({
+        "card": task, "timezone": "UTC", "start_date": "2020-01-02", "time": "00:00",
+    }), now=0)
+    assert runner.store.list() == []
+    runner.run_once()
+    [opened] = runner.store.list()
+    assert opened["state"] == "done"
+    assert runner.store.schedules.get(card["project"], schedule["id"])["last_card_id"] == opened["id"]
+
+
+def test_orchestrator_can_schedule_active_roles_through_mcp(org_repo, card):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    turn, run_id = runner.store.begin_chat("human:test", "安排每週工作")
+    server = create_server(runner.store, runner.root, "orchestrator", run_id, config_path=runner.config_path)
+    task = {key: value for key, value in card.items() if key != "id"}
+    spec = {
+        "card": task, "timezone": "Asia/Taipei", "start_date": "2099-12-22", "time": "19:00", "weekdays": [1],
+    }
+    with pytest.raises(ValueError, match="已啟用"):
+        server.call("create_schedule", {"schedule": {**spec, "card": {**task, "role_id": "missing"}}})
+    result = server.call("create_schedule", {"schedule": spec})
+    assert result["next_local"].endswith("19:00+08:00")
+    assert server.call("create_schedule", {"schedule": spec})["id"] == result["id"]
+    assert server.call("list_schedules", {"project": card["project"]})[0]["id"] == result["id"]
+    assert not runner.store.chat_cards(run_id)
+    runner.store.finish_chat("human:test", turn, run_id, "ok", "已安排", RunLog(), None)
+    with pytest.raises(PermissionError):
+        server.call("create_schedule", {"schedule": spec})
+
+
+def test_chat_outbox_can_create_a_schedule(org_repo, card):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    run_id = runner.store.start_interactive("orchestrator", "agy")
+    work = runner.config.runtime_root / "chat-for-test"
+    outbox = work / ".org-outbox"
+    outbox.mkdir(parents=True)
+    task = {key: value for key, value in card.items() if key != "id"}
+    (outbox / "schedule.json").write_text(json.dumps({
+        "kind": "schedule",
+        "schedule": {"card": task, "timezone": "UTC", "start_date": "2099-12-22", "time": "19:00"},
+    }), encoding="utf-8")
+    _, role = api.role_package(runner.root, "orchestrator", config_path=runner.config_path)
+    notes = ingest(runner.store, work, work / "result", role, run_id, root=runner.root, config_path=runner.config_path)
+    assert "已儲存" in notes[0]
+    assert runner.store.schedules.list(card["project"])[0]["next_local"] == "2099-12-22T19:00+00:00"
+    assert not runner.store.list()
 
 
 def test_setup_runs_in_worktree_before_agent(org_repo, card):
@@ -1132,6 +1186,8 @@ def test_stdio_open_dispatch_accept_and_cleanup(org_repo, card):
                 "list_cards",
                 "get_skill",
                 "get_capacity",
+                "create_schedule",
+                "list_schedules",
             }
             assert not (
                 await session.call_tool("write_task_card", {"card": card})

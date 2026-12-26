@@ -127,6 +127,11 @@ summary > .icon { color: var(--text-3); transition: transform 140ms var(--ease);
 .project-commands summary:hover { color: var(--text); }
 .project-commands > div { display: grid; gap: 14px; padding: 10px 0 4px 20px; }
 .project-toggle { display: flex; align-items: center; gap: 9px; width: fit-content; cursor: pointer; }
+.schedules-layout .kv { margin-block: 12px; }
+.schedule-datetime { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.schedule-days { min-width: 0; padding: 0; margin: 0; border: 0; }
+.schedule-days-list { display: flex; gap: 2px 12px; flex-wrap: wrap; margin-top: 6px; }
+.schedule-days-list .project-toggle { gap: 5px; min-height: 36px; }
 
 /* ---------- 帳號與額度 ---------- */
 

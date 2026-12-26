@@ -346,6 +346,8 @@ def remove_project(
     project = entries.get(project_id)
     if project is None:
         raise KeyError("找不到這個專案。")
+    if any(schedule["status"] != "ended" for schedule in store.schedules.list(project_id)):
+        raise ProjectBusy("這個專案仍有排程，請先到專案的排程頁結束它們。")
     for run in store.active_runs():
         card = store.get(run["card_id"])
         if card is not None and card.get("project") == project_id:

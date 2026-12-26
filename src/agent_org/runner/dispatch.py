@@ -511,6 +511,7 @@ class Runner:
         self._attempt("Could not check the providers", self.router.refresh)
         self._reclaim(starting=True)
         self._maintenance()
+        self._attempt("Could not release scheduled tasks", self._release_schedules)
         with ThreadPoolExecutor(max_workers=self.limits.max_concurrency) as pool:
             for _ in pool.map(
                 self._process_safely,
@@ -536,6 +537,12 @@ class Runner:
         self._projects_stamp = stamp
         self._errors.pop("Could not reload projects", None)
         return True
+
+    def _release_schedules(self) -> None:
+        now = time()
+        if self.store.schedules.needs_release(now):
+            roles = {role["id"] for role in api.roles(self.root) if role["status"] == "active"}
+            self.store.schedules.release_due(now, self.projects, roles)
 
     def run(self, shutdown: Event | None = None) -> None:
         """Observe commits with data_version, with a periodic lease/retry sweep."""
@@ -567,6 +574,7 @@ class Runner:
                     try:
                         reloaded = self._reload_concurrency()
                         projects_changed = self._reload_projects()
+                        self._attempt("Could not release scheduled tasks", self._release_schedules)
                         if reloaded:
                             pool.shutdown(wait=False)
                             pool = ThreadPoolExecutor(max_workers=self.limits.max_concurrency)

@@ -192,8 +192,9 @@ export function createShell({ openPalette }) {
     setRoute(next) {
       route = next;
       document.body.dataset.page = next.name;
-      document.getElementById("topbar-title").textContent = next.name === "settings" && next.param === "projects"
-        ? "專案管理" : PAGE_LIST.find(([name]) => name === next.name)?.[1] ?? "Agent Org";
+      const title = next.name === "settings" && next.param === "projects" ? "專案管理"
+        : next.name === "schedules" ? "排程" : PAGE_LIST.find(([name]) => name === next.name)?.[1];
+      document.getElementById("topbar-title").textContent = title ?? "Agent Org";
       draw();
     },
     // 某個端點暫時讀不到時，保留上一次的結果。

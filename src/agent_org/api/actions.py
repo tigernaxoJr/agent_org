@@ -36,6 +36,7 @@ from agent_org.api.projects import (
     remove_project,
     set_project_remote,
 )
+from agent_org.api.schedules import prepare_schedule
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, load_effective_projects, read_yaml
@@ -86,6 +87,11 @@ _ACTIONS = {
     "add_project",
     "remove_project",
     "set_project_remote",
+    "create_schedule",
+    "edit_schedule",
+    "pause_schedule",
+    "resume_schedule",
+    "end_schedule",
     "chat_send",
     "chat_stop",
     "chat_new",
@@ -282,6 +288,51 @@ class Actions:
         self._audit("set_project_remote", f"project:{project_id}")
         return result
 
+    def project_schedules(self, project: str) -> dict[str, Any]:
+        if project not in load_effective_projects(self.root, self.config_path):
+            raise ActionError(404, "找不到這個專案。")
+        return {
+            "schedules": self.store.schedules.list(project),
+            "roles": [
+                {"id": role["id"], "title": role["title"]} for role in api.roles(self.root)
+                if role["status"] == "active" and role["id"] != "orchestrator"
+            ],
+        }
+
+    def _schedule_action(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
+        project = parts[1]
+        if not self._config_matches():
+            raise ActionError(409, "目前無法儲存排程。")
+        try:
+            if len(parts) == 3:
+                template = prepare_schedule(self.root, self.config_path, body, project=project)
+                result = self.store.schedules.create(template)
+                action = "create"
+            elif (
+                len(parts) == 5 and re.fullmatch(r"[1-9][0-9]{0,17}", parts[3])
+                and parts[4] in {"edit", "pause", "resume", "end"}
+            ):
+                id, action = int(parts[3]), parts[4]
+                template = None
+                if action == "edit":
+                    template = prepare_schedule(self.root, self.config_path, body, project=project)
+                elif action == "resume":
+                    current = self.store.schedules.get(project, id)
+                    prepare_schedule(self.root, self.config_path, {
+                        key: current[key] for key in ("card", "timezone", "start_date", "time", "weekdays", "end_date")
+                    }, project=project)
+                result = self.store.schedules.change(project, id, action, template=template)
+            else:
+                raise ActionError(404, "沒有這個排程操作。")
+        except KeyError as error:
+            raise ActionError(404, str(error.args[0])) from error
+        except ValidationError as error:
+            raise ActionError(400, card_error(error)) from error
+        except (TypeError, ValueError) as error:
+            raise ActionError(400, str(error)) from error
+        self._audit(f"{action}_schedule", f"schedule:{result['id']}", project=project)
+        return result
+
     def onboarding(self) -> dict[str, Any]:
         _, role = api.role_package(self.root, "orchestrator", config_path=self.config_path)
         allowed = role["routing"]["allowed_cli"]
@@ -411,6 +462,8 @@ class Actions:
                 return self.install_provider_cli(body.get("provider"))
             if parts == ["projects"]:
                 return self._add_project(body)
+            if len(parts) >= 3 and parts[0] == "projects" and parts[2] == "schedules":
+                return self._schedule_action(parts, body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "delete":
                 return self._remove_project(parts[1], body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "remote":

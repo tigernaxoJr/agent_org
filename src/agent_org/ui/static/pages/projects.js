@@ -172,6 +172,7 @@ export function projectList(onRemoved, { manageRemote = false } = {}) {
               h("span", { class: "muted small" }, publicText(project.repo_display)),
               project.repo_exists === false ? tag("找不到專案資料夾", "bad", "請先確認專案資料夾存放的位置，再交辦任務。") : null,
               project.auto_merge ? null : tag("成果需手動套用", "muted", "驗收通過後需要手動更新專案。"),
+              manageRemote ? h("a", { class: "btn btn-quiet", href: `#/schedules/${encodeURIComponent(project.id)}` }, "排程") : null,
               keep(`delete:${project.id}`, () => action({
                 text: "移除",
                 tone: "ghost",

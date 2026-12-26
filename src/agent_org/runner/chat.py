@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import replace
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Condition, Event, Thread
@@ -20,7 +21,7 @@ from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.board import Board, RunLog
 from agent_org.config import load_config, load_effective_projects
-from agent_org.mcp_server import mcp_command
+from agent_org.mcp_server import SCHEDULE_TOOLS, mcp_command
 from agent_org.runner.dispatch import headless_log
 from agent_org.runner.outbox import archive, ingest
 from agent_org.runner.prompt import fixed_prefix, load_skills
@@ -49,7 +50,7 @@ _ROUTE_FIELDS = ("provider", "profile", "model", "effort")
 _WORKFLOW = """## 調度工作流程
 
 使用 Agent Org 的看板工具落實使用者的交辦。像「開始做」、「盯進度」或把前面談好的事付諸執行，
-都是交辦。先查現有卡片。目標專案和下一步已清楚時，這一輪就開卡並回報系統給的編號。
+都是交辦。先查現有卡片。立即交辦的目標專案和下一步已清楚時，這一輪就開卡並回報系統給的編號。
 若下一步需要使用者自己辦理，開一張 human_action 卡交給使用者，role_id 填 orchestrator。
 若有可交給 AI 的工作，就選合適的啟用職位。缺合適職位時，依 role-design 提交草稿，讓使用者核准。
 已有合適的待核准草稿就指出它。可以先開待人處理的卡；執行卡須等對應職位啟用。
@@ -57,7 +58,11 @@ _WORKFLOW = """## 調度工作流程
 可以請使用者在「設定 → 專案」建立空白專案。
 
 看板和職位工具的回傳才是實際紀錄。開卡或送草稿失敗時，依錯誤補正再試；仍失敗就回報具體原因。
-一般詢問可直接回答。Agent Org 的對話沒有定期提醒功能，請用看板記下後續要追蹤的事項。
+一般詢問可直接回答。「明天執行」或「每週檢查」要用排程。先查 list_schedules 避免重複，
+再用 create_schedule 保存任務、已啟用的執行職位、時間和時區。還不知道必要資訊就先確認。
+可用目前的日期解讀「明天」，有設定預設時區即可沿用。每週排程可以用結束日期或由使用者按「結束排程」停止。
+若沒有合適的執行職位，先提交草稿，職位啟用後再建立排程。回報排程編號、下次時間和時區。
+只在系統成功保存後說排程已建立。指定未來時間的交辦記錄在排程，Runner 會到點開卡並派工。
 """
 
 
@@ -245,15 +250,22 @@ class Chat:
     def _cancelled(self, turn: int) -> bool:
         return self.store.chat_cancelled(self.lane, turn)
 
-    def _context(self) -> str:
+    def _context(self, *, include_schedules: bool = False) -> str:
         roles = api.roles(self.root)
         return json.dumps({
+            "current_local_time": datetime.now().astimezone().isoformat(timespec="minutes"),
+            "default_schedule_timezone": os.environ.get("TZ") or None,
             "registered_project_ids": sorted(load_effective_projects(self.root, self.config_path)),
             "active_role_ids": sorted(entry["id"] for entry in roles if entry["status"] == "active"),
             "role_directory": [
                 {key: entry[key] for key in ("id", "title", "status", "capabilities")}
                 for entry in roles if entry["status"] in ("active", "draft")
             ],
+            **({"recent_schedules": [
+                {key: row.get(key) for key in ("id", "project", "status", "next_local")}
+                | {"title": row["card"]["title"]}
+                for row in self.store.schedules.list()[:20]
+            ]} if include_schedules else {}),
         }, ensure_ascii=False)
 
     def _execute(
@@ -326,8 +338,16 @@ class Chat:
                 if skill.preload:
                     self.store.record_skill(_ROLE, run_id, skill.log_entry(), card_id=None)
             prefix = fixed_prefix(self.root, role_dir, skills) + "\n" + _WORKFLOW
+            tools = role["tools"]
+            can_schedule = "write_task_card" in tools["allow"] and "write_task_card" not in tools["deny"]
+            if can_schedule:
+                tools = {**tools, "allow": [*tools["allow"], *SCHEDULE_TOOLS]}
             system = prefix if Capability.SYSTEM_INSTRUCTIONS in caps else ""
-            context = f"## Current org context\n\n{self._context()}\n\n## User message\n\n{text}"
+            include_schedules = not use_mcp and can_schedule and "list_schedules" not in tools["deny"]
+            context = (
+                f"## Current org context\n\n{self._context(include_schedules=include_schedules)}\n\n"
+                f"## User message\n\n{text}"
+            )
             request = RunRequest(
                 prompt=context if system else f"{prefix}\n{context}",
                 instructions=system,
@@ -347,7 +367,7 @@ class Chat:
             )
             result, update = execute_session(
                 route, request, saved, max_idle=settings["max_idle_seconds"],
-                rotate_after=settings["rotate_after_compactions"], tools=role["tools"],
+                rotate_after=settings["rotate_after_compactions"], tools=tools,
                 directory=directory, private_handoff=True,
                 fallback_handoff=self._handoff(rows),
             )

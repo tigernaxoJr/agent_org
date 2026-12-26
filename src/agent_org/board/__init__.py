@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from jsonschema import ValidationError
 
+from agent_org.board.schedules import ScheduleStore
 from agent_org.config import Limits, RunnerConfig
 from agent_org.validation import (
     card_error,
@@ -109,6 +110,10 @@ class Board:
             max_retries=config.limits.max_retries,
             review_default=config.review_enabled,
         )
+
+    @property
+    def schedules(self) -> ScheduleStore:
+        return ScheduleStore(self)
 
     @staticmethod
     def _enable_wal(db: sqlite3.Connection) -> None:

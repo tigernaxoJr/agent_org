@@ -37,6 +37,7 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 外框 | 導覽列、「當班」與最後更新時間；`Ctrl K` 可搜尋卡片或跳到任何頁面。手機改用底部分頁列。介面檔案沒有載入完成時會說明原因，服務恢復後自動重新載入 |
 | 對話 | 與 orchestrator 對話（回覆以 Markdown 顯示，只產生固定幾種元素，連結限 http 與 https）、開新 session、停止目前這輪、查看建立的卡片。每則回覆顯示 CLI、模型、effort 與 profile，服務選單旁顯示下一輪的路由設定；有職位草稿時在輸入框上方列出並可直接核准。外部 agent 送的訊息標示其名稱；沒送出的草稿留在該分頁，重新整理後還在 |
 | 設定 → 專案管理 | 建立、匯入或移除專案，也可設定個別專案的遠端伺服器。建立或匯入時，可在進階設定自訂檢查指令及是否在驗收通過後自動套用成果。自動套用只會更新本機專案。 |
+| 專案管理 → 排程 | 在專案內新增、修改、暫停、繼續及結束排程。顯示下次執行、最近一次是否略過與最近卡片。調度者也可在對話中建立排程。 |
 | 看板 | 「需要你處理」清單，以及各狀態的卡片、職位、provider/模型、已執行時間與「未審查」標示；可依專案篩選卡片，從欄位跳到任務歷史時會帶入該專案；頁首顯示派工狀態與獨立審查開關，暫停時可直接恢復 |
 | 任務歷史 | 每張卡的時間軸與「未審查」標示；索引可搜尋、依專案、狀態或未審查篩選，條件保存在網址 |
 | 帳號與額度 | 各 profile 登入狀態、各額度桶的剩餘與重置時間、觀察時間；過舊或 `unknown` 的數據要標示；CLI 版本未驗證時顯示警告 |
@@ -72,7 +73,10 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `POST /api/projects` | 匯入接受 `{id,repo,test?,lint?,auto_merge?}`。`repo` 可為已有版本的資料夾或遠端網址。建立空白專案時改用 `create_empty: true`，在工作區建立空白版本。兩者都寫入本機 `settings.db` 並回傳 201。重複代號或建立時遇到同名資料夾回傳 409。 |
 | `GET /api/projects/{id}/remote` | 回傳 `{configured,url}`。含憑證的既有網址以 `null` 表示。 |
 | `POST /api/projects/{id}/remote` | 接受 `{url}`，設定專案的主要遠端伺服器並回傳 `{configured,url}`。此操作只儲存連線資訊。 |
-| `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案（不刪除本機儲存庫檔案）；若有進行中的任務或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
+| `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案，並保留本機專案資料夾。若有進行中的任務、未結束的排程，或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
+| `GET /api/projects/{id}/schedules` | 回傳 `{schedules,roles}`，包含本專案的排程與可接任務的職位。 |
+| `POST /api/projects/{id}/schedules` | 建立排程，接受 `{card,timezone,start_date,time,weekdays?,end_date?}`。日期用 `YYYY-MM-DD`，時間用指定時區的 `HH:MM`。星期一是 1，星期日是 7。空星期清單表示單次。 |
+| `POST /api/projects/{id}/schedules/{schedule}/{action}` | `edit` 使用與建立相同的資料。另有 `pause`、`resume`、`end`。修改與繼續會依未來時間計算下次觸發。 |
 | `GET /api/chat?after=N&limit=M` | `{busy,provider,earlier,messages}`。`limit` 只取最近 M 輪，`earlier` 表示還有更早的訊息沒有回傳。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。停止或失敗的那一輪保留已顯示的文字，回覆標 `partial:true`；失敗原因在使用者訊息的 `error`。由外部 agent 送出的訊息另含 `author`。未指定 `after` 時從頭回傳。 |
 | `POST /api/chat` | 接受 `{text,provider?}`，回傳 202 與 `{turn}`；已有一輪進行時回傳 409。省略 provider 時用職位路由。 |
 | `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。閒置約 5 秒送一行 SSE 註解，用來發現已關閉的連線。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |
