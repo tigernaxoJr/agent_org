@@ -57,7 +57,8 @@ soul 只回答三件事，其餘都是多餘的：
 ## 原則 6：預設模型等級、允許的 CLI、版本
 
 - `routing.model_tier` 用 `high | medium | low`，**不寫實際模型**（模型對應在 `runner/providers.yaml`）。判斷與規劃用 high 或 medium；機械性高量工作用 low。
-- `allowed_cli` 只列已驗證能跑這個職位的 CLI；`preferred_cli`、`fallback_cli` 必須在其中。
+- 等級選能做好這份工作的最低一級；偶爾才有的難題由卡片的 `model_tier` 調高，不要為此調高職位預設。
+- `allowed_cli` 只列已驗證能跑這個職位的 CLI，並盡量列兩家以上：只列一家時，那家額度用完工作就會停住。目前只有 codex 與 claude 能用 `web`；`preferred_cli`、`fallback_cli` 必須在其中。
 - **改任何影響行為的內容（soul、skills、tools、routing）就升 `version`。** session 表的 key 含 `role_version`，版本改變後舊 session 失效；所以不要為了改錯字頻繁升版，也不要不升版就改行為。
 - 新職位 `status: draft`，經人核准才改 `active`（原則在 `roles.md`）；除役改 `deprecated`。
 - 必須通過 `schemas/role.schema.json` 驗證。
@@ -70,7 +71,7 @@ soul 只回答三件事，其餘都是多餘的：
 - [ ] soul.md 有輸入、輸出、完成條件、邊界，且約 100 行內
 - [ ] `tools.allow` 都是會用到的；`tools.deny` 含 `destructive_shell`、`write_roles`
 - [ ] `skills:` 只有真正需要的，preload 的每一個都是每次必用
-- [ ] `model_tier` 有理由；`allowed_cli` 包含 preferred 與 fallback
+- [ ] `model_tier` 有理由；`allowed_cli` 包含 preferred 與 fallback，且兩者是不同的 CLI（只有一家能跑時寫明原因）
 - [ ] `session` 區塊已設（`max_idle_seconds`、`auto_compact_tokens`）
 - [ ] `title` 是職稱，唸起來像一個人的頭銜（「公司設立專員」），不是任務或職責清單（「公司設立研究與進度追蹤」）
 - [ ] `status: draft`、`version` 已填；schema 驗證通過

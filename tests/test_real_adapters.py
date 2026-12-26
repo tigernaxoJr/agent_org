@@ -453,6 +453,30 @@ def test_claude_scoped_shell_is_limited_to_command_prefixes(process, tmp_path):
     assert "Bash" not in calls[1][0][calls[1][0].index("--tools") + 1]
 
 
+def test_claude_web_role_can_use_the_web_tools_without_a_prompt(process, tmp_path):
+    calls, _ = process
+    request = RunRequest(
+        "task", tmp_path, 8, mcp_cmd=("python", "-m", "server"), writable_root=tmp_path,
+    )
+    for tools in (
+        {"allow": ["web", "get_card"], "deny": ["destructive_shell"]},
+        {"allow": ["web", "git_commit"], "deny": ["destructive_shell"]},
+        {"allow": ["web", "get_card"], "deny": ["web"]},
+        {"allow": ["get_card"]},
+    ):
+        claude().run_headless(request, tools=tools)
+    allowed = [
+        {name for flag, value in pairwise(argv) if flag == "--allowedTools"
+         for name in value.split(",")}
+        for argv, *_ in calls
+    ]
+    assert set(calls[0][0][calls[0][0].index("--tools") + 1].split(",")) == {"WebFetch", "WebSearch"}
+    assert {"WebFetch", "WebSearch", "Bash(git commit:*)"} <= allowed.pop(1)
+    assert allowed == [
+        {"WebFetch", "WebSearch", "mcp__org__get_card"}, {"mcp__org__get_card"}, {"mcp__org__get_card"},
+    ]
+
+
 def test_claude_command_and_usage(process, prompts, tmp_path):
     calls, outputs = process
     outputs.extend((0, recorded("claude", name), "") for name in ("seed.jsonl", "resume.json"))

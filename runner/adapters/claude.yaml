@@ -53,8 +53,11 @@ capabilities:
       bash: [Bash]
       run_tests: [Bash]
       git_commit: [Bash]
+      web: [WebFetch, WebSearch]
     deny_shell: [destructive_shell]
     shell_tools: [Bash]
+    # -p mode denies these unless they are also allowed by name.
+    preapproved: {tools: [WebFetch, WebSearch], args: [--allowedTools, '{names}']}
   # Under a write scope Bash returns only for these command prefixes (unlisted ones are denied in -p mode).
   scoped_commands:
     args: [--allowedTools, '{commands}']

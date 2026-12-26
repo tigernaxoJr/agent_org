@@ -1,5 +1,5 @@
 id: orchestrator
-version: "5"
+version: "6"
 status: active
 title: "執行長"
 capabilities:

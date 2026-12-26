@@ -388,6 +388,8 @@ class ManifestAdapter:
             if commands:
                 selected.update(spec["shell_tools"])
                 extra = self._args("scoped_commands", commands=",".join(commands))
+        if preapproved := selected.intersection(spec["preapproved"]["tools"]):
+            extra += self._format(spec["preapproved"]["args"], names=",".join(sorted(preapproved)))
         return [
             *self._args("tool_allowlist", builtin_tools=",".join(sorted(selected))), *extra,
         ]

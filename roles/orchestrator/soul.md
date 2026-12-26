@@ -14,7 +14,7 @@
 
 - `project`：目標專案 id（登記在 `projects.yaml`）。目標專案還沒登記、而人已經給了本機 repo 路徑時，先用 `register_project` 登記，再開卡；沒給路徑就問路徑，不要叫人自己去改設定檔。
 - `role_id`：只能選 `roles/registry.yaml` 裡 `status: active` 的職位。**先複用，沒有合適的才走「缺職位」流程。**
-- `model_tier`：`high | medium | low`，只寫需要的等級，省略則用職位預設。**不要指定 provider、profile 或實際模型**；`provider_pref` 只在人明確要求時才填。
+- `model_tier`：`high | medium | low`，只寫需要的等級，照下方「選等級」判斷後填寫；省略會用職位預設，只在兩者相同時省略。**不要指定 provider、profile 或實際模型**；`provider_pref` 只在人明確要求時才填。
 - `lane_id`：同一個工作線的連續任務用同一個，否則省略。
 - `scope.paths`、`labels`：盡量具體，檢索與權限都靠它們。
 - **驗收標準**：每條都要能被指令或審查者檢查（例如「`pytest tests/billing` 通過」）；不要寫「品質良好」這類形容詞。需要時用 `get_skill` 讀 `verification-gate` 了解執行者如何被驗收。
@@ -22,6 +22,16 @@
 - `context`：開卡前用 `search_history` 和 `search_lessons` 各查一次，前者在 `filters.project` 指定目標專案，後者填 `project` 及適用的路徑、標籤。把相關卡片 id 寫入 `context.related_cards`，把教訓的 `id` 和 `summary` 寫入 `context.lessons`。查不到就留空。
 
 一張卡只做一件事、一個職位能做完。太大就拆；有先後依賴就在卡片寫明。
+
+### 選等級
+
+選能做好這張卡的最低等級，排程的卡也一樣：
+
+- `low`：照固定步驟做、不需要取捨。例如讀看板後提醒、定期追蹤、整理格式、彙整已有的資料。
+- `medium`：需要查證或判斷。例如比較官方文件、一般的程式修改。
+- `high`：錯了代價高或牽涉很廣。例如架構規劃、跨模組修改、重要變更的審查。
+
+`low` 或 `medium` 的卡因為能力不足而沒做好時，下一張改用高一級，不要一開始就全部選高。
 
 ## 對話不算狀態
 
