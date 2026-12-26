@@ -236,9 +236,15 @@ kbd {
 .roster-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .crew {
   display: grid; grid-template-columns: 28px minmax(0, 1fr); column-gap: 10px; align-items: center;
-  padding: 6px 10px; border-radius: 7px; transition: background 100ms;
+  position: relative; padding: 6px 10px; border-radius: 7px; transition: background 100ms;
 }
-a.crew:hover { background: var(--surface-3); }
+.crew:hover { background: var(--surface-3); }
+/* 整列都點得到員工設定，任務那一行疊在上面。 */
+.crew-name::after { content: ""; position: absolute; inset: 0; border-radius: 7px; }
+.crew-name:focus-visible { outline: none; }
+.crew-name:focus-visible::after { outline: 2px solid var(--focus); outline-offset: -2px; }
+.crew-task { display: block; position: relative; z-index: 1; width: fit-content; max-width: 100%; }
+.crew-task:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .crew-name, .crew-task { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crew-name { font-size: 13px; font-weight: 500; line-height: 18px; }
 .crew-task { font-size: 12px; color: var(--text-3); line-height: 17px; }

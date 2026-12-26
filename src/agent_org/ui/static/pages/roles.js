@@ -209,6 +209,8 @@ function draftCard(role, keep) {
   );
 }
 
+const editable = (role) => Boolean(role.routing) && ["draft", "active"].includes(role.status);
+
 const STATUS = { active: ["啟用", "done"], draft: ["待核准", "in_review"], unregistered: ["未登記", "blocked"] };
 
 export default {
@@ -226,11 +228,16 @@ export default {
     for (const run of board.active_runs ?? []) (load[run.role_id] ??= { open: 0, done: 0, active: 0 }).active += 1;
     return { roles, load, defaults };
   },
-  mount(root) {
+  mount(root, route) {
     const body = h("div", { class: "page-body" });
     const editor = routingEditor();
     root.append(pageHead("職位", "每個職位是一位分工明確的 AI 員工。在這裡核准新職位，或調整它使用的模型。"), body, editor.dialog);
     const keep = keeper();
+    // 網址帶職位代號時直接打開它的設定，關閉後回到清單。
+    let wanted = route.param;
+    editor.dialog.addEventListener("close", () => {
+      if (location.hash.startsWith("#/roles/")) location.replace("#/roles");
+    });
     return ({ roles, load, defaults }) => {
       if (!roles.length) {
         body.replaceChildren(empty("roles", "還沒有登記任何職位", "在 roles/registry.yaml 登記職位，或請執行長提出職位草稿。"));
@@ -260,11 +267,20 @@ export default {
                 h("td", { class: "num", "data-label": "執行中" }, work.active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), String(work.active)) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "num", "data-label": "未完成" }, work.open ? String(work.open) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "num is-wide", "data-label": "已完成" }, work.done ? String(work.done) : h("span", { class: "muted" }, "0")),
-                h("td", { class: "row-action" }, role.routing && ["draft", "active"].includes(role.status)
+                h("td", { class: "row-action" }, editable(role)
                   ? h("button", { type: "button", class: "btn btn-quiet", "aria-label": `調整「${roleName(role.id)}」`, "data-key": `edit:${role.id}`, onclick: () => editor.open(role, defaults) }, "調整") : null),
               );
             }))))),
       );
+      if (wanted) {
+        const target = roles.find((role) => role.id === wanted);
+        wanted = null;
+        if (target && editable(target)) editor.open(target, defaults);
+        else {
+          toast("這個職位目前沒有可以調整的設定。");
+          location.replace("#/roles");
+        }
+      }
     };
   },
 };

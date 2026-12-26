@@ -98,18 +98,18 @@ function crewRows(board, roles) {
   return [...working, ...idle];
 }
 
+// 點員工進他的設定；正在做的任務另有自己的連結。
 function crewRow(row) {
-  const face = monogram(row.role, { state: row.state ?? "idle" });
-  if (!row.card) {
-    return h("div", { class: "crew is-idle" }, face,
-      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, roleName(row.role)), h("span", { class: "crew-time" }, "待命")));
-  }
-  return h("a", { class: "crew", href: `#/history/${encodeURIComponent(row.card)}`, "data-key": `crew:${row.card}`, "data-tip": row.task },
-    face,
+  const name = roleName(row.role);
+  return h("div", { class: cls("crew", !row.card && "is-idle") },
+    monogram(row.role, { state: row.state ?? "idle" }),
     h("div", null,
-      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, roleName(row.role)),
-        h("span", { class: "crew-time", "data-started": row.started, "data-unit": "minute" }, roughDuration(Date.now() / 1000 - row.started))),
-      h("div", { class: "crew-task" }, row.task)),
+      h("div", { class: "crew-line" },
+        h("a", { class: "crew-name", href: `#/roles/${encodeURIComponent(row.role)}`, "data-key": `crew-role:${row.card ?? row.role}`, "aria-label": `${name}的設定` }, name),
+        row.card
+          ? h("span", { class: "crew-time", "data-started": row.started, "data-unit": "minute" }, roughDuration(Date.now() / 1000 - row.started))
+          : h("span", { class: "crew-time" }, "待命")),
+      row.card ? h("a", { class: "crew-task", href: `#/history/${encodeURIComponent(row.card)}`, "data-key": `crew:${row.card}`, "data-tip": row.task }, row.task) : null),
   );
 }
 
