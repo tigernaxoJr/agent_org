@@ -5,6 +5,7 @@ import { attentionItems } from "./attention.js";
 import { cls, h, icon, swap } from "./dom.js";
 import { roughDuration } from "./format.js";
 import { monogram } from "./ui.js";
+import { roleName } from "./roles.js";
 
 // 主導覽只放每天會用的三件事；[頁名, 文字, 圖示]。
 const NAV = [
@@ -13,10 +14,15 @@ const NAV = [
   ["chat", "對話", "chat"],
 ];
 const MANAGE = ["settings", "設定", "settings"];
+const SETTINGS_PAGES = ["projects", "agents", "data", "audit"];
 // 同一區塊的頁面以分頁切換，不佔主導覽。
 const SECTIONS = {
   work: [["work", "依工作", "work"], ["board", "看板", "board"], ["history", "依任務", "history"]],
-  settings: [["settings", "一般", "settings"], ["roles", "職位", "roles"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], ["settings/projects", "專案", "projects"]],
+  settings: [
+    ["settings", "任務執行", "settings"], ["settings/projects", "專案", "projects"], ["roles", "職位", "roles"],
+    ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], ["settings/agents", "外部工具", "key"],
+    ["settings/data", "資料", "inbox"], ["settings/audit", "操作紀錄", "history"],
+  ],
 };
 export const PAGE_LIST = [
   ...NAV, ["board", "看板", "board"], ["history", "任務清單", "history"],
@@ -68,7 +74,7 @@ function logoutButton() {
         location.reload();
       }
     },
-  }, "登出");
+  }, icon("login", 15), "登出");
 }
 
 function badge(items) {
@@ -85,7 +91,7 @@ function crewRows(board, roles) {
   const working = runs.map((run) => {
     const task = cards.get(run.card_id)?.title ?? run.card_id;
     const prefix = run.phase === "review" ? "審查：" : run.state === "in_review" ? "檢查中：" : "";
-    return { role: run.role_id ?? "—", state: run.state, card: run.card_id, task: prefix + task, started: Math.round(run.started_at) };
+    return { role: run.role_id, state: run.state, card: run.card_id, task: prefix + task, started: Math.round(run.started_at) };
   });
   const busy = new Set(working.map((row) => row.role));
   const idle = (roles ?? []).filter((role) => role.status === "active" && !busy.has(role.id)).map((role) => ({ role: role.id }));
@@ -96,12 +102,12 @@ function crewRow(row) {
   const face = monogram(row.role, { state: row.state ?? "idle" });
   if (!row.card) {
     return h("div", { class: "crew is-idle" }, face,
-      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, row.role), h("span", { class: "crew-time" }, "待命")));
+      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, roleName(row.role)), h("span", { class: "crew-time" }, "待命")));
   }
   return h("a", { class: "crew", href: `#/history/${encodeURIComponent(row.card)}`, "data-key": `crew:${row.card}`, "data-tip": row.task },
     face,
     h("div", null,
-      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, row.role),
+      h("div", { class: "crew-line" }, h("span", { class: "crew-name" }, roleName(row.role)),
         h("span", { class: "crew-time", "data-started": row.started, "data-unit": "minute" }, roughDuration(Date.now() / 1000 - row.started))),
       h("div", { class: "crew-task" }, row.task)),
   );
@@ -159,6 +165,7 @@ export function createShell({ openPalette }) {
   let route = null;
   let navKey;
   let crewKey;
+  let scrolledFor;
 
   function draw() {
     // 任務本身的問題算在工作台；帳號與職位的問題算在設定。
@@ -167,7 +174,8 @@ export function createShell({ openPalette }) {
     const mine = [...Array(counts.needs_you ?? 0).fill({ tone: "bad" }), ...Array(counts.to_review ?? 0).fill({ tone: "warn" })];
     const live = counts.running > 0;
     const here = sectionOf(route?.name);
-    const page = route?.name === "schedules" || (route?.name === "settings" && route.param === "projects") ? "settings/projects" : route?.name;
+    const page = route?.name === "schedules" ? "settings/projects"
+      : route?.name === "settings" && SETTINGS_PAGES.includes(route.param) ? `settings/${route.param}` : route?.name;
     const key = JSON.stringify([route?.name, route?.param, counts, issues.map((item) => [item.page, item.tone])]);
     if (key !== navKey) {
       navKey = key;
@@ -195,9 +203,14 @@ export function createShell({ openPalette }) {
       swap(subnav, (tabs ?? []).map(([name, text, iconName]) => h("a", {
         href: `#/${name}`, "data-key": `sub:${name}`, "aria-current": page === name ? "page" : null,
       }, icon(iconName, 16), text, badge(issues.filter((item) => item.page === name)))));
+      // 窄畫面分頁會超出寬度，把目前這頁捲進來。
+      const active = subnav.querySelector("[aria-current]");
+      const place = `${route?.name}/${route?.param}`;
+      if (active && place !== scrolledFor) subnav.scrollLeft = active.offsetLeft - (subnav.clientWidth - active.offsetWidth) / 2;
+      scrolledFor = place;
     }
     const rows = crewRows(data.board, data.roles);
-    const nextCrew = JSON.stringify(rows);
+    const nextCrew = JSON.stringify([rows, rows.map((row) => roleName(row.role))]);
     if (nextCrew !== crewKey) {
       crewKey = nextCrew;
       side.hidden = sheetRoster.hidden = !rows.length;
@@ -215,7 +228,7 @@ export function createShell({ openPalette }) {
     setRoute(next) {
       route = next;
       document.body.dataset.page = next.name;
-      const title = next.name === "work" && next.param ? "工作" : next.name === "settings" && next.param === "projects" ? "專案管理"
+      const title = next.name === "work" && next.param ? "工作" : next.name === "settings" && SETTINGS_PAGES.includes(next.param) ? SECTIONS.settings.find(([name]) => name === `settings/${next.param}`)[1]
         : next.name === "schedules" ? "排程" : PAGE_LIST.find(([name]) => name === next.name)?.[1];
       document.getElementById("topbar-title").textContent = title ?? "Agent Org";
       draw();

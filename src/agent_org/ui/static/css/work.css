@@ -1,6 +1,6 @@
 /* 工作台、所有工作、單件工作。圖示與底色成對出現：紅＝等你回覆，琥珀＝等你驗收，藍＝進行中，綠＝完成。 */
 
-.subnav { display: flex; gap: 2px; max-width: 1320px; margin: -8px auto 22px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+.subnav { position: relative; display: flex; gap: 2px; max-width: 1320px; margin: -8px auto 22px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
 .subnav a { display: inline-flex; align-items: center; gap: 7px; flex: none; height: 40px; padding: 0 14px; border-bottom: 2px solid transparent; color: var(--text-2); white-space: nowrap; }
 .subnav a:hover { color: var(--text); }
 .subnav a:focus-visible { outline-offset: -2px; }
@@ -228,3 +228,14 @@ summary::-webkit-details-marker { display: none; }
   .verdict-dock { bottom: var(--tabbar-h); padding-bottom: 10px; }
   .main:has(.work-page) { padding-bottom: var(--tabbar-h); }
 }
+
+.monogram.is-han { font: 600 calc(var(--size, 28px) * 0.5)/1 var(--font); }
+.role-id { font: 12px/1.5 var(--mono); color: var(--text-3); }
+.role-cell .role-id { display: block; }
+
+/* 有登入時多一顆登出：更新時間獨立一行，主題與登出排在下一行。 */
+.nav-foot .logout-btn { width: auto; margin: 0; padding: 0 8px; gap: 6px; height: 30px; font-size: 13px; color: var(--text-2); }
+.nav-foot:has(.logout-btn) { flex-wrap: wrap; row-gap: 6px; }
+.nav-foot:has(.logout-btn) .sync { flex: 1 0 100%; }
+.nav-foot:has(.logout-btn) .theme { margin-left: -7px; }
+@media (min-width: 761px) { .subnav a { padding: 0 11px; } }

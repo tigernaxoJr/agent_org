@@ -93,7 +93,7 @@ def ingest(
             role_spec = spec.get("role") if isinstance(spec, dict) else None
             name = role_spec.get("id") if isinstance(role_spec, dict) else None
             if outcome.get("ok"):
-                notes.append(f"已建立職位草稿 {outcome['role']} v{outcome['version']}，待核准。")
+                notes.append(f"已建立職位草稿「{role_spec.get('title') or name}」，待核准。")
             else:
                 notes.append(f"職位草稿 {name} 未通過驗證：{'; '.join(outcome.get('errors', []))[:500]}")
         for schedule in schedules:

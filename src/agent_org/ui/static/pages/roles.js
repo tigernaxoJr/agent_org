@@ -5,6 +5,7 @@ import { get, post } from "../lib/api.js";
 import { empty, h, swap } from "../lib/dom.js";
 import { label, STATES, TIER_LABEL } from "../lib/format.js";
 import { mono, monogram, pageHead, section } from "../lib/ui.js";
+import { roleName } from "../lib/roles.js";
 
 const CLI = ["codex", "claude", "agy"];
 const TIERS = ["high", "medium", "low"];
@@ -159,7 +160,7 @@ function routingEditor() {
         try {
           await post(`/roles/${encodeURIComponent(role.id)}/routing`, body);
           dialog.close();
-          toast(`已儲存 ${role.id} 的路由設定。`);
+          toast(`已儲存「${roleName(role.id)}」的設定。`);
           requestRefresh();
         } catch (error) {
           errorBox.replaceChildren(errorBlock(error));
@@ -172,7 +173,7 @@ function routingEditor() {
       preferred.value = routing.preferred_cli;
       fallback.value = routing.fallback_cli;
       dialog.replaceChildren(h("form", { onsubmit: save },
-        h("header", null, monogram(role.id, { size: 32 }), h("h2", null, `調整 ${role.id}`)),
+        h("header", null, monogram(role.id, { size: 32 }), h("h2", null, `調整「${roleName(role.id)}」`)),
         h("div", { class: "routing-body" }, fields, errorBox),
         h("footer", null, cancel, submit),
       ));
@@ -183,25 +184,26 @@ function routingEditor() {
 }
 
 function draftCard(role, keep) {
-  const control = keep(`approve:${role.id}:${role.version}`, () =>
+  const control = keep(`approve:${role.id}:${role.version}:${roleName(role.id)}`, () =>
     action({
       text: "核准",
       iconName: "check",
       tone: "quiet",
       confirm: {
-        title: `核准 ${role.id} v${role.version ?? "?"}？`,
+        title: `核准「${roleName(role.id)}」？`,
         body: "會把 role.yaml 與 registry 的狀態改為啟用，先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
         okText: "確認核准",
         tone: "warn",
       },
       run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
-      success: () => `已核准 ${role.id}，現在可以被派工。`,
+      success: () => `已核准「${roleName(role.id)}」，現在可以被派工。`,
     }),
   );
   return h("div", { class: "draft" },
     monogram(role.id, { size: 36 }),
     h("div", { class: "draft-main" },
-      h("strong", null, role.id ?? "—", role.version != null ? h("span", { class: "muted" }, ` v${role.version}`) : null),
+      h("strong", null, roleName(role.id)),
+      h("span", { class: "role-id" }, [roleName(role.id) !== role.id && role.id, role.version != null && `v${role.version}`].filter(Boolean).join(" · ")),
       h("span", null, `預設${label(TIER_LABEL, role.model_tier)}等級，偏好 ${role.preferred_cli ?? "—"}`)),
     control,
   );
@@ -251,7 +253,7 @@ export default {
               const work = load[role.id] ?? { open: 0, done: 0, active: 0 };
               const model = role.resolved?.[role.routing?.preferred_cli];
               return h("tr", null,
-                h("td", { class: "stack-title" }, h("span", { class: "role-cell" }, monogram(role.id, { size: 32 }), h("span", null, h("strong", null, role.id ?? "—"), h("span", { class: "cell-sub" }, role.version != null ? ` v${role.version}` : "")))),
+                h("td", { class: "stack-title" }, h("span", { class: "role-cell" }, monogram(role.id, { size: 32 }), h("span", null, h("strong", null, roleName(role.id)), h("span", { class: "role-id" }, [roleName(role.id) !== role.id && role.id, role.version != null && `v${role.version}`].filter(Boolean).join(" · "))))),
                 h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": role.status === "unregistered" ? "看板上有這個職位的任務，但 registry 沒有登記" : null }, h("span", { class: `dot st-${dot}` }), text)),
                 h("td", { "data-label": "模型" }, role.preferred_cli ? [h("div", null, mono([model?.model, model?.effort].filter(Boolean).join(" · ") || "—")), h("div", { class: "cell-sub" }, role.preferred_cli, model?.source === "override" ? "，自訂" : "，依等級")] : "—"),
                 h("td", { class: "is-wide", "data-label": "預設等級" }, label(TIER_LABEL, role.model_tier)),
@@ -259,7 +261,7 @@ export default {
                 h("td", { class: "num", "data-label": "未完成" }, work.open ? String(work.open) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "num is-wide", "data-label": "已完成" }, work.done ? String(work.done) : h("span", { class: "muted" }, "0")),
                 h("td", { class: "row-action" }, role.routing && ["draft", "active"].includes(role.status)
-                  ? h("button", { type: "button", class: "btn btn-quiet", "aria-label": `調整 ${role.id}`, "data-key": `edit:${role.id}`, onclick: () => editor.open(role, defaults) }, "調整") : null),
+                  ? h("button", { type: "button", class: "btn btn-quiet", "aria-label": `調整「${roleName(role.id)}」`, "data-key": `edit:${role.id}`, onclick: () => editor.open(role, defaults) }, "調整") : null),
               );
             }))))),
       );

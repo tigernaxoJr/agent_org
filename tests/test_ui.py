@@ -43,7 +43,7 @@ def org(tmp_path, card):
     (tmp_path / "roles").mkdir()
     (tmp_path / "roles" / "registry.yaml").write_text(
         yaml.safe_dump(
-            {"roles": [{"id": card["role_id"], "version": "1", "status": "active"}]}
+            {"roles": [{"id": card["role_id"], "title": "後端工程師 ghp_secret", "version": "1", "status": "active"}]}
         ),
         encoding="utf-8",
     )
@@ -90,7 +90,7 @@ def test_ui_serves_static_files_and_api(org, card):
         assert board["cards"]["queued"][0]["title"] == "private title [redacted]"
         _, _, body = fetch(conn, "/api/roles")
         assert json.loads(body) == [{
-            "id": card["role_id"], "version": "1", "status": "active",
+            "id": card["role_id"], "version": "1", "status": "active", "title": "後端工程師 [redacted]",
             "model_tier": None, "preferred_cli": None,
         }]
 

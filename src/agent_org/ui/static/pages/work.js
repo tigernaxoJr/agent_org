@@ -10,6 +10,7 @@ import { projectFilter } from "../lib/project-filter.js";
 import { publicText } from "../lib/public-text.js";
 import { acceptRequests, askPanel, cardHref, needsPerson, nowText, requestRow, requestTitle, STATUS, STATUS_ORDER, statusMark, taskWho, waitReason } from "../lib/requests.js";
 import { pageHead, rel, segmented } from "../lib/ui.js";
+import { roleName } from "../lib/roles.js";
 
 // ---------- 清單 ----------
 
@@ -42,7 +43,7 @@ function mountList(root, route) {
     const needle = filters.text.trim().toLowerCase();
     return (status === "all" || request.status === status)
       && (!filters.project || request.projects?.includes(filters.project))
-      && (!needle || [request.title, ...request.cards.flatMap((card) => [card.id, card.title, card.role_id])].some((text) => text?.toLowerCase().includes(needle)));
+      && (!needle || [request.title, ...request.cards.flatMap((card) => [card.id, card.title, card.role_id, roleName(card.role_id)])].some((text) => text?.toLowerCase().includes(needle)));
   };
   function paint() {
     if (!data) return;

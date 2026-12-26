@@ -21,6 +21,7 @@ import {
 import { projectFilter } from "../lib/project-filter.js";
 import { requestTitle, workHref } from "../lib/requests.js";
 import { figures, keyValues, mono, pageHead, roleCell, section, segmented, statePill, tag } from "../lib/ui.js";
+import { roleName } from "../lib/roles.js";
 
 const dayFormat = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric" });
 const hourFormat = new Intl.DateTimeFormat("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -53,7 +54,7 @@ function mountIndex(root, route) {
     return (state === "all" || card.state === state) &&
       (!filters.project || card.project === filters.project) &&
       (!filters.unreviewed || card.review_skipped) &&
-      (!needle || [card.id, card.title, card.project, card.role_id].some((value) => value?.toLowerCase().includes(needle)));
+      (!needle || [card.id, card.title, card.project, card.role_id, roleName(card.role_id)].some((value) => value?.toLowerCase().includes(needle)));
   };
 
   // 篩選寫進網址，從單卡返回時才會保留；只換網址，不重掛頁面。

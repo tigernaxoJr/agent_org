@@ -4,9 +4,10 @@ import { get, post } from "../lib/api.js";
 import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { cls, empty, h } from "../lib/dom.js";
 import { clock, full } from "../lib/format.js";
-import { pageHead, section } from "../lib/ui.js";
+import { pageHead } from "../lib/ui.js";
 import projects from "./projects.js";
 import { agentAccess } from "./settings-agents.js";
+import { roleName } from "../lib/roles.js";
 
 const ACTION_LABEL = {
   approve_role: "核准職位",
@@ -39,7 +40,7 @@ function targetLink(target) {
   const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
   if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
   if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, "工作");
-  if (kind === "role") return h("a", { class: "mono link", href: "#/roles" }, id);
+  if (kind === "role") return h("a", { class: "link", href: "#/roles" }, roleName(id));
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");
@@ -61,6 +62,34 @@ function auditDetail(row) {
   if (row.action === "login") return d.launched ? "已開新視窗" : "顯示指令";
   if (row.action === "unblock_card") return row.has_note ? "附備註" : "";
   return "";
+}
+
+function auditTable(rows) {
+  if (!rows.length) return empty("history", "還沒有任何操作", "核准職位、重新開始任務、調整設定、送出訊息或由 agent 建立任務後，會記錄在這裡。");
+  return h(
+    "div",
+    { class: "table-wrap" },
+    h(
+      "table",
+      { class: "table is-lines" },
+      h("thead", null, h("tr", null, h("th", null, "時間"), h("th", null, "誰"), h("th", null, "操作"), h("th", null, "對象"), h("th", null, "內容"))),
+      h(
+        "tbody",
+        null,
+        ...rows.map((row) =>
+          h(
+            "tr",
+            null,
+            h("td", { class: "nowrap" }, row.time != null ? h("time", { "data-tip": full(row.time), tabindex: 0 }, clock(row.time)) : "—"),
+            h("td", { class: "nowrap" }, auditWho(row.who)),
+            h("td", { class: "stack-title" }, ACTION_LABEL[row.action] ?? h("span", { class: "mono" }, row.action ?? "—")),
+            h("td", null, targetLink(row.target)),
+            h("td", { class: "muted" }, auditDetail(row)),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 function settingRow(title, description, control, extra) {
@@ -172,19 +201,34 @@ function runtimeManagement() {
   return { element, update(next) { runtime = next; render(); } };
 }
 
+// 每個分頁只處理一件事。沒有列在這裡的網址一律顯示任務執行。
+const TABS = {
+  run: ["任務執行", "決定 AI 何時開工、同時做幾件事，以及要不要再審查一次。"],
+  agents: ["外部工具", "讓其他 AI 工具替你交辦工作、查看進度。"],
+  data: ["資料", "看板、對話與執行紀錄存放的位置。平常不需要調整。"],
+  audit: ["操作紀錄", "最近的設定變更與操作，來自你、調度助理與外部工具。"],
+};
+const tabOf = (route) => (Object.hasOwn(TABS, route.param ?? "") ? route.param : "run");
+
 export default {
-  title: (route) => route.param === "projects" ? projects.title() : "設定",
+  title: (route) => route.param === "projects" ? projects.title() : TABS[tabOf(route)][0],
   load: async (route) => {
     if (route.param === "projects") return projects.load();
-    const [settings, audit] = await Promise.all([get("/settings"), get("/audit")]);
-    return { settings, audit };
+    return tabOf(route) === "audit" ? { audit: await get("/audit") } : { settings: await get("/settings") };
   },
   mount(root, route) {
     if (route.param === "projects") return projects.mount(root, route);
     const body = h("div", { class: "page-body settings-page" });
-    const runtime = runtimeManagement();
-    const agents = agentAccess();
-    root.append(pageHead("設定", "決定 AI 何時開工、同時做幾件事，以及專案與資料放在哪裡。"), body);
+    const tab = tabOf(route);
+    root.append(pageHead(...TABS[tab]), body);
+    if (tab === "audit") {
+      return ({ audit }) => body.replaceChildren(auditTable(audit));
+    }
+    if (tab !== "run") {
+      const panel = tab === "agents" ? agentAccess() : runtimeManagement();
+      body.append(panel.element);
+      return ({ settings }) => panel.update(tab === "agents" ? settings.tokens : settings.runtime);
+    }
     let data = null;
     let draft = null; // 尚未儲存的並發上限
     let saving = null; // "concurrency" | "review" | "dispatch"
@@ -311,34 +355,6 @@ export default {
       );
     }
 
-    function auditTable(rows) {
-      if (!rows.length) return empty("history", "還沒有任何操作", "核准職位、重新開始任務、調整設定、送出訊息或由 agent 建立任務後，會記錄在這裡。");
-      return h(
-        "div",
-        { class: "table-wrap" },
-        h(
-          "table",
-          { class: "table is-lines" },
-          h("thead", null, h("tr", null, h("th", null, "時間"), h("th", null, "誰"), h("th", null, "操作"), h("th", null, "對象"), h("th", null, "內容"))),
-          h(
-            "tbody",
-            null,
-            ...rows.map((row) =>
-              h(
-                "tr",
-                null,
-                h("td", { class: "nowrap" }, row.time != null ? h("time", { "data-tip": full(row.time), tabindex: 0 }, clock(row.time)) : "—"),
-                h("td", { class: "nowrap" }, auditWho(row.who)),
-                h("td", { class: "stack-title" }, ACTION_LABEL[row.action] ?? h("span", { class: "mono" }, row.action ?? "—")),
-                h("td", null, targetLink(row.target)),
-                h("td", { class: "muted" }, auditDetail(row)),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
     function draw() {
       if (!data) return;
       const s = data.settings;
@@ -346,51 +362,35 @@ export default {
       const active = document.activeElement;
       const focused = active?.classList.contains("stepper-value") ? ".stepper-value"
         : active?.dataset.switch ? `[data-switch="${active.dataset.switch}"]` : null;
-      const kept = [runtime.element, agents.element].some((element) => element.contains(active)) ? active : null;
       body.replaceChildren(
-        section(
-          "任務執行",
-          null,
-          h(
-            "div",
-            { class: "settings" },
-            settingRow(
-              "自動派工",
-              "暫停後不再開始新的任務，進行中的工作會做完。重新啟動後仍會維持這個設定。",
-              dispatchControl(s),
-              errors.dispatch ? errorBlock(errors.dispatch) : null,
-            ),
-            settingRow(
-              "同時執行的任務上限",
-              "系統會在下一次派工時套用。進行中的任務會繼續執行。",
-              concurrencyControl(s),
-              errors.concurrency ? errorBlock(errors.concurrency) : null,
-            ),
-            settingRow(
-              "獨立審查",
-              "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入驗收的任務。",
-              reviewControl(s),
-              reviewConfirm(),
-            ),
+        h(
+          "div",
+          { class: "settings" },
+          settingRow(
+            "自動派工",
+            "暫停後不再開始新的任務，進行中的工作會做完。重新啟動後仍會維持這個設定。",
+            dispatchControl(s),
+            errors.dispatch ? errorBlock(errors.dispatch) : null,
+          ),
+          settingRow(
+            "同時執行的任務上限",
+            "系統會在下一次派工時套用。進行中的任務會繼續執行。",
+            concurrencyControl(s),
+            errors.concurrency ? errorBlock(errors.concurrency) : null,
+          ),
+          settingRow(
+            "獨立審查",
+            "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入驗收的任務。",
+            reviewControl(s),
+            reviewConfirm(),
           ),
         ),
-        section("專案管理", null, h("div", { class: "settings" }, settingRow(
-          "專案與排程",
-          "建立、匯入或移除專案，並設定各專案的遠端伺服器與排程。",
-          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "管理專案"),
-        ))),
-        section("外部 agent", "讓其他工具幫你交辦", agents.element),
-        section("執行資料", "進階", runtime.element),
-        section("操作紀錄", data.audit.length ? `最近 ${data.audit.length} 筆，來自這個介面、調度助理與外部 agent` : null, auditTable(data.audit)),
       );
       if (focused) body.querySelector(focused)?.focus({ preventScroll: true });
-      else kept?.focus({ preventScroll: true });
     }
 
     return (next) => {
       data = next;
-      runtime.update(next.settings.runtime);
-      agents.update(next.settings.tokens);
       if (draft != null && draft === next.settings.max_concurrency) draft = null;
       draw();
     };

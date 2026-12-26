@@ -371,6 +371,16 @@ class Runner:
         self._index_card(card["id"])
         self._cleanup(worktree, save=_wip(card))
 
+    def _role_name(self, role_id: str) -> str:
+        try:
+            entries = api.roles(self.root)
+            return next(
+                (str(row["title"]) for row in entries if isinstance(row, dict) and row.get("id") == role_id and row.get("title")),
+                role_id,
+            )
+        except (OSError, TypeError, ValueError, YAMLError):
+            return role_id
+
     def _index_card(self, card_id: str) -> None:
         try:
             self.index.update_card(self.store, card_id)
@@ -703,7 +713,7 @@ class Runner:
             ) as error:
                 self.store.block(
                     card_id,
-                    reason=f"職位 {card['role_id']} 無法使用：{_run_error(error)}。"
+                    reason=f"職位「{self._role_name(card['role_id'])}」無法使用：{_run_error(error)}。"
                     "請修正職位設定，再重新開始這個任務。",
                 )
                 self._index_card(card_id)

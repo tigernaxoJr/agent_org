@@ -4,6 +4,7 @@ import { empty, h, icon, swap } from "../lib/dom.js";
 import { STATE_LABEL } from "../lib/format.js";
 import { publicText } from "../lib/public-text.js";
 import { keyValues, pageHead, section, tag } from "../lib/ui.js";
+import { roleName } from "../lib/roles.js";
 
 const DAYS = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 const STATUS = { active: ["已啟用", "ok"], paused: ["已暫停", "warn"], ended: ["已結束", "muted"] };
@@ -26,7 +27,7 @@ function formFor(project, roles, schedule, onClose, onSave) {
     h("option", { value: "weekly", selected: weekly }, "每週"));
   const role = h("select", { class: "form-input", name: "role", required: true },
     h("option", { value: "", selected: !roles.some((item) => item.id === card?.role_id), disabled: true }, "選擇執行職位"),
-    roles.map((item) => h("option", { value: item.id, selected: item.id === card?.role_id }, publicText(item.title))));
+    roles.map((item) => h("option", { value: item.id, selected: item.id === card?.role_id }, roleName(item.id))));
   const weekdays = h("fieldset", { class: "schedule-days", hidden: !weekly },
     h("legend", { class: "field-label" }, "執行日"),
     h("div", { class: "schedule-days-list" }, DAYS.map((label, index) => h("label", { class: "project-toggle" },
@@ -118,7 +119,7 @@ function scheduleRow(row, project, roles, keep, edit, onSave) {
   return h("li", null,
     h("div", { class: "project-head" }, h("strong", null, publicText(row.card.title)), tag(status, tone)),
     keyValues([
-      ["執行職位", publicText(role?.title ?? row.card.role_id)],
+      ["執行職位", roleName(row.card.role_id)],
       ["頻率", `${frequency} ${row.time}`],
       ["結束日期", row.end_date],
       ["下次執行", next],

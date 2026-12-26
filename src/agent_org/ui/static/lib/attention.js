@@ -1,6 +1,7 @@
 // 需要人處理的事：看板頂部與導覽徽章共用同一份判斷。
 
 import { clock } from "./format.js";
+import { roleName } from "./roles.js";
 
 const REQUEST = { human_action: "需要你動手", role_request: "職位申請待處理" };
 
@@ -37,7 +38,7 @@ export function attentionItems({ board, roles, providers }) {
       key: `role:${role.id}`,
       page: "roles",
       tone: "warn",
-      title: `新職位 ${role.id} 等你核准`,
+      title: `新職位「${roleName(role.id)}」等你核准`,
       detail: "核准後才會被派工",
       href: "#/roles",
       action: "前往核准",

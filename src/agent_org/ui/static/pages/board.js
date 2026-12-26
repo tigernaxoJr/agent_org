@@ -8,6 +8,7 @@ import { arrange } from "../lib/keyed.js";
 import { HOLD_LABEL, label, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
 import { monogram, pageHead, rel, stateIcon, tag } from "../lib/ui.js";
+import { roleName } from "../lib/roles.js";
 
 const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
 const FIRST_ON_PHONE = ["claimed", "in_review", "blocked", "queued", "done"];
@@ -64,7 +65,7 @@ function cardItem(card, run, showProject) {
         : null),
     h("span", { class: "card-title" }, card.title ?? card.id),
     h("span", { class: "card-who" },
-      card.role_id ? [monogram(card.role_id, { size: 22 }), h("span", { class: "card-role" }, card.role_id)] : null,
+      card.role_id ? [monogram(card.role_id, { size: 22 }), h("span", { class: "card-role" }, roleName(card.role_id))] : null,
       showProject && card.project ? h("span", { class: "card-project", "data-tip": card.project }, card.project) : null),
     run ? h("span", {
       class: "card-run",
@@ -194,7 +195,7 @@ export default {
         const nodes = shown.map((card) => {
           alive.add(card.id);
           const run = runs.get(card.id);
-          const key = JSON.stringify([card, run, showProject]);
+          const key = JSON.stringify([card, run, showProject, roleName(card.role_id)]);
           const known = cards.get(card.id);
           if (known?.key === key) return known.node;
           const node = cardItem(card, run, showProject);

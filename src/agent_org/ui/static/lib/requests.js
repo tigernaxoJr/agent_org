@@ -6,6 +6,7 @@ import { cls, h, icon } from "./dom.js";
 import { HOLD_LABEL, STATE_LABEL } from "./format.js";
 import { publicText } from "./public-text.js";
 import { monogram, rel, stateIcon } from "./ui.js";
+import { roleName } from "./roles.js";
 
 export const STATUS = {
   needs_you: { text: "等你回覆", dot: "st-blocked", icon: "reply" },
@@ -62,7 +63,7 @@ export function nowText(request) {
   if (request.status === "to_review") return request.total > 1 ? `${request.total} 個任務都完成了` : "完成了，等你看成果";
   if (request.status === "accepted") return request.total > 1 ? `${request.total} 個任務` : null;
   const active = cards.find((card) => card.state === "claimed") ?? cards.find((card) => card.state === "in_review");
-  if (active) return `${active.role_id ?? "AI 員工"} ${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
+  if (active) return `${active.role_id ? roleName(active.role_id) : "AI 員工"}${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
   const waiting = cards.find((card) => card.state === "queued");
   if (waiting) return waitReason(waiting) ?? "排隊中，等 AI 員工接手";
   return "調度助理正在安排修改";
@@ -138,6 +139,6 @@ export async function acceptRequests(ids) {
 }
 
 export function taskWho(card) {
-  return h("span", { class: "task-who" }, card.role_id ? [monogram(card.role_id, { size: 22 }), card.role_id] : null,
+  return h("span", { class: "task-who" }, card.role_id ? [monogram(card.role_id, { size: 22 }), roleName(card.role_id)] : null,
     h("span", { class: `task-state st-${needsPerson(card) ? "blocked" : card.state}` }, stateIcon(needsPerson(card) ? "blocked" : card.state, 15), needsPerson(card) ? "等你回覆" : STATE_LABEL[card.state]));
 }

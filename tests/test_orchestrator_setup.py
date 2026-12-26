@@ -111,8 +111,8 @@ def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card
     notes = ingest(store, workdir, tmp_path / "run", role, run_id, root=root)
     assert notes[0] == "已登記專案 home-prism。"
     assert notes[1:3] == [
-        "已建立職位草稿 architect v1，待核准。",
-        "已建立職位草稿 device-engineer v1，待核准。",
+        f"已建立職位草稿「{role_spec(name)['role']['title']}」，待核准。"
+        for name in ("architect", "device-engineer")
     ]
     assert notes[3].startswith("職位草稿 Bad Id 未通過驗證")
     registry = {entry["id"]: entry for entry in read_yaml(root / "roles" / "registry.yaml")["roles"]}

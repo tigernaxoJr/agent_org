@@ -1,5 +1,7 @@
 // 輪詢重畫時只換內容有變的節點；沒變的留在原位，輸入到一半的文字與焦點都不會中斷。
 
+import { roleNames } from "./roles.js";
+
 export function arrange(parent, nodes) {
   const keep = new Set(nodes);
   for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
@@ -16,7 +18,7 @@ export function keyedList(parent) {
     const range = active?.localName === "textarea" ? [active.selectionStart, active.selectionEnd] : null;
     for (const item of items) {
       const key = id(item);
-      const json = JSON.stringify(item);
+      const json = JSON.stringify([item, roleNames()]); // 職位改名或晚到時也要重畫
       const old = known.get(key);
       next.set(key, old?.json === json ? old : { json, node: render(item) });
     }

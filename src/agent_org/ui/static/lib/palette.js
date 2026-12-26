@@ -5,6 +5,7 @@ import { h, icon } from "./dom.js";
 import { STATE_LABEL } from "./format.js";
 import { requestTitle, STATUS, workHref } from "./requests.js";
 import { PAGE_LIST, setTheme } from "./shell.js";
+import { roleName } from "./roles.js";
 
 const CARD_LIMIT = 12;
 
@@ -26,7 +27,7 @@ function cardItems(board) {
     group: "任務",
     title: card.title ?? card.id,
     meta: `${card.id} · ${STATE_LABEL[state]}`,
-    text: [card.id, card.title, card.project, card.role_id].filter(Boolean).join(" ").toLowerCase(),
+    text: [card.id, card.title, card.project, card.role_id, roleName(card.role_id)].filter(Boolean).join(" ").toLowerCase(),
     state,
     href: `#/history/${encodeURIComponent(card.id)}`,
   })));
@@ -35,7 +36,9 @@ function cardItems(board) {
 const PAGE_ITEMS = PAGE_LIST.map(([name, text, iconName]) => ({
   group: "頁面", title: text, text: `${text} ${name}`.toLowerCase(), icon: iconName, href: `#/${name}`,
 }));
-PAGE_ITEMS.push({ group: "頁面", title: "專案管理", text: "專案管理 設定 projects", icon: "projects", href: "#/settings/projects" });
+for (const [param, title, iconName] of [["projects", "專案管理", "projects"], ["agents", "外部工具", "key"], ["data", "資料", "inbox"], ["audit", "操作紀錄", "history"]]) {
+  PAGE_ITEMS.push({ group: "頁面", title, text: `${title} 設定 ${param}`, icon: iconName, href: `#/settings/${param}` });
+}
 const THEME_ITEMS = [["light", "切換為淺色", "sun"], ["dark", "切換為深色", "moon"], ["auto", "主題跟隨系統", "auto"]].map(([value, title, iconName]) => ({
   group: "主題", title, text: `${title} 主題 theme ${value}`, icon: iconName, run: () => setTheme(value),
 }));

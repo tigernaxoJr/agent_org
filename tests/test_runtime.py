@@ -518,7 +518,7 @@ def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
                         "id": card["role_id"],
                         "version": "1",
                         "status": "active",
-                        "title": private,
+                        "title": "後端工程師 person@example.test ghp_secret",
                     }
                 ]
             }
@@ -600,6 +600,7 @@ def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
                     )
                 )
                 payloads[path] = json.loads(body)
+            assert payloads["/roles"][0]["title"] == "後端工程師 [redacted] [redacted]"
             assert payloads["/board"]["cards"]["queued"][0]["title"] == title[:120]
             history = payloads[f"/card_history/{card['id']}"]
             assert history["card"]["title"] == title[:120]

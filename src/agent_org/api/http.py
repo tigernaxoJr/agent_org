@@ -253,6 +253,7 @@ def _response(
         return 200, [
             {
                 **_fields(row, "id version status model_tier preferred_cli"),
+                "title": _public_text(str(row["title"]), 60) if row.get("title") else None,
                 **{key: row[key] for key in ("routing", "resolved", "supports_effort") if key in row},
             }
             for row in api.role_routing(root, registry, config_path=config_path)

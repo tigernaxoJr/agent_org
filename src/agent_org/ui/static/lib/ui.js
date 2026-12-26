@@ -2,6 +2,7 @@
 
 import { cls, h, icon } from "./dom.js";
 import { full, relative, STATE_LABEL } from "./format.js";
+import { roleName } from "./roles.js";
 
 export function pageHead(title, subtitle, ...extra) {
   return h(
@@ -63,16 +64,18 @@ export function figures(...items) {
     ...items.filter(Boolean).map(({ label, value, note, tone }) => stat(label, value, note, tone))));
 }
 
-// 職位代號磚：device-engineer → DE。全站用同一個樣子代表同一個職位。
+// 職位代號磚：後端工程師 → 後；沒有中文名稱時取代號縮寫，device-engineer → DE。全站用同一個樣子代表同一個職位。
 export function monogram(roleId, { state, size } = {}) {
+  const name = roleName(roleId);
+  const han = /^\p{Script=Han}/u.test(name);
   const parts = String(roleId ?? "").split(/[-_\s]+/).filter(Boolean);
-  const letters = parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] ?? "?").slice(0, 2);
-  return h("span", { class: "monogram", "aria-hidden": "true", style: size ? { "--size": `${size}px` } : null },
+  const letters = han ? [...name][0] : parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] ?? "?").slice(0, 2);
+  return h("span", { class: han ? "monogram is-han" : "monogram", "aria-hidden": "true", style: size ? { "--size": `${size}px` } : null },
     letters.toUpperCase(), state ? h("span", { class: `dot st-${state}` }) : null);
 }
 
 export function roleCell(roleId, size = 24) {
-  return roleId ? h("span", { class: "role-cell" }, monogram(roleId, { size }), roleId) : "—";
+  return roleId ? h("span", { class: "role-cell" }, monogram(roleId, { size }), roleName(roleId)) : "—";
 }
 
 export function skeleton(rows = 6) {

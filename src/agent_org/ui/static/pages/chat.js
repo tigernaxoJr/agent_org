@@ -9,6 +9,7 @@ import { publicText } from "../lib/public-text.js";
 import { monogram, stateIcon } from "../lib/ui.js";
 import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
+import { roleName } from "../lib/roles.js";
 
 const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" };
 const PROVIDER_NOTES = { codex: "OpenAI", claude: "Anthropic 的 Claude Code", agy: "Google" };
@@ -654,24 +655,24 @@ export default {
 
     // Approving a draft is the one step left to a person; keep it next to the conversation.
     function drawDrafts(drafts = []) {
-      const key = drafts.map((role) => `${role.id}:${role.version}`).join(",");
+      const key = drafts.map((role) => `${role.id}:${role.version}:${roleName(role.id)}`).join(",");
       if (key === draftKey) return;
       draftKey = key;
       draftBar.hidden = !drafts.length;
       draftBar.replaceChildren(...drafts.map((role) => h("div", { class: "draft-line" },
         monogram(role.id, { size: 26 }),
         h("div", { class: "draft-text" },
-          h("span", null, "新職位 ", h("strong", null, role.id), " 等你核准"),
+          h("span", null, "新職位「", h("strong", null, roleName(role.id)), "」等你核准"),
           h("a", { class: "link small", href: "#/roles" }, "檢視定義")),
-        keepDraft(`approve:${role.id}:${role.version}`, () => action({
+        keepDraft(`approve:${role.id}:${role.version}:${roleName(role.id)}`, () => action({
           text: "核准", iconName: "check", tone: "quiet",
           confirm: {
-            title: `核准 ${role.id} v${role.version ?? "?"}？`,
+            title: `核准「${roleName(role.id)}」？`,
             body: "會先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
             okText: "確認核准", tone: "warn",
           },
           run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
-          success: () => `已核准 ${role.id}，現在可以被派工。`,
+          success: () => `已核准「${roleName(role.id)}」，現在可以被派工。`,
         })),
       )));
     }

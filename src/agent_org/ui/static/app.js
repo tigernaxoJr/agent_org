@@ -4,6 +4,7 @@ import { ApiError, forgetInflight, get } from "./lib/api.js";
 import { empty, h, icon, installTooltip } from "./lib/dom.js";
 import { relative, roughDuration, shortDuration, timeOfDay } from "./lib/format.js";
 import { createPalette } from "./lib/palette.js";
+import { roleNames, setRoles } from "./lib/roles.js";
 import { createShell } from "./lib/shell.js";
 import { skeleton } from "./lib/ui.js";
 import accounts from "./pages/accounts.js";
@@ -28,6 +29,7 @@ const shell = createShell({ openPalette });
 let current = null; // { key, route, page, update, lastJson }
 let lastSync = null;
 let sequence = 0;
+let named = null;
 
 function parseRoute(hash = location.hash) {
   const raw = hash.replace(/^#\/?/, "");
@@ -91,9 +93,12 @@ async function refresh() {
   const target = current;
   refreshShell();
   try {
-    const data = await target.page.load(target.route);
+    // 第一次先等職位名稱，畫面才不會先閃過代號。
+    const names = get("/roles").then(setRoles, () => {});
+    named ??= Promise.race([names, new Promise((done) => setTimeout(done, 1000))]);
+    const [data] = await Promise.all([target.page.load(target.route), named]);
     if (mine !== sequence || target !== current) return;
-    const json = JSON.stringify(data);
+    const json = JSON.stringify([data, roleNames()]);
     if (json !== target.lastJson || target.page.updateOnPoll) {
       target.lastJson = json;
       target.waiting?.remove();
