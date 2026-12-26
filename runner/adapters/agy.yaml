@@ -31,6 +31,7 @@ capabilities:
   list_models: {cmd: [agy, models], format: tsv}
   system_instructions: {strategy: first_message, interactive_file: AGENTS.md}
   write_scope: false
+  web_pages: false # 1.6.4 searches the web but has no tool that opens a page
   read_only: {args: [--mode, plan]}
   tool_allowlist: false
   mcp_inline: false

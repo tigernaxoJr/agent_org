@@ -25,7 +25,7 @@ from agent_org.adapters.base import (
     Usage,
 )
 from agent_org.adapters.observations import grouped_windows, rate_windows
-from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
+from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS, REPLY_INSTRUCTIONS
 from agent_org.config import read_yaml
 
 _CAPABILITIES = {member.value: member for member in Capability} | {
@@ -483,7 +483,7 @@ class ManifestAdapter:
         if instructions and self._spec["system_instructions"].get("strategy") == "first_message":
             prefix.append(instructions)
         if request.allow_outbox and not self._spec["mcp_inline"]:
-            prefix.append(OUTBOX_INSTRUCTIONS.rstrip())
+            prefix.append((REPLY_INSTRUCTIONS if request.read_only else OUTBOX_INSTRUCTIONS).rstrip())
         prompt = "\n\n".join([*prefix, request.prompt])
         if self._spec["prompt"].get("stdin"):
             return argv + self._args("prompt"), prompt

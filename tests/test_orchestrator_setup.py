@@ -15,6 +15,7 @@ from agent_org.mcp_server import create_server, mcp_command
 from agent_org.mcp_stdio import ToolServer
 from agent_org.runner.outbox import ingest
 from agent_org.runner.worktree import git
+from agent_org.validation import validate_card, validate_role
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -119,6 +120,13 @@ def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card
     assert registry["architect"]["status"] == registry["device-engineer"]["status"] == "draft"
     assert store.get(card["id"])["project"] == "home-prism"
     assert not outbox.exists()
+
+
+def test_outbox_examples_of_a_card_and_a_role_are_valid():
+    decoder = json.JSONDecoder()
+    text = OUTBOX_INSTRUCTIONS
+    validate_card(decoder.raw_decode(text, text.index('{"title"'))[0] | {"id": "T-1"})
+    validate_role(decoder.raw_decode(text, text.index('{"id":"billing-owner"'))[0] | {"version": "1", "status": "draft"})
 
 
 def test_outbox_role_request_needs_the_tool(org, tmp_path):

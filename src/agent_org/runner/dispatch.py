@@ -29,6 +29,7 @@ from agent_org.adapters.base import (
     RunResult,
     Usage,
 )
+from agent_org.adapters.outbox import save_reply_messages
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
 from agent_org.config import (
@@ -49,9 +50,14 @@ from agent_org.runner.merge import (
     restore_branch,
     target_head,
 )
-from agent_org.runner.outbox import archive, ingest
+from agent_org.runner.outbox import archive, board_snapshot, ingest, snapshot_section
 from agent_org.runner.prompt import fixed_prefix, load_skills, task_prompt
-from agent_org.runner.providers import ProviderRouter, Route, profile_directory
+from agent_org.runner.providers import (
+    ProviderRouter,
+    Route,
+    profile_directory,
+    reads_web_pages,
+)
 from agent_org.runner.sessions import execute_session
 from agent_org.runner.verification import (
     REVIEW_INSTRUCTIONS,
@@ -83,6 +89,11 @@ CHECK_TIMEOUT = 600
 LEASE_SECONDS = 600
 RENEW_SECONDS = 30
 REVIEW_ATTEMPTS = 3
+_SEARCH_ONLY = (
+    "You can search the web in this session but not open a page. Do not present a search "
+    "summary as a page you have read. If the card cannot be finished without reading a page, "
+    "submit it as blocked and name the page.\n"
+)
 ISOLATION = frozenset({Capability.WORKSPACE_WRITE_SANDBOX, Capability.MCP_STDIO})
 
 
@@ -900,6 +911,7 @@ class Runner:
                         "這個 repo 追蹤了 Agent Org 保留的 .org-outbox 目錄。請把它移出版本控制。"
                     )
                 archive(worktree.path, directory / "previous-outbox")
+            snapshot = "" if use_mcp else board_snapshot(self.store, self.root, role, card)
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -932,6 +944,11 @@ class Runner:
                     target_context,
                     human_note=human_note,
                     read_only=route.read_only,
+                    board=snapshot_section(snapshot) + (
+                        _SEARCH_ONLY if "web" in role["tools"]["allow"]
+                        and "web" not in role["tools"]["deny"]
+                        and not reads_web_pages(route.adapter) else ""
+                    ),
                 ),
                 cwd=worktree.path,
                 timeout_seconds=role["routing"]["timeout_seconds"],
@@ -955,7 +972,7 @@ class Runner:
                 read_only=route.read_only,
                 git_safe_dirs=(worktree.path,),
                 cancelled=self._interrupted.is_set,
-                shortenable=(instructions.rstrip(), (handoff or "").rstrip()),
+                shortenable=(instructions.rstrip(), (handoff or "").rstrip(), snapshot),
             )
             parent_key = route.fork_parent
             state = self.router.state
@@ -1001,6 +1018,10 @@ class Runner:
                 try:
                     if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
                         raise ValueError(".org-outbox 是結果回報資料夾。請從這次儲存的專案變更中移除它。")
+                    if route.read_only and result.exit_code == 0 and result.message:
+                        result = replace(
+                            result, message=save_reply_messages(worktree.path, result.message),
+                        )
                     ingest(self.store, worktree.path, directory, role, run_id, card_id)
                 except (OSError, ValueError, ValidationError) as error:
                     result = replace(

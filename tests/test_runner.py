@@ -1117,6 +1117,60 @@ def test_unscoped_provider_requires_opt_in_and_imports_outbox(org_repo, card):
     assert (submission["outcome"], submission["summary"]) == ("done", "Executor assessment")
 
 
+def _read_only_runner(org_repo, reply, *, tools=("list_cards", "get_card", "submit_result")):
+    class ReplyProvider(SessionProvider):
+        provider = "agy"
+        capabilities = (
+            SessionProvider.capabilities
+            - {Capability.MCP_STDIO, Capability.WORKSPACE_WRITE_SANDBOX}
+        ) | {Capability.READ_ONLY}
+        run_headless = FakeAdapter.run_headless
+
+    adapter = ReplyProvider(RunResult(0, message=reply))
+    adapter.manifest = {"capabilities": {"web_pages": False}}
+    runner = _provider_runner(org_repo, adapter)
+    role_file = org_repo[0] / "roles" / "backend-dev" / "role.yaml"
+    role = yaml.safe_load(role_file.read_text(encoding="utf-8"))
+    role["tools"] = {"allow": list(tools), "deny": []}
+    role["routing"]["allowed_cli"] = ["agy"]
+    role["routing"]["fallback_cli"] = "agy"
+    _write_yaml(role_file, role)
+    runner.router.models["agy"]["low"] = runner.router.models["agy"]["medium"]
+    return runner, adapter
+
+
+def test_read_only_cli_without_mcp_reads_the_board_and_submits_in_its_reply(org_repo, card):
+    message = {"kind": "result", "outcome": "done", "summary": "看過\n```\n進度\n```"}
+    runner, adapter = _read_only_runner(
+        org_repo, f"完成。\n\n```org-outbox\n{json.dumps(message, ensure_ascii=False)}\n```\n",
+    )
+    runner.store.create_card({**card, "id": "RELATED", "title": "Ask for the deed", "kind": "human_action"})
+    runner.store.create_card({**card, "id": "OTHER", "title": "Secret of another project",
+                              "project": "elsewhere", "kind": "human_action"})
+    runner.store.create_card({
+        **card, "scope": {"paths": []}, "context": {"related_cards": ["RELATED", "OTHER"], "lessons": []},
+    })
+    runner.run_once()
+    request = next(item for item in adapter.requests if item.read_only)
+    board = json.loads(request.prompt.split("## Board")[1].split("\n\n")[2])
+    assert [item["id"] for item in board["card_details"]] == ["RELATED"]
+    assert "RELATED" in [item["id"] for item in board["unfinished_cards"]]
+    assert "Secret of another project" not in request.prompt
+    run = runner.store.runs_for_card(card["id"])[0]
+    assert run["submission"]["summary"] == message["summary"]
+    assert runner.store.get(card["id"])["outcome"] == "done"
+
+
+@pytest.mark.parametrize(("tier", "runs"), [("low", True), ("medium", False)])
+def test_web_work_that_needs_sources_skips_a_cli_that_cannot_open_pages(org_repo, card, tier, runs):
+    runner, adapter = _read_only_runner(org_repo, "x", tools=("web", "submit_result"))
+    runner.store.create_card({**card, "scope": {"paths": []}, "model_tier": tier})
+    runner.run_once()
+    assert bool(adapter.requests) is runs
+    if runs:
+        assert "not open a page" in adapter.requests[0].prompt
+
+
 def test_task_too_long_for_the_cli_is_blocked_without_rejection(org_repo, card):
     class TooLong(SessionProvider):
         run_headless = FakeAdapter.run_headless

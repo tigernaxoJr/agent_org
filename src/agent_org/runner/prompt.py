@@ -109,6 +109,7 @@ def task_prompt(
     *,
     human_note: str | None = None,
     read_only: bool = False,
+    board: str = "",
 ) -> str:
     """Keep the saved lesson summaries and related card IDs in the variable suffix."""
     body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
@@ -116,6 +117,8 @@ def task_prompt(
     suffix += f"\n## Task card (including context and rejections)\n\n{body}\n"
     if target_context:
         suffix += f"\n## Target repository instructions\n\n{target_context.rstrip()}\n"
+    if board:
+        suffix += f"\n{board.rstrip()}\n"
     if human_note:
         suffix += f"\n## 人工指示\n\n{human_note}\n"
     return prefix + suffix

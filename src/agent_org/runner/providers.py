@@ -110,6 +110,10 @@ def supports_effort(adapter: Adapter | None) -> bool:
     return isinstance(spec, dict) and bool(spec.get("args"))
 
 
+def reads_web_pages(adapter: Adapter) -> bool:
+    return getattr(adapter, "manifest", {}).get("capabilities", {}).get("web_pages") is not False
+
+
 def resolve_model(
     default: Model | None, override: dict[str, str], groups: QuotaGroups, *,
     effort_supported: bool,
@@ -491,6 +495,9 @@ class ProviderRouter:
             if unscoped and write and not routing.get("allow_unscoped_writes", False):
                 continue
             if unscoped and not write and Capability.READ_ONLY not in caps:
+                continue
+            # Low tier work needs no source checked, so a CLI that can only search may take it.
+            if not reviewing and "web" in access and tier != "low" and not reads_web_pages(adapter):
                 continue
             model = resolve_model(
                 self.models.get(provider, {}).get(tier),

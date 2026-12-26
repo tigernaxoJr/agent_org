@@ -33,7 +33,8 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 | `sandbox_cleanup` | 由沙盒身分清除 Runner 指定的卡片工作目錄 | 一般清除失敗時記警告並重試 |
 | `headless_text_stream` | 無頭執行期間輸出助手正文增量 | 執行完成後一次交付助手正文 |
 | `tool_allowlist` | 限制可用工具／指令（唯讀、禁止 shell） | 該 provider 不可用於需要工具限制的職位 |
-| `mcp_inline` | 無頭模式掛載本次專用的 stdio MCP server，且不載入全域 MCP | 該 provider 不可用於需要 MCP 的職位 |
+| `mcp_inline` | 無頭模式掛載本次專用的 stdio MCP server，且不載入全域 MCP | 改用檔案或回覆訊息通道，見 [providers.md](providers.md#寫入能力) |
+| `web_pages` | 能打開指定網頁（省略視為可以） | 設 `false` 時只接 `low` 等級的 `web` 工作 |
 | `isolate_user_config` | 無頭執行時不載入使用者的 hooks、設定、全域 MCP | 只能接受使用者設定的影響，並在契約測試標警告 |
 | `error_signatures` | 辨識未登入、額度用完、session 忙碌 | 無法辨識的失敗一律當一般失敗處理（計入打回） |
 
@@ -108,6 +109,7 @@ capabilities:
 
 其他已知陷阱：
 
+- agy `--mode plan` 不能在工作目錄寫檔，要求寫檔時會改寫一份計畫並等人核准；可以搜尋網頁，但沒有打開網頁的工具（1.6.4，2026-12-26，k3s Linux 實測）。
 - 階段量測以可辨識的檔案修改事件為界。若只有可能寫檔的 shell 或外部工具事件，且輸出無法確認是否有修改，階段標為 `unavailable`。
 - claude `--allowedTools` 會把後面的位置參數當成工具清單，prompt 要放在 `--` 之後（實測）。
 - claude 無頭執行會跑使用者層級的 hooks（實測）；`--setting-sources ""` 可排除，hook 事件 4 → 0（實測，2.1.353，2026-12-20）。

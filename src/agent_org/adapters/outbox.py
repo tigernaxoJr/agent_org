@@ -1,25 +1,34 @@
 """Read validated messages from the per-workdir file channel."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 
 from jsonschema import Draft202012Validator
 
 OUTBOX_DIRECTORY = ".org-outbox"
-OUTBOX_INSTRUCTIONS = """## Outbox file channel
-Board MCP tools are not loaded in this session. This file channel replaces them,
-so never ask the user to do something because a tool is missing: write the file.
-Write each message as one UTF-8 JSON file in .org-outbox/ under the working
-directory. Use a unique name, write a temporary file first, and rename it to
-*.json after completing it. Use only the kinds whose tool your role allows:
+_KINDS = """Use only the kinds whose tool your role allows:
 - submit_result: {"kind":"result","outcome":"done","summary":"...","artifacts":["relative/path"]}
   If you could not finish, use "outcome":"blocked" and say why in "blocked_reason".
   Work reported as done is reviewed and merged.
-- write_task_card: {"kind":"card","card":{...}} with a complete Agent Org task card.
+- write_task_card: {"kind":"card","card":{...}}. A card has exactly these fields:
+  {"title":"...","description":"...","acceptance":["..."],"kind":"task","project":"...",
+  "role_id":"...","model_tier":"low","scope":{"paths":[]},"labels":[],
+  "context":{"related_cards":[],"lessons":[]}}
+  kind is task, role_request or human_action. Only a task is run; the others ask a person.
+  model_tier is high, medium or low and may be left out, as may "lane_id".
   Leave out "id", because the board numbers cards. Give one only so that another card
   in the same reply can name it in "related_cards".
 - propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
+  A role has these fields, and the soul is Markdown with duties, inputs, outputs and limits:
+  {"id":"billing-owner","title":"帳務專員","capabilities":["billing"],
+  "routing":{"model_tier":"medium","allowed_cli":["codex","claude"],"preferred_cli":"codex",
+  "fallback_cli":"claude","timeout_seconds":1200},
+  "tools":{"allow":["read_repo","list_cards","get_card","submit_result"],
+  "deny":["destructive_shell","write_roles"]},"context_budget":{"max_input_files":20},
+  "session":{"reuse":"task","max_idle_seconds":3000,"auto_compact_tokens":150000,
+  "rotate_after_compactions":2},"skills":[]}
   role.title is a job title in the language of the user, such as 帳務專員, not a task name.
 - register_project: {"kind":"project","project":{"id":"...","repo":"<absolute path>"}}
   with optional "setup", "test" and "lint" commands.
@@ -32,6 +41,26 @@ The runner applies them after your reply, in the order projects, roles, schedule
 results, so a card may target a project registered in the same reply. The
 runner reports each outcome to the user.
 """
+OUTBOX_INSTRUCTIONS = f"""## Outbox file channel
+Board MCP tools are not loaded in this session. This file channel replaces them,
+so never ask the user to do something because a tool is missing: write the file.
+Write each message as one UTF-8 JSON file in .org-outbox/ under the working
+directory. Use a unique name, write a temporary file first, and rename it to
+*.json after completing it. {_KINDS}"""
+REPLY_INSTRUCTIONS = f"""## Reply message channel
+Board MCP tools are not loaded and this session is read-only. Do not write files or
+an implementation plan, and do not ask for approval to do so. Messages in your final
+reply replace the tools, so never ask the user to do something because a tool is
+missing: send the message. Put each message in its own fenced block, exactly like this:
+
+```org-outbox
+{{"kind":"...", ...}}
+```
+
+Each block holds one JSON object. The runner removes the blocks from the reply before
+the user sees it, so also say in plain text what you did. {_KINDS}"""
+# An unclosed block runs to the end, so that it is reported as invalid instead of ignored.
+_BLOCK = re.compile(r"^```org-outbox[ \t]*\n(.*?)(?:^```[ \t]*(?:\n|\Z)|\Z)", re.MULTILINE | re.DOTALL)
 
 _SCHEMAS = {
     "result": {
@@ -78,6 +107,20 @@ _SCHEMAS = {
     },
 }
 _validators = {kind: Draft202012Validator(schema) for kind, schema in _SCHEMAS.items()}
+
+
+def save_reply_messages(workdir: Path, reply: str) -> str:
+    """Move the message blocks of a reply into the file channel and return the rest."""
+    text = reply.replace("\r\n", "\n")
+    blocks = _BLOCK.findall(text)
+    if not blocks:
+        return reply
+    directory = workdir.resolve() / OUTBOX_DIRECTORY
+    # A fresh directory: nothing that the session left there may be mixed in or followed.
+    directory.mkdir()
+    for index, block in enumerate(blocks):
+        (directory / f"reply-{index:03}.json").write_text(block, encoding="utf-8")
+    return _BLOCK.sub("", text).strip()
 
 
 def _validate(message: Any) -> None:

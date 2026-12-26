@@ -58,7 +58,7 @@ soul 只回答三件事，其餘都是多餘的：
 
 - `routing.model_tier` 用 `high | medium | low`，**不寫實際模型**（模型對應在 `runner/providers.yaml`）。判斷與規劃用 high 或 medium；機械性高量工作用 low。
 - 等級選能做好這份工作的最低一級；偶爾才有的難題由卡片的 `model_tier` 調高，不要為此調高職位預設。
-- `allowed_cli` 只列已驗證能跑這個職位的 CLI，並盡量列兩家以上：只列一家時，那家額度用完工作就會停住。目前只有 codex 與 claude 能用 `web`；`preferred_cli`、`fallback_cli` 必須在其中。
+- `allowed_cli` 只列已驗證能跑這個職位的 CLI，並盡量列兩家以上：只列一家時，那家額度用完工作就會停住。需要 `web` 的職位至少列 codex 與 claude，因為 agy 只能搜尋、不能打開網頁，只會接到 `low` 等級的卡；`preferred_cli`、`fallback_cli` 必須在其中。
 - **改任何影響行為的內容（soul、skills、tools、routing）就升 `version`。** session 表的 key 含 `role_version`，版本改變後舊 session 失效；所以不要為了改錯字頻繁升版，也不要不升版就改行為。
 - 新職位 `status: draft`，經人核准才改 `active`（原則在 `roles.md`）；除役改 `deprecated`。
 - 必須通過 `schemas/role.schema.json` 驗證。

@@ -17,7 +17,7 @@ from agent_org.adapters.agy import create_adapter as agy
 from agent_org.adapters.base import Capability, RunError, RunRequest, Usage
 from agent_org.adapters.claude import create_adapter as claude
 from agent_org.adapters.codex import create_adapter as codex
-from agent_org.adapters.outbox import read_outbox
+from agent_org.adapters.outbox import read_outbox, save_reply_messages
 from agent_org.adapters.registry import default_registry
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -522,6 +522,8 @@ def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
     assert argv[-1].startswith("ROLE\n")
     assert ".org-outbox" in argv[-1] and argv[-1].endswith("do it")
     assert "unused-server" not in argv
+    adapter.run_headless(RunRequest("do it", tmp_path, 15, read_only=True))
+    assert "```org-outbox" in calls.pop()[0][-1]
     assert Capability.MCP_STDIO not in adapter.capabilities
     assert Capability.WORKSPACE_WRITE_SANDBOX not in adapter.capabilities
     assert adapter.run_headless(RunRequest("x", tmp_path, 1, writable_root=tmp_path)).error == (
@@ -614,6 +616,25 @@ def test_timeout_kills_process_tree(tmp_path):
     assert "worker started" in result.stdout
     time.sleep(2.5)
     assert not marker.exists()
+
+
+def test_reply_messages_become_outbox_files(tmp_path):
+    assert save_reply_messages(tmp_path, "只有文字") == "只有文字"
+    assert not (tmp_path / ".org-outbox").exists()
+    result = {"kind": "result", "summary": "ok"}
+    project = {"kind": "project", "project": {"id": "a"}}
+    reply = "開頭\n" + "".join(f"```org-outbox\n{json.dumps(item)}\n```\n" for item in (result, project)) + "結尾"
+    assert save_reply_messages(tmp_path, reply) == "開頭\n結尾"
+    assert [message for _, message in read_outbox(tmp_path)] == [result, project]
+    windows = tmp_path / "windows"
+    windows.mkdir()
+    assert save_reply_messages(windows, reply.replace("\n", "\r\n")) == "開頭\n結尾"
+    assert [message for _, message in read_outbox(windows)] == [result, project]
+    cut = tmp_path / "cut"
+    cut.mkdir()
+    assert save_reply_messages(cut, '開頭\n```org-outbox\n{"kind":') == "開頭"
+    with pytest.raises(ValueError, match="Invalid outbox file"):
+        read_outbox(cut)
 
 
 def test_read_outbox_validates_results_and_cards(tmp_path, card):

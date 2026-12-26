@@ -1124,6 +1124,29 @@ def test_chat_without_mcp_registers_project_from_outbox(org, tmp_path):
         assert [project["id"] for project in client.get("/projects")[1]] == ["home-prism"]
 
 
+def test_read_only_chat_without_mcp_opens_a_card_from_its_reply(org, card):
+    role_path = org.root / "roles" / "orchestrator" / "role.yaml"
+    role_path.write_text(
+        role_path.read_text(encoding="utf-8").replace("  allow: []", "  allow: [list_cards, get_card, write_task_card]"),
+        encoding="utf-8",
+    )
+    org.store.create_card({**card, "id": "OLD", "title": "Existing work", "kind": "human_action"})
+    message = {"kind": "card", "card": {**card, "id": "NEW", "kind": "human_action"}}
+    agent = ChatAgent(lambda request: RunResult(
+        0, message=f"開好了。\n```org-outbox\n{json.dumps(message)}\n```", session_id="s1",
+    ))
+    agent.capabilities = (
+        ChatAgent.capabilities
+        - {Capability.MCP_STDIO, Capability.WORKSPACE_WRITE_SANDBOX, Capability.HEADLESS_TEXT_STREAM}
+    ) | {Capability.READ_ONLY}
+    with chatting(org, agent) as client:
+        turn = client.post("/chat", {"text": "open it"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
+        reply = client.get("/chat")[1]["messages"][-1]
+    assert agent.seen[0].read_only and card["description"] in agent.seen[0].prompt
+    assert reply["text"] == "開好了。" and len(reply["cards"]) == 1
+
+
 class ChatAgent(FakeAdapter):
     """Replies with whatever ``answer`` returns for each request."""
 

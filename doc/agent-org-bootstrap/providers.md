@@ -112,6 +112,8 @@ providers:
 
 **orchestrator 看到什麼**：透過工具 `get_capacity()` 取得每個 provider/profile 的精簡摘要（狀態、可用等級、各桶剩餘與重置時間、觀察時間）。用途是規劃與回答使用者，不是指定模型；看不到原始數據與帳號資訊。
 
+不能打開網頁的 provider（adapter 設 `web_pages: false`）只接 `low` 等級的 `web` 職位卡片，因為 `medium` 以上的工作可能需要查證原始網頁。
+
 ## 錯誤處理
 
 | 狀況（由 adapter 的 `error_signatures` 辨識） | Runner 的處理 | 打回次數 |
@@ -125,4 +127,8 @@ providers:
 
 ## 寫入能力
 
-沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`（依職位的工具權限）。檔案裡的卡片 `id` 只是同批互相引用的代號，由看板配號；一張不合格不影響其他張。卡片執行把沒開成的卡寫進提交摘要，對話則保留 AI 的回覆並在後面列出處理結果。沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。
+沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`（依職位的工具權限）。檔案裡的卡片 `id` 只是同批互相引用的代號，由看板配號；一張不合格不影響其他張。卡片執行把沒開成的卡寫進提交摘要，對話則保留 AI 的回覆並在後面列出處理結果。
+
+沒有 MCP 的 provider 以唯讀模式執行時不能寫檔，改在最後的回覆裡放 `org-outbox` 區塊，每塊一則 JSON 訊息。Runner 取出後走同一套驗證與權限檢查，並從回覆移除區塊。讀看板的工具（`list_cards`、`get_card`、`get_capacity`）則由 Runner 在提示中附上執行當下的看板內容；卡片執行只附同專案的卡，並附上 `context.related_cards` 的全文與歷程；對話附最多 10 張未完成卡片的全文。`get_skill` 與檢索工具沒有替代。
+
+沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。

@@ -18,13 +18,14 @@ from typing import Any, cast
 from agent_org import api
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
+from agent_org.adapters.outbox import save_reply_messages
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api.requests import prompt_context
 from agent_org.board import Board, RunLog
 from agent_org.config import load_config, load_effective_projects
 from agent_org.mcp_server import SCHEDULE_TOOLS, mcp_command
 from agent_org.runner.dispatch import headless_log
-from agent_org.runner.outbox import archive, ingest
+from agent_org.runner.outbox import archive, board_snapshot, ingest, snapshot_section
 from agent_org.runner.prompt import fixed_prefix, load_skills
 from agent_org.runner.providers import ProviderRouter
 from agent_org.runner.sessions import execute_session
@@ -365,9 +366,10 @@ class Chat:
                 tools = {**tools, "allow": [*tools["allow"], *SCHEDULE_TOOLS]}
             system = prefix if Capability.SYSTEM_INSTRUCTIONS in caps else ""
             include_schedules = not use_mcp and can_schedule and "list_schedules" not in tools["deny"]
+            snapshot = "" if use_mcp else board_snapshot(self.store, self.root, role)
             context = (
                 f"## Current org context\n\n{self._context(include_schedules=include_schedules)}\n\n"
-                f"{self._request_context(turn)}## User message\n\n{text}"
+                f"{snapshot_section(snapshot)}{self._request_context(turn)}## User message\n\n{text}"
             )
             request = RunRequest(
                 prompt=context if system else f"{prefix}\n{context}",
@@ -377,6 +379,7 @@ class Chat:
                 mcp_cmd=mcp_command(self.root, self.config_path, _ROLE, run_id) if use_mcp else (),
                 writable_root=workdir if Capability.WORKSPACE_WRITE_SANDBOX in caps else None,
                 read_only=route.read_only,
+                shortenable=(snapshot,),
                 model=route.model.name if route.model else None,
                 effort=route.model.effort if route.model else None,
                 config_dir=route.config_dir,
@@ -409,6 +412,8 @@ class Chat:
             notes: list[str] = []
             if not use_mcp:
                 try:
+                    if route.read_only and result.message:
+                        result = replace(result, message=save_reply_messages(workdir, result.message))
                     notes = ingest(
                         self.store, workdir, directory, role, run_id,
                         root=self.root, config_path=self.config_path,
