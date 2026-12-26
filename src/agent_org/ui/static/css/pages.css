@@ -13,6 +13,7 @@
 /* ---------- 任務歷史 ---------- */
 
 .history-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; margin-bottom: 18px; }
+.project-filter { max-width: min(100%, 18rem); }
 .history-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--text-2); cursor: pointer; }
 .history-clear { display: flex; justify-content: center; margin-top: -72px; }
 .history-table td:first-child { min-width: 260px; }

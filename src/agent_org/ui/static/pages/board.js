@@ -5,6 +5,7 @@ import { get, post } from "../lib/api.js";
 import { attentionItems } from "../lib/attention.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { HOLD_LABEL, label, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
+import { projectFilter } from "../lib/project-filter.js";
 import { monogram, pageHead, rel, tag } from "../lib/ui.js";
 
 const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
@@ -116,12 +117,22 @@ function arrange(parent, nodes) {
 
 export default {
   title: () => "看板",
-  async load() {
-    const [board, roles, providers] = await Promise.all([get("/board"), get("/roles").catch(() => null), get("/providers").catch(() => null)]);
-    return { board, roles, providers };
+  async load(route) {
+    const project = route.query.get("project") ?? "";
+    // 先取完整的完成紀錄，避免其他專案的卡擠掉篩選結果。
+    const [board, projects, roles, providers] = await Promise.all([
+      get(project ? "/board?done=all" : "/board"),
+      get("/projects").catch(() => []),
+      get("/roles").catch(() => null),
+      get("/providers").catch(() => null),
+    ]);
+    return { board, projects, project, roles, providers };
   },
   mount(root) {
     const status = h("div", { class: "page-actions" });
+    const filter = projectFilter((project) => {
+      location.hash = project ? `/board?${new URLSearchParams({ project })}` : "/board";
+    });
     const banner = h("div", { class: "banner tone-bad board-banner", hidden: true }, icon("alert", 16),
       h("span", null, "派工已暫停：進行中的工作會做完，但不會再領新卡。"),
       action({
@@ -134,13 +145,14 @@ export default {
     const grid = h("div", { class: "board", hidden: true });
     const blank = h("div", { hidden: true }, empty("inbox", "看板上還沒有卡片", "到對話告訴調度助理你想完成什麼，它開的卡會出現在這裡。"),
       h("div", { class: "board-start" }, h("a", { class: "btn btn-primary", href: "#/chat" }, "開始對話")));
-    root.append(pageHead("看板", null, status), banner, todo.root, tabs, grid, blank);
+    const projectBlank = h("div", { hidden: true }, empty("inbox", "這個專案還沒有卡片", "可以從上方切換專案，或查看全部專案。"));
+    root.append(pageHead("看板", null, filter.element, status), banner, todo.root, tabs, grid, blank, projectBlank);
 
     const columns = new Map(COLUMNS.map((state) => {
       const count = h("span", { class: "col-count" });
       const body = h("div", { class: "col-body" });
       const none = h("p", { class: "col-empty" }, EMPTY_TEXT[state]);
-      const more = h("a", { class: "col-more", href: `#/history?state=${state}` });
+      const more = h("a", { class: "col-more" });
       const node = h("section", { class: cls("col", `is-${state}`), "aria-label": STATE_LABEL[state] },
         h("header", { class: "col-head" }, h("span", { class: `dot st-${state}` }), h("h2", null, STATE_LABEL[state]), count), body);
       grid.append(node);
@@ -165,13 +177,14 @@ export default {
     }
 
     function draw() {
-      const { board, runs } = latest;
+      const { board, project, runs } = latest;
       const all = COLUMNS.flatMap((state) => board.cards[state] ?? []);
       const showProject = new Set(all.map((card) => card.project)).size > 1;
       const focused = grid.contains(document.activeElement) ? document.activeElement.dataset.key : null;
       const alive = new Set();
       grid.hidden = tabs.hidden = !all.length;
-      blank.hidden = Boolean(all.length);
+      blank.hidden = Boolean(project || all.length);
+      projectBlank.hidden = !project || Boolean(all.length);
       if (!picked) choose(FIRST_ON_PHONE.find((state) => board.cards[state]?.length) ?? "queued");
       for (const [state, column] of columns) {
         const list = board.cards[state] ?? [];
@@ -191,6 +204,9 @@ export default {
         });
         if (!nodes.length) nodes.push(column.none);
         if (total > shown.length) {
+          const query = new URLSearchParams({ state });
+          if (project) query.set("project", project);
+          column.more.href = `#/history?${query}`;
           column.more.textContent = `另有 ${total - shown.length} 張`;
           nodes.push(column.more);
         }
@@ -223,7 +239,7 @@ export default {
       moving.finished.then(finish, finish);
     }
 
-    const update = ({ board, roles, providers }) => {
+    const update = ({ board, projects, project, roles, providers }) => {
       const nextStatus = `${board.stopped}|${board.review_enabled}`;
       if (nextStatus !== statusKey) {
         statusKey = nextStatus;
@@ -233,10 +249,15 @@ export default {
         );
         banner.hidden = !board.stopped;
       }
-      todo.update(attentionItems({ board, roles, providers }));
-      latest = { board, runs: liveRuns(board.active_runs) };
+      filter.update(projects, COLUMNS.flatMap((state) => board.cards[state] ?? []), project);
+      const scoped = project ? { ...board, counts: null, cards: Object.fromEntries(
+        COLUMNS.map((state) => [state, (board.cards[state] ?? []).filter((card) => card.project === project)]),
+      ) } : board;
+      todo.update(attentionItems({ board: scoped, roles, providers }));
+      latest = { board: scoped, project, runs: liveRuns(board.active_runs) };
       commit();
     };
+    update.route = () => { picked = false; };
     update.dispose = () => moving?.skipTransition();
     return update;
   },

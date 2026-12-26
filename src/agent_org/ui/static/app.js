@@ -10,13 +10,12 @@ import accounts from "./pages/accounts.js";
 import board from "./pages/board.js";
 import chat from "./pages/chat.js";
 import history from "./pages/history.js";
-import projects from "./pages/projects.js";
 import roles from "./pages/roles.js";
 import settings from "./pages/settings.js";
 import usage from "./pages/usage.js";
 
 const POLL_MS = 5000;
-const PAGES = { chat, projects, board, history, accounts, roles, usage, settings };
+const PAGES = { chat, board, history, accounts, roles, usage, settings };
 
 const view = document.getElementById("view");
 const offline = document.getElementById("offline");
@@ -37,6 +36,8 @@ function parseRoute(hash = location.hash) {
     parts = []; // 網址編碼不完整時回到首頁。
   }
   const [name, ...rest] = parts;
+  // 舊的專案連結仍可開啟設定中的專案管理。
+  if (name === "projects") return { name: "settings", param: "projects", query: new URLSearchParams(query) };
   return {
     name: Object.hasOwn(PAGES, name) ? name : "chat",
     param: rest.join("/") || null,

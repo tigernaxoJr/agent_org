@@ -1,10 +1,11 @@
-// 設定包含派工、外部 agent、執行資料與操作紀錄。
+// 設定包含派工、專案管理、外部 agent、執行資料與操作紀錄。
 
 import { get, post } from "../lib/api.js";
 import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { cls, empty, h } from "../lib/dom.js";
 import { clock, full } from "../lib/format.js";
 import { pageHead, section } from "../lib/ui.js";
+import projects from "./projects.js";
 import { agentAccess } from "./settings-agents.js";
 
 const ACTION_LABEL = {
@@ -36,7 +37,7 @@ function targetLink(target) {
   const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
   if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
   if (kind === "role") return h("a", { class: "mono link", href: "#/roles" }, id);
-  if (kind === "project") return h("a", { class: "mono link", href: "#/projects" }, id);
+  if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
   if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");
   return h("span", { class: "muted" }, target === "runner:runtime" ? "執行資料" : kind === "runner" ? "Runner 設定" : kind === "board" ? "看板設定" : target);
@@ -169,12 +170,14 @@ function runtimeManagement() {
 }
 
 export default {
-  title: () => "設定",
-  load: async () => {
+  title: (route) => route.param === "projects" ? projects.title() : "設定",
+  load: async (route) => {
+    if (route.param === "projects") return projects.load();
     const [settings, audit] = await Promise.all([get("/settings"), get("/audit")]);
     return { settings, audit };
   },
-  mount(root) {
+  mount(root, route) {
+    if (route.param === "projects") return projects.mount(root);
     const body = h("div", { class: "page-body" });
     const runtime = runtimeManagement();
     const agents = agentAccess();
@@ -368,6 +371,8 @@ export default {
             ),
           ),
         ),
+        section("專案管理", null,
+          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "管理已登記的 Git 專案")),
         section("外部 agent", null, agents.element),
         section("執行資料", null, runtime.element),
         section("操作紀錄", data.audit.length ? `最近 ${data.audit.length} 筆，來自這個介面、調度助理與外部 agent` : null, auditTable(data.audit)),

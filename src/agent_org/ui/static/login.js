@@ -29,7 +29,12 @@ form.addEventListener("submit", async (event) => {
       password.select();
       return;
     }
-    location.replace(location.pathname.endsWith("/login") ? "./" : location.href);
+    if (location.pathname.endsWith("/login")) {
+      location.replace("./");
+    } else {
+      // With a hash route, replacing the same URL can leave the login document in place.
+      location.reload();
+    }
   } catch {
     errorBox.textContent = "無法連線到 Agent Org，請稍後再試。";
     errorBox.hidden = false;

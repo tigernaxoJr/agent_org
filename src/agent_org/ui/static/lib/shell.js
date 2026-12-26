@@ -13,7 +13,6 @@ const NAV = [
   ["history", "任務歷史", "history", "歷史"],
   null,
   ["roles", "職位", "roles"],
-  ["projects", "專案", "projects"],
   ["accounts", "帳號與額度", "accounts", "帳號"],
   ["usage", "用量", "usage"],
   ["settings", "設定", "settings"],
@@ -173,7 +172,6 @@ export function createShell({ openPalette }) {
           "aria-current": REST.some(([name]) => name === route?.name) ? "page" : null, onclick: () => sheet.showModal(),
         }, icon("more", 20), "更多", badge(rest)),
       );
-      document.getElementById("topbar-title").textContent = PAGE_LIST.find(([name]) => name === route?.name)?.[1] ?? "Agent Org";
     }
     const rows = crewRows(data.board, data.roles);
     const nextCrew = JSON.stringify(rows);
@@ -194,6 +192,8 @@ export function createShell({ openPalette }) {
     setRoute(next) {
       route = next;
       document.body.dataset.page = next.name;
+      document.getElementById("topbar-title").textContent = next.name === "settings" && next.param === "projects"
+        ? "專案管理" : PAGE_LIST.find(([name]) => name === next.name)?.[1] ?? "Agent Org";
       draw();
     },
     // 某個端點暫時讀不到時，保留上一次的結果。

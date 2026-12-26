@@ -18,6 +18,7 @@ import {
   TIER_LABEL,
   totalTokens,
 } from "../lib/format.js";
+import { projectFilter } from "../lib/project-filter.js";
 import { figures, keyValues, mono, pageHead, roleCell, section, segmented, statePill, tag } from "../lib/ui.js";
 
 const dayFormat = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric" });
@@ -29,19 +30,27 @@ const PLACE = Object.fromEntries(["claimed", "in_review", "blocked", "queued", "
 
 function readFilters(route) {
   const state = route.query.get("state");
-  return { state: STATES.includes(state) ? state : "all", unreviewed: route.query.get("review") === "skipped", text: route.query.get("q") ?? "" };
+  return {
+    state: STATES.includes(state) ? state : "all",
+    project: route.query.get("project") ?? "",
+    unreviewed: route.query.get("review") === "skipped",
+    text: route.query.get("q") ?? "",
+  };
 }
 
 function mountIndex(root, route) {
   let cards = null;
+  let projects = [];
   let filters = readFilters(route);
   const input = h("input", { class: "search", type: "search", value: filters.text, placeholder: "搜尋標題、ID、專案或職位", "aria-label": "搜尋卡片" });
+  const projectPicker = projectFilter((project) => change({ project }));
   const controls = h("div", { class: "history-filters" });
   const list = h("div", { class: "page-body" });
 
   const matches = (card, state = filters.state) => {
     const needle = filters.text.trim().toLowerCase();
     return (state === "all" || card.state === state) &&
+      (!filters.project || card.project === filters.project) &&
       (!filters.unreviewed || card.review_skipped) &&
       (!needle || [card.id, card.title, card.project, card.role_id].some((value) => value?.toLowerCase().includes(needle)));
   };
@@ -51,6 +60,7 @@ function mountIndex(root, route) {
     filters = { ...filters, ...next };
     const query = new URLSearchParams();
     if (filters.state !== "all") query.set("state", filters.state);
+    if (filters.project) query.set("project", filters.project);
     if (filters.unreviewed) query.set("review", "skipped");
     if (filters.text.trim()) query.set("q", filters.text.trim());
     window.history.replaceState(null, "", `#/history${query.size ? `?${query}` : ""}`);
@@ -73,6 +83,7 @@ function mountIndex(root, route) {
 
   function draw() {
     if (!cards) return;
+    projectPicker.update(projects, cards, filters.project);
     const count = (state) => cards.filter((card) => matches(card, state)).length;
     swap(controls,
       segmented("依狀態篩選", [["all", "全部", count("all")], ...["queued", "claimed", "in_review", "blocked", "done"].map((state) => [state, STATE_LABEL[state], count(state)])], filters.state, (state) => change({ state })),
@@ -89,13 +100,14 @@ function mountIndex(root, route) {
           h("thead", null, h("tr", null, ["卡片", "狀態", "職位", "專案", "等級", "驗收"].map((text) => h("th", { class: ["專案", "等級"].includes(text) ? "is-wide" : null }, text)))),
           h("tbody", null, rows.map(row))))
       : [empty("search", "沒有符合條件的卡片", "換個關鍵字，或清除篩選再試一次。"),
-         h("div", { class: "history-clear" }, h("button", { type: "button", class: "btn btn-quiet", onclick: () => ((input.value = ""), change({ state: "all", unreviewed: false, text: "" })) }, "清除篩選"))]);
+         h("div", { class: "history-clear" }, h("button", { type: "button", class: "btn btn-quiet", onclick: () => ((input.value = ""), change({ state: "all", project: "", unreviewed: false, text: "" })) }, "清除篩選"))]);
   }
 
   input.addEventListener("input", () => change({ text: input.value }));
-  root.append(pageHead("任務歷史", null, input), controls, list);
-  const update = (data) => {
-    cards = STATES.flatMap((state) => data.cards[state] ?? []).sort((x, y) => PLACE[x.state] - PLACE[y.state] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
+  root.append(pageHead("任務歷史", null, projectPicker.element, input), controls, list);
+  const update = ({ board, projects: registered }) => {
+    projects = registered;
+    cards = STATES.flatMap((state) => board.cards[state] ?? []).sort((x, y) => PLACE[x.state] - PLACE[y.state] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
     draw();
   };
   update.route = (next) => {
@@ -360,6 +372,10 @@ function mountCard(root, route) {
 
 export default {
   title: (route) => (route.param ? `${route.param} · 任務歷史` : "任務歷史"),
-  load: (route) => (route.param ? get(`/card_history/${encodeURIComponent(route.param)}`) : get("/board?done=all")),
+  async load(route) {
+    if (route.param) return get(`/card_history/${encodeURIComponent(route.param)}`);
+    const [board, projects] = await Promise.all([get("/board?done=all"), get("/projects").catch(() => [])]);
+    return { board, projects };
+  },
   mount: (root, route) => (route.param ? mountCard(root, route) : mountIndex(root, route)),
 };

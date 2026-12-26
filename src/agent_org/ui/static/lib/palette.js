@@ -22,6 +22,7 @@ function cardItems(board) {
 const PAGE_ITEMS = PAGE_LIST.map(([name, text, iconName]) => ({
   group: "頁面", title: text, text: `${text} ${name}`.toLowerCase(), icon: iconName, href: `#/${name}`,
 }));
+PAGE_ITEMS.push({ group: "頁面", title: "專案管理", text: "專案管理 設定 projects", icon: "projects", href: "#/settings/projects" });
 const THEME_ITEMS = [["light", "切換為淺色", "sun"], ["dark", "切換為深色", "moon"], ["auto", "主題跟隨系統", "auto"]].map(([value, title, iconName]) => ({
   group: "主題", title, text: `${title} 主題 theme ${value}`, icon: iconName, run: () => setTheme(value),
 }));

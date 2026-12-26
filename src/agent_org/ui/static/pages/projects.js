@@ -125,7 +125,7 @@ export function projectList(onRemoved) {
 }
 
 export default {
-  title: () => "專案",
+  title: () => "專案管理 · 設定",
   load: () => get("/projects"),
   mount(view) {
     let projects = [];
@@ -138,7 +138,8 @@ export default {
       list.update(projects);
     });
     view.append(
-      pageHead("專案", null, h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
+      h("a", { class: "back", href: "#/settings" }, icon("arrow", 15), "設定"),
+      pageHead("專案管理", null, h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
       h("div", { class: "page-body projects-layout" },
         section("已登記", null, list.root),
         section("登記新專案", null, form),
