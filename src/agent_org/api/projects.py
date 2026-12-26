@@ -4,8 +4,12 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -102,7 +106,7 @@ def public_project(project: Project) -> dict[str, Any]:
 def _default_branch(repo: Path) -> str:
     top = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
     if not top or Path(top).resolve() != repo:
-        raise ValueError("請選擇 Git 工作目錄的根資料夾。")
+        raise ValueError("請選擇專案的根資料夾。")
     remote = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
     local = git(repo, "symbolic-ref", "--short", "HEAD", check=False)
     for branch in dict.fromkeys((
@@ -110,7 +114,7 @@ def _default_branch(repo: Path) -> str:
     )):
         if branch and git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
             return branch
-    raise ValueError("Git 儲存庫的本機預設分支須至少有一筆提交。")
+    raise ValueError("專案須至少有一個已儲存的版本，才能匯入。")
 
 
 def detect_commands(repo: Path) -> dict[str, str]:
@@ -157,15 +161,51 @@ def _command_field(body: dict[str, Any], name: str) -> str | None:
     return value.strip() or None
 
 
+@contextmanager
+def _empty_project_folder(target: Path) -> Iterator[None]:
+    collision = "工作區已有同名資料夾。請換一個專案代號，或從專案管理匯入。"
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(collision)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".agent-org-project-", dir=target.parent) as staging:
+        stage = Path(staging)
+        try:
+            git(stage, "init", "--initial-branch=main")
+            git(
+                stage, "-c", "user.name=Agent Org", "-c", "user.email=runner@agent-org.invalid",
+                "commit", "--allow-empty", "-m", "Initialize project",
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError("無法啟用本機版本控制，請確認 Agent Org 能寫入工作區。") from error
+        try:
+            target.mkdir()
+        except FileExistsError as error:
+            raise FileExistsError(collision) from error
+        metadata = stage / ".git"
+        try:
+            metadata.rename(target / ".git")
+            yield
+        except BaseException:
+            if not metadata.exists():
+                with suppress(OSError):
+                    (target / ".git").rename(metadata)
+            with suppress(OSError):
+                target.rmdir()
+            raise
+
+
 def add_project(config_path: Path, root: Path, runtime: Path, body: dict[str, Any]) -> Project:
     project_id, repo = body.get("id"), body.get("repo")
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
-        raise ValueError("專案 ID 須使用小寫英文字母、數字或連字號。")
+        raise ValueError("專案代號須使用小寫英文字母、數字或連字號。")
+    create_empty = body.get("create_empty", False)
+    if not isinstance(create_empty, bool) or (create_empty and repo is not None):
+        raise ValueError("請選擇建立空白專案或匯入現有專案。")
     repo = pasted_path(repo) if isinstance(repo, str) else ""
     remote = is_git_url(repo)
-    if not remote and ("\0" in repo or not Path(repo).is_absolute()):
-        raise ValueError("請輸入本機 Git 儲存庫的絕對路徑，或有效的 Git 儲存庫網址（https:// 或 ssh://）。")
-    if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge"}:
+    if not create_empty and not remote and ("\0" in repo or not Path(repo).is_absolute()):
+        raise ValueError("請輸入專案資料夾的絕對路徑，或有效的遠端網址。")
+    if set(body) - {"id", "repo", "test", "lint", "setup", "auto_merge", "create_empty"}:
         raise ValueError("專案表單含有未知欄位。")
     auto_merge = body.get("auto_merge", True)
     if not isinstance(auto_merge, bool):
@@ -175,33 +215,33 @@ def add_project(config_path: Path, root: Path, runtime: Path, body: dict[str, An
     except (TypeError, ValueError, yaml.YAMLError) as error:
         raise ValueError("現有的 projects.yaml 內容不正確，請先修正它再登記專案。") from error
     if project_id in entries:
-        raise FileExistsError("這個專案 ID 已被使用。")
+        raise FileExistsError("這個專案代號已被使用。")
+    supplied = {name: _command_field(body, name) for name in ("setup", "test", "lint")}
+    target = workspace_dir(runtime) / project_id if create_empty or remote else Path(repo)
+    resolved = target.resolve()
+    if resolved.is_relative_to(runtime) or runtime.is_relative_to(resolved):
+        raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
     if remote:
-        destination = (workspace_dir(runtime) / project_id).resolve()
-        if destination.is_relative_to(runtime) or runtime.is_relative_to(destination):
-            raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
-        target = _clone_repo(repo, destination)
-    else:
-        target = Path(repo).resolve()
-        if target.is_relative_to(runtime) or runtime.is_relative_to(target):
-            raise ValueError("專案與執行資料須放在不同的目錄，且彼此不能包含。")
-    try:
-        branch = _default_branch(target)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError("請選擇可存取的本機 Git 工作目錄。") from error
-    detected = detect_commands(target)
-    commands = {
-        name: value if (value := _command_field(body, name)) is not None else detected.get(name, "")
-        for name in ("setup", "test", "lint")
-    }
-    entry: dict[str, Any] = {
-        "id": project_id,
-        "repo": str(target),
-        "default_branch": branch,
-        "auto_merge": auto_merge,
-        **commands,
-    }
-    SettingsStore.for_config(config_path).add_project(entry)
+        target = _clone_repo(repo, resolved)
+    elif not create_empty:
+        target = resolved
+    with _empty_project_folder(target) if create_empty else nullcontext():
+        try:
+            branch = _default_branch(target)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError("請選擇可存取且已啟用版本控制的資料夾。") from error
+        detected = detect_commands(target)
+        commands = {
+            name: value if value is not None else detected.get(name, "")
+            for name, value in supplied.items()
+        }
+        SettingsStore.for_config(config_path).add_project({
+            "id": project_id,
+            "repo": str(target),
+            "default_branch": branch,
+            "auto_merge": auto_merge,
+            **commands,
+        })
     return Project(
         id=project_id,
         repo=target,
@@ -215,6 +255,69 @@ def add_project(config_path: Path, root: Path, runtime: Path, body: dict[str, An
 
 class ProjectBusy(ValueError):
     pass
+
+
+def _project_repo(root: Path, config_path: Path, project_id: str) -> Path:
+    project = load_effective_projects(root, config_path).get(project_id)
+    if project is None:
+        raise KeyError("找不到這個專案。")
+    try:
+        resolved = git(project.repo, "rev-parse", "--show-toplevel").stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("無法開啟這個專案的本機資料夾。") from error
+    if Path(resolved).resolve() != project.repo.resolve():
+        raise ValueError("這個專案沒有可設定連線的本機版本紀錄。")
+    return project.repo
+
+
+def _remote_address(value: object) -> str:
+    invalid = "請填寫完整的遠端專案網址。"
+    if not isinstance(value, str) or not is_git_url(value.strip()):
+        raise ValueError(invalid)
+    address = value.strip()
+    if len(address) > 2000 or "?" in address or "#" in address:
+        raise ValueError("請使用原始專案網址，存取憑證由執行環境提供。")
+    if "://" in address:
+        try:
+            url = urlsplit(address)
+            port = url.port
+        except ValueError:
+            raise ValueError(invalid) from None
+        if not url.hostname or not url.path.strip("/") or port == 0:
+            raise ValueError(invalid)
+        if url.password is not None or (url.scheme != "ssh" and url.username is not None):
+            raise ValueError("請使用原始專案網址，存取憑證由執行環境提供。")
+    return address
+
+
+def _origin_address(repo: Path) -> str:
+    result = git(repo, "config", "--local", "--get-all", "remote.origin.url", check=False)
+    if result.returncode not in (0, 1):
+        raise ValueError("目前無法讀取遠端設定。")
+    return result.stdout.partition("\n")[0].strip()
+
+
+def get_project_remote(root: Path, config_path: Path, project_id: str) -> dict[str, Any]:
+    repo = _project_repo(root, config_path, project_id)
+    address = _origin_address(repo)
+    try:
+        public_address = _remote_address(address)
+    except ValueError:
+        public_address = None
+    return {"configured": bool(address), "url": public_address}
+
+
+def set_project_remote(
+    root: Path, config_path: Path, project_id: str, address: object,
+) -> dict[str, Any]:
+    url = _remote_address(address)
+    repo = _project_repo(root, config_path, project_id)
+    operation = "set-url" if _origin_address(repo) else "add"
+    try:
+        git(repo, "remote", operation, "origin", url)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("無法儲存遠端伺服器設定。請確認專案資料夾可寫入。") from error
+    return {"configured": True, "url": url}
 
 
 def register_project(

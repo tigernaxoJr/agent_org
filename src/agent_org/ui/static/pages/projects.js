@@ -12,9 +12,11 @@ function field(name, label, props = {}, hint = null, hintId = null) {
   );
 }
 
-export function projectForm(onAdded) {
+export function projectForm(onAdded, { create = false, guided = false } = {}) {
   const error = h("div");
-  const submit = button("登記專案", { tone: "primary", iconName: "plus" });
+  const submitLabel = create ? "建立專案" : "匯入專案";
+  const idHint = create ? "new-project-id-hint" : "import-project-id-hint";
+  const submit = button(submitLabel, { tone: "primary", iconName: "plus" });
   submit.type = "submit";
   const commands = h("details", { class: "project-commands" },
     h("summary", null, icon("chevron", 14), "自訂指令（選填，留空會自動偵測）"),
@@ -24,16 +26,17 @@ export function projectForm(onAdded) {
       field("lint", "靜態檢查", { spellcheck: "false", placeholder: "例如 uv run ruff check" })),
   );
   const fields = h("fieldset", { class: "form-fields" },
-    field("repo", "Git 儲存庫（網址或本機路徑）", {
+    create ? null : field("repo", "專案資料夾或遠端網址", {
       required: true, "aria-describedby": "repo-hint", autocomplete: "off", spellcheck: "false",
-      placeholder: "https://github.com/owner/repo.git 或 /workspace/my-project",
-    }, "貼上 Git 網址會自動 clone 到工作區，也可以填本機工作目錄的絕對路徑。預設分支會自動偵測。", "repo-hint"),
-    field("id", "專案 ID", {
+      placeholder: "/workspace/my-project 或 https://example.com/team/project",
+    }, "填寫 Agent Org 可存取、已有版本紀錄的資料夾，或填遠端網址來複製專案。", "repo-hint"),
+    field("id", "專案代號", {
       required: true, maxlength: 64, pattern: "[a-z0-9][a-z0-9\\-]{0,63}", placeholder: "my-project",
       title: "以小寫英文字母或數字開頭，可包含連字號。", spellcheck: "false",
-    }),
-    commands,
-    h("label", { class: "project-toggle" },
+      "aria-describedby": idHint,
+    }, "使用小寫英文字母、數字和連字號。", idHint),
+    guided ? null : commands,
+    guided ? null : h("label", { class: "project-toggle" },
       h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true }),
       "驗收通過後自動合併",
     ),
@@ -54,21 +57,23 @@ export function projectForm(onAdded) {
     event.preventDefault();
     if (fields.disabled) return;
     const data = new FormData(form);
-    const body = { id: data.get("id").trim(), repo: data.get("repo").trim(), auto_merge: data.has("auto_merge") };
+    const body = { id: data.get("id").trim() };
+    if (!guided) body.auto_merge = data.has("auto_merge");
+    if (create) body.create_empty = true;
+    else body.repo = data.get("repo").trim();
     for (const name of ["setup", "test", "lint"]) {
-      const command = data.get(name).trim();
+      const command = data.get(name)?.trim();
       if (command) body[name] = command;
     }
     fields.disabled = true;
-    const isUrl = /^(?:https?:\/\/|ssh:\/\/|git@)/i.test(body.repo);
-    submit.lastChild.textContent = isUrl ? "Clone 並登記中…" : "登記中…";
+    submit.lastChild.textContent = create ? "建立中…" : "匯入中…";
     error.replaceChildren();
     try {
       const project = await post("/projects", body);
       form.reset();
       commands.open = false;
       onAdded(project);
-      toast("專案已登記");
+      toast(create ? "專案已建立" : "專案已匯入");
       requestRefresh();
     } catch (failure) {
       if (["setup", "test", "lint"].some((name) => body[name])) commands.open = true;
@@ -78,13 +83,73 @@ export function projectForm(onAdded) {
       }));
     } finally {
       fields.disabled = false;
-      submit.lastChild.textContent = "登記專案";
+      submit.lastChild.textContent = submitLabel;
     }
   });
   return form;
 }
 
-export function projectList(onRemoved) {
+function remoteSettings(project) {
+  const path = `/projects/${encodeURIComponent(project.id)}/remote`;
+  const status = h("p", { class: "form-hint", role: "status" });
+  const error = h("div");
+  const submit = button("儲存遠端設定", { tone: "quiet" });
+  submit.type = "submit";
+  const fields = h("fieldset", { class: "form-fields", disabled: true },
+    field("url", "遠端網址", { required: true, autocomplete: "off", spellcheck: "false", maxlength: 2000,
+      placeholder: "https://example.com/team/project" }, "私有專案的存取權限由 Agent Org 的執行環境提供。"),
+    error,
+    h("div", { class: "form-actions" }, submit),
+  );
+  const form = h("form", { autocomplete: "off" }, fields);
+  const input = form.elements.namedItem("url");
+  const panel = h("details", { class: "project-commands" },
+    h("summary", null, icon("chevron", 14), "遠端伺服器"),
+    h("div", null, status, form),
+  );
+  let loaded = false;
+  let loading = false;
+
+  function display({ configured, url }) {
+    status.textContent = !configured ? "尚未設定遠端伺服器。"
+      : url ? "已設定遠端伺服器。" : "已有遠端設定，可填入新網址更新。";
+    input.value = url ?? "";
+  }
+
+  panel.addEventListener("toggle", async () => {
+    if (!panel.open || loaded || loading) return;
+    loading = true;
+    status.textContent = "正在讀取遠端設定…";
+    error.replaceChildren();
+    try {
+      display(await get(path));
+      loaded = true;
+      fields.disabled = false;
+    } catch (failure) {
+      status.textContent = "關閉並重新展開即可再試。";
+      error.replaceChildren(errorBlock({ message: publicText(failure.message) }));
+    } finally {
+      loading = false;
+    }
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (fields.disabled) return;
+    fields.disabled = true;
+    error.replaceChildren();
+    try {
+      display(await post(path, { url: input.value.trim() }));
+      toast("已儲存遠端設定");
+    } catch (failure) {
+      error.replaceChildren(errorBlock({ message: publicText(failure.message) }));
+    } finally {
+      fields.disabled = false;
+    }
+  });
+  return panel;
+}
+
+export function projectList(onRemoved, { manageRemote = false } = {}) {
   const root = h("div", { class: "project-list" });
   const keep = keeper();
   let json;
@@ -118,8 +183,9 @@ export function projectList(onRemoved) {
               }))),
             h("dl", { class: "project-checks" }, [["安裝", project.setup], ["測試", project.test], ["檢查", project.lint]]
               .map(([label, command]) => h("div", null, h("dt", null, label), h("dd", null, command ? h("code", null, publicText(command)) : h("span", { class: "muted" }, "未設定"))))),
+            manageRemote && project.repo_exists !== false ? keep(`remote:${project.id}`, () => remoteSettings(project)) : null,
           )))
-        : empty("projects", "還沒有登記專案", "請從右側表單貼上 Git 網址或填寫本機路徑來登記第一個專案，登記後調度助理才能派工。"));
+        : empty("projects", "還沒有專案", "建立空白專案或匯入已有版本紀錄的專案，即可開始交辦。"));
     },
   };
 }
@@ -127,22 +193,26 @@ export function projectList(onRemoved) {
 export default {
   title: () => "專案管理 · 設定",
   load: () => get("/projects"),
-  mount(view) {
+  mount(view, route) {
     let projects = [];
     const list = projectList((removedId) => {
       projects = projects.filter((item) => item.id !== removedId);
       list.update(projects);
-    });
-    const form = projectForm((project) => {
+    }, { manageRemote: true });
+    const onAdded = (project) => {
       projects = [...projects.filter((item) => item.id !== project.id), project];
       list.update(projects);
-    });
+    };
+    const importPanel = h("details", { class: "project-commands", open: route.query.has("import") },
+      h("summary", null, icon("chevron", 14), "匯入現有專案"),
+      h("div", null, projectForm(onAdded)),
+    );
     view.append(
       h("a", { class: "back", href: "#/settings" }, icon("arrow", 15), "設定"),
       pageHead("專案管理", null, h("a", { class: "btn btn-ghost", href: "#/chat?setup=1" }, "首次使用引導")),
       h("div", { class: "page-body projects-layout" },
-        section("已登記", null, list.root),
-        section("登記新專案", null, form),
+        section("我的專案", null, list.root),
+        section("建立空白專案", null, projectForm(onAdded, { create: true }), importPanel),
       ),
     );
     return (data) => {

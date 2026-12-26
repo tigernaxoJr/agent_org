@@ -325,6 +325,13 @@ def server(
                     LOG.exception("Request failed: GET %s", url.path)
                     self._json(500, {"error": "internal error"})
                 return
+            project_remote = re.fullmatch(r"/api/projects/([^/]+)/remote", url.path)
+            if project_remote:
+                try:
+                    self._json(200, actions.project_remote(unquote(project_remote[1])))
+                except ActionError as error:
+                    self._json(error.status, {"error": str(error)})
+                return
             if url.path == "/api/login/status":
                 session_id = parse_qs(url.query, max_num_fields=4).get("id", [""])[0]
                 status_data = actions.login_status(session_id) if session_id else None

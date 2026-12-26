@@ -29,10 +29,12 @@ from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api.projects import (
     ProjectBusy,
+    get_project_remote,
     pasted_path,
     public_project,
     register_project,
     remove_project,
+    set_project_remote,
 )
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
@@ -83,6 +85,7 @@ _ACTIONS = {
     "install_cli",
     "add_project",
     "remove_project",
+    "set_project_remote",
     "chat_send",
     "chat_stop",
     "chat_new",
@@ -264,6 +267,21 @@ class Actions:
             for project in load_effective_projects(self.root, self.config_path).values()
         ]
 
+    def project_remote(self, project_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            if body is None:
+                return get_project_remote(self.root, self.config_path, project_id)
+            if not self._config_matches():
+                raise ActionError(409, "無法寫入專案設定。")
+            result = set_project_remote(self.root, self.config_path, project_id, body.get("url"))
+        except KeyError as error:
+            raise ActionError(404, str(error.args[0])) from error
+        except (TypeError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError, yaml.YAMLError) as error:
+            message = str(error) if isinstance(error, ValueError) else "目前無法讀取或儲存遠端設定。"
+            raise ActionError(400, message) from error
+        self._audit("set_project_remote", f"project:{project_id}")
+        return result
+
     def onboarding(self) -> dict[str, Any]:
         _, role = api.role_package(self.root, "orchestrator", config_path=self.config_path)
         allowed = role["routing"]["allowed_cli"]
@@ -395,6 +413,8 @@ class Actions:
                 return self._add_project(body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "delete":
                 return self._remove_project(parts[1], body)
+            if len(parts) == 3 and parts[0] == "projects" and parts[2] == "remote":
+                return self.project_remote(parts[1], body)
             if parts[0] == "chat" and self.chat is not None:
                 return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")
@@ -439,7 +459,9 @@ class Actions:
         except ProjectBusy as error:
             raise ActionError(409, "專案設定正在更新，請稍後再試。") from error
         except FileExistsError as error:
-            raise ActionError(409, "這個專案 ID 已被使用。") from error
+            raise ActionError(409, str(error)) from error
+        except OSError as error:
+            raise ActionError(400, "無法寫入工作區。請確認資料夾的存取權限。") from error
         except (TypeError, ValueError) as error:
             raise ActionError(400, str(error)) from error
 

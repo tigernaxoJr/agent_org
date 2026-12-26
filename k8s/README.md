@@ -18,18 +18,27 @@ kubectl apply -k k8s/
 
 Ingress 已整合 k3s 預設的 Traefik（`/ai` → `/ai/` 轉址與去前綴）以及 `cert-manager` 的 `letsencrypt-dns` 自動 TLS。
 
-## 3. 同步原始碼到 `/app`
+## 3. 部署程式
 
-等 Pod 進入 `Running` 後，將專案檔打包傳進 `/app`（啟動腳本會自動執行 `uv sync --frozen --no-dev` 並啟動 `org start`）：
+更新既有部署時，在 repo 根目錄執行：
+
+```powershell
+uv run --no-sync python k8s/deploy.py
+```
+
+工具使用目前 `kubectl` context 的 `agent-org` Deployment。部署來源是 Git 已追蹤檔案的工作區內容，新程式檔先納入暫存即可。工具會等待任務及對話收尾、同步程式、重啟並驗證健康狀態及檔案校驗碼。Pod 上的專案、職位、本機設定及執行資料會保留。
+
+- 加 `--check` 可預覽會更新的檔案。
+- 驗證失敗時會嘗試還原程式。部署中斷後，等 Pod 可連線再加 `--recover` 還原。
+
+首次安裝時，等 Pod 進入 `Running` 後，將已版控的初始檔案傳進 `/app`。啟動腳本會自動安裝依賴並啟動服務。
 
 ```bash
-# 更新程式後重新同步並重啟
-tar --exclude='__pycache__' --exclude='runner/settings.db*' -czf /tmp/app.tar.gz \
+git archive --format=tar.gz -o /tmp/app.tar.gz HEAD \
   pyproject.toml uv.lock src schemas org-skills roles runner
 POD=$(kubectl -n agent-org get pod -l app=agent-org -o jsonpath='{.items[0].metadata.name}')
 kubectl -n agent-org cp /tmp/app.tar.gz "$POD:/tmp/app.tar.gz"
 kubectl -n agent-org exec "$POD" -- sh -c "tar -xzf /tmp/app.tar.gz -C /app && rm -f /tmp/app.tar.gz"
-kubectl -n agent-org rollout restart deploy/agent-org
 ```
 
 ## 4. 在網頁 UI 完成 CLI 登入與專案登記
@@ -38,4 +47,4 @@ kubectl -n agent-org rollout restart deploy/agent-org
 
 開啟 `https://home.tigernaxo.com/ai/`，使用 `admin` 與 Secret 設定的密碼登入後，即可全部從網頁操作：
 - **登入 CLI**：到「帳號與額度」頁（或首次使用引導）按「登入」，再依畫面開啟官方驗證頁。Codex 使用一般瀏覽器登入。完成官方授權後，即使瀏覽器顯示本機頁面無法連線，也可複製網址列的完整網址，貼回 Agent Org 並點「完成登入」。
-- **加入專案**：到「專案」頁直接貼上 Git 儲存庫網址（例如 `https://github.com/owner/repo.git`），系統會自動 `git clone` 到 `/workspace/<id>` 並偵測分支與指令。
+- **建立專案**：首次引導可直接在 `/workspace/<專案代號>` 建立空白專案並啟用本機版本控制。日後可從「設定 → 專案管理」匯入現有專案，或為個別專案設定遠端伺服器。

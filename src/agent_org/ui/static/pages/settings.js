@@ -18,6 +18,7 @@ const ACTION_LABEL = {
   install_cli: "安裝或更新 CLI",
   add_project: "登記專案",
   remove_project: "刪除專案",
+  set_project_remote: "設定遠端伺服器",
   propose_role: "提出職位草稿",
   chat_send: "送出訊息",
   chat_stop: "停止回覆",
@@ -177,7 +178,7 @@ export default {
     return { settings, audit };
   },
   mount(root, route) {
-    if (route.param === "projects") return projects.mount(root);
+    if (route.param === "projects") return projects.mount(root, route);
     const body = h("div", { class: "page-body" });
     const runtime = runtimeManagement();
     const agents = agentAccess();
@@ -372,7 +373,7 @@ export default {
           ),
         ),
         section("專案管理", null,
-          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "管理已登記的 Git 專案")),
+          h("a", { class: "btn btn-quiet", href: "#/settings/projects" }, "建立或管理專案")),
         section("外部 agent", null, agents.element),
         section("執行資料", null, runtime.element),
         section("操作紀錄", data.audit.length ? `最近 ${data.audit.length} 筆，來自這個介面、調度助理與外部 agent` : null, auditTable(data.audit)),

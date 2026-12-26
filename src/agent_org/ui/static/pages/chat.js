@@ -60,18 +60,20 @@ function onboarding() {
   const form = projectForm((project) => {
     projects = [...projects.filter((item) => item.id !== project.id), project];
     list.update(projects);
-  });
+  }, { create: true, guided: true });
   const login = h("div", { class: "guide-body" });
   const registered = h("div", { class: "guide-registered" }, list.root);
   const bodies = {
     login,
     project: h("div", { class: "guide-body" },
-      h("p", null, "登記一個本機 Git 儲存庫，AI 員工會在它的獨立工作目錄裡做事。"), form),
+      h("p", null, "建立空白專案，系統會啟用本機版本控制。AI 員工會在獨立的工作目錄處理任務。"),
+      form,
+      h("a", { class: "link", href: "#/settings/projects?import=1" }, "匯入現有專案")),
     chat: h("div", { class: "guide-body" },
       h("p", null, "告訴調度助理你想達成什麼，它會拆成卡片並派給合適的職位。"),
       h("a", { class: "btn btn-primary guide-start", href: "#/chat" }, "開始對話")),
   };
-  const titles = { login: "登入至少一家 AI CLI", project: "登記專案", chat: "開始對話" };
+  const titles = { login: "登入 AI 帳號", project: "建立專案", chat: "開始對話" };
   const steps = new Map(Object.keys(titles).map((id, index) => {
     const mark = h("span", { class: "guide-mark" });
     const note = h("span", { class: "sr-only" });
@@ -110,7 +112,7 @@ function onboarding() {
       if (current === "login" && providerKey !== key) {
         providerKey = key;
         login.replaceChildren(
-          h("p", null, "選擇要登入的 CLI，再依畫面指示完成官方登入。登入後會自動進到下一步。"),
+          h("p", null, "選擇要登入的 AI 服務，再依畫面指示完成登入。登入後會自動進到下一步。"),
           h("div", { class: "guide-providers" }, names.map((name) => h("div", { class: "guide-provider" },
             h("div", null, h("strong", null, PROVIDER_LABELS[name]), h("span", null, PROVIDER_NOTES[name])),
             loginControl(name, "default", "unknown", PROVIDER_LABELS[name]),

@@ -253,6 +253,60 @@ def test_onboarding_and_project_registration(org, tmp_path):
         )
 
 
+def test_empty_project_creation_and_optional_remote_settings(org, tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    existing = workspace / "already-here"
+    existing.mkdir(parents=True)
+    existing_file = existing / "notes.txt"
+    existing_file.write_text("existing data", encoding="utf-8")
+    monkeypatch.setenv("ORG_WORKSPACE_DIR", str(workspace))
+
+    with running(org) as client:
+        status, created, _ = client.post("/projects", {"id": "first", "create_empty": True})
+        assert status == 201
+        assert created["id"] == "first" and created["default_branch"] == "main"
+        repo = workspace / "first"
+        initial_version = git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert initial_version
+        assert not git(repo, "ls-tree", "--name-only", "HEAD").stdout
+        worktree = tmp_path / "first-worktree"
+        git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+        assert git(worktree, "rev-parse", "HEAD").stdout.strip() == initial_version
+        assert client.get("/onboarding")[1]["steps"][1]["done"]
+        assert client.get("/projects/first/remote") == (200, {"configured": False, "url": None})
+
+        url = "https://example.invalid/team/first"
+        assert client.post("/projects/first/remote", {"url": url})[:2] == (
+            200, {"configured": True, "url": url},
+        )
+        assert client.get("/projects/first/remote") == (200, {"configured": True, "url": url})
+        assert git(repo, "rev-parse", "HEAD").stdout.strip() == initial_version
+
+        replacement = "ssh://git@example.invalid/team/first"
+        assert client.post("/projects/first/remote", {"url": replacement})[0] == 200
+        assert git(repo, "remote", "get-url", "origin").stdout.strip() == replacement
+        credential_url = "https://fixture:private-value@example.invalid/team/first"
+        assert client.post("/projects/first/remote", {"url": credential_url})[0] == 400
+        assert git(repo, "remote", "get-url", "origin").stdout.strip() == replacement
+        git(repo, "remote", "set-url", "origin", credential_url)
+        assert client.get("/projects/first/remote") == (200, {"configured": True, "url": None})
+        audit = client.get("/audit")[1]
+        assert any(row["action"] == "set_project_remote" for row in audit)
+        assert url not in json.dumps(audit) and replacement not in json.dumps(audit)
+
+        assert client.post("/projects", {"id": "already-here", "create_empty": True})[0] == 409
+        assert existing_file.read_text(encoding="utf-8") == "existing data"
+        assert not (existing / ".git").exists()
+        assert client.post("/projects", {"id": "first", "create_empty": True})[0] == 409
+
+        def reject_registration(*args):
+            raise FileExistsError("Registration conflict")
+
+        monkeypatch.setattr("agent_org.api.projects.SettingsStore.add_project", reject_registration)
+        assert client.post("/projects", {"id": "not-added", "create_empty": True})[0] == 409
+        assert not (workspace / "not-added").exists()
+
+
 def test_delete_project_rejects_active_run_and_yaml_only(org, card, tmp_path):
     target = tmp_path / "product"
     target.mkdir()
