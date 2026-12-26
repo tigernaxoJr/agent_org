@@ -301,6 +301,45 @@ class Probed(ProfileAdapter):
         return ()
 
 
+def test_unknown_quota_does_not_overtake_the_fallback_order(tmp_path, card):
+    registry = AdapterRegistry()
+    for name in ("codex", "claude", "agy"):
+        def create(name=name):
+            adapter = FakeAdapter([])
+            adapter.provider = name
+            return adapter
+
+        registry.register(name, create)
+    providers = tmp_path / "org" / "runner" / "providers.yaml"
+    providers.parent.mkdir(parents=True)
+    tiers = {"tiers": {"medium": {"model": "fixed"}}}
+    providers.write_text(yaml.safe_dump({
+        "tiers": ["high", "medium", "low"],
+        "providers": dict.fromkeys(("codex", "claude", "agy"), tiers),
+    }), encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    router = ProviderRouter(
+        tmp_path / "org", RunnerConfig(runtime, Limits(1000, 1000, 1)), registry,
+        store=Board(runtime / "board.db"),
+    )
+    for name in ("codex", "claude", "agy"):
+        router.enabled[name] = "1.0.0", registry.get(name).capabilities
+        router.state.auth(name, "default", None, True)
+    router.state.quota("codex", "default", (Quota("5h", 0, time() + 60),), source="probe", low_at=0.2)
+    router.state.quota("agy", "default", (Quota("5h", 1),), source="probe", low_at=0.2)
+    role = {
+        "id": card["role_id"], "version": "1",
+        "routing": {
+            "model_tier": "medium", "allowed_cli": ["codex", "claude", "agy"],
+            "preferred_cli": "codex", "fallback_cli": "claude",
+        },
+        "session": {"reuse": "none", "max_idle_seconds": 60, "rotate_after_compactions": 3},
+        "tools": {"allow": [], "deny": []},
+    }
+    # Claude reports its quota only after a run, so nothing is known about it yet.
+    assert router.select(role, card, tmp_path)[0].adapter.provider == "claude"
+
+
 def test_probes_are_shared_reused_and_do_not_wait_for_quota(tmp_path):
     codex, claude = Probed("codex"), Probed("claude")
     codex.waits["quota"], hold = Event(), Event()

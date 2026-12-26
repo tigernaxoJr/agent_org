@@ -591,7 +591,7 @@ class ProviderRouter:
                     provider == "fake",
                     not resume,
                     not fork,
-                    headroom < 0 or account["auth_status"] != "ok",
+                    account["auth_status"] != "ok",
                     preferences.index(provider)
                     if provider in preferences
                     else len(preferences),
