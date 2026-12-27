@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from threading import Event, Timer
 from time import monotonic
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -29,11 +28,11 @@ _PAGE_TIMEOUT = 15  # for each wait
 _PAGE_DEADLINE = 45  # for a whole answer
 
 
-def _cut(connection: socket.socket, late: Event) -> None:
-    """End a transfer that another thread waits for."""
-    late.set()
-    with suppress(OSError):
-        socket.socket.shutdown(connection, socket.SHUT_RDWR)
+def _remaining(deadline: float, url: str) -> float:
+    left = deadline - monotonic()
+    if left <= 0:
+        raise ValueError(f"{url} 太久沒有傳完。")
+    return min(_PAGE_TIMEOUT, left)
 
 
 def fetch(url: str) -> str:
@@ -42,7 +41,7 @@ def fetch(url: str) -> str:
         parts = urlsplit(url)
         host = parts.hostname or ""
         connection = http.client.HTTPSConnection(host, timeout=_PAGE_TIMEOUT)
-        timer, late = None, Event()
+        deadline = monotonic() + _PAGE_DEADLINE
         try:
             # Check the address that is really used, so a name cannot lead into the local network.
             raw = socket.create_connection((host, 443), _PAGE_TIMEOUT)
@@ -53,24 +52,34 @@ def fetch(url: str) -> str:
                 raw, server_hostname=host, do_handshake_on_connect=False,
             )
             connection.sock = secure
-            timer = Timer(_PAGE_DEADLINE, _cut, (secure, late))
-            timer.daemon = True
-            timer.start()
-            secure.do_handshake()
-            path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-            connection.request("GET", path, headers={"User-Agent": "Mozilla/5.0 (compatible; org-tool)"})
-            response = connection.getresponse()
-            if response.status in (301, 302, 303, 307, 308):
-                target = urljoin(url, response.getheader("Location", ""))
-                if urlsplit(target)[:2] != ("https", parts.netloc):
-                    raise ValueError(f"{url} 轉到其他網站，沒有繼續讀取。")
-                url = target
-                continue
-            if response.status != 200:
-                raise ValueError(f"{url} 回應 HTTP {response.status}。")
-            data = response.read(_PAGE_LIMIT + 1)
-            if late.is_set():
-                raise ValueError(f"{url} 太久沒有傳完。")
+            try:
+                secure.settimeout(_remaining(deadline, url))
+                secure.do_handshake()
+                path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+                secure.settimeout(_remaining(deadline, url))
+                connection.request("GET", path, headers={"User-Agent": "Mozilla/5.0 (compatible; org-tool)"})
+                secure.settimeout(_remaining(deadline, url))
+                response = connection.getresponse()
+                if response.status in (301, 302, 303, 307, 308):
+                    target = urljoin(url, response.getheader("Location", ""))
+                    if urlsplit(target)[:2] != ("https", parts.netloc):
+                        raise ValueError(f"{url} 轉到其他網站，沒有繼續讀取。")
+                    url = target
+                    continue
+                if response.status != 200:
+                    raise ValueError(f"{url} 回應 HTTP {response.status}。")
+                chunks = bytearray()
+                while len(chunks) <= _PAGE_LIMIT:
+                    secure.settimeout(_remaining(deadline, url))
+                    chunk = response.read1(min(65536, _PAGE_LIMIT + 1 - len(chunks)))
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                data = bytes(chunks)
+            except TimeoutError:
+                if monotonic() >= deadline:
+                    raise ValueError(f"{url} 太久沒有傳完。") from None
+                raise
             if len(data) > _PAGE_LIMIT:
                 raise ValueError(f"{url} 的內容超過 1 MB。")
             try:
@@ -78,8 +87,6 @@ def fetch(url: str) -> str:
             except LookupError:
                 return data.decode("utf-8", errors="replace")
         finally:
-            if timer:
-                timer.cancel()
             connection.close()
     raise ValueError(f"{url} 轉址太多次。")
 

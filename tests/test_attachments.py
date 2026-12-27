@@ -311,3 +311,15 @@ def test_e2e_audit_regressions(tmp_path, card):
     # #13: prepare_schedule fills card.project from URL parameter when omitted.
     assert Capability.WORKSPACE_WRITE_SANDBOX not in adapter.capabilities
     assert callable(prepare_schedule)
+
+    # Local file:// links and paths in AI replies are discouraged in prompt and masked in _public_text.
+    from agent_org.api.http import _public_text
+
+    prompt = attachments.format_inputs_prompt([
+        {"path": ".org-inputs/sales.csv", "mime": "text/csv", "size": 53}
+    ])
+    assert "file://" in prompt and "filename" in prompt
+    assert (
+        _public_text("見 [sales.csv](file:///C:/workspace/rt/.org-inputs/sales.csv) 與 file:///C:/tmp/a.txt")
+        == "見 sales.csv 與 [redacted]"
+    )

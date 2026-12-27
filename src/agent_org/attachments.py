@@ -275,6 +275,7 @@ def format_inputs_prompt(inputs: list[dict[str, Any]]) -> str:
         "## Attached input files",
         f"These files were copied into `{INPUTS_DIRECTORY}/` inside your working directory.",
         "Read them from those relative paths. Do not commit them into the repository.",
+        "When referring to these files in your reply, use only their filename (never local filesystem paths or file:// links).",
         "",
     ]
     for item in inputs:

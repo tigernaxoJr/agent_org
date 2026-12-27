@@ -35,7 +35,12 @@ _PRIVATE_TEXT = re.compile(
     # Chinese punctuation ends a path, because no space follows it.
     r"|(?:\b[A-Z]:|(?<![\w\\])\\{2}[\w.$-]+)\\+(?:[^\\/:*?\"<>|\r\n]+\\+)*[^\s\"'<>，。；：、）」]*"
     r"|(?:\b[A-Z]:/|(?<![\w/])/(?=(?:home|Users|var|etc|tmp|opt|srv|root|mnt|media|Volumes)/))"
-    r"(?:(?:home|Users)/[^\s/\"'<>]+(?: [^\s/\"'<>]+){0,2}/[^\s\"'<>，。；：、）」]*|[^\s\"'<>，。；：、）」]+)",
+    r"(?:(?:home|Users)/[^\s/\"'<>]+(?: [^\s/\"'<>]+){0,2}/[^\s\"'<>，。；：、）」]*|[^\s\"'<>，。；：、）」]+)"
+    r"|\bfile://[^\s\"'<>，。；：、）」]*",
+    re.IGNORECASE,
+)
+_LOCAL_LINK = re.compile(
+    r"!?\[([^[\]\n]*)\]\((?:file:|[a-z]:[\\/]|\\\\|[/~])[^()\s]*\)",
     re.IGNORECASE,
 )
 _CHECK_FAILURE = re.compile(r"^(setup|test|lint|check-\d+-\d+) failed \(exit (-?\d+)\):.*$")
@@ -108,7 +113,8 @@ def _run(row: dict[str, Any]) -> dict[str, Any]:
 def _public_text(value: str | None, limit: int | None = None) -> str | None:
     if value is None:
         return None
-    return _PRIVATE_TEXT.sub("[redacted]", value)[:limit]
+    cleaned = _LOCAL_LINK.sub(r"\1", value)
+    return _PRIVATE_TEXT.sub("[redacted]", cleaned)[:limit]
 
 
 _SAFE_FAILURE_PREFIXES = (
