@@ -3,6 +3,7 @@
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -12,9 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from agent_org import cortex
+from agent_org import attachments, cortex
 from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
@@ -170,6 +171,9 @@ def server(
         def do_POST(self) -> None:
             self.extra_headers = ()
             url = urlsplit(self.path)
+            if url.path.rstrip("/") == "/api/attachments":
+                self._upload_attachment()
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -236,9 +240,35 @@ def server(
                     except ValueError as error:
                         raise ActionError(400, str(error)) from error
                     value: dict[str, Any] = {"ok": True}
+                elif path.rstrip("/") == "/attachments/from-artifact":
+                    run_id = body.get("run_id")
+                    rel = body.get("path")
+                    if not isinstance(run_id, str) or not isinstance(rel, str):
+                        raise ActionError(400, "需要 run_id 與 path。")
+                    try:
+                        value = attachments.save_from_artifact(store, run_id, rel)
+                    except FileNotFoundError as error:
+                        raise ActionError(404, str(error)) from error
+                    except ValueError as error:
+                        raise ActionError(400, str(error)) from error
+                elif (pin_match := re.fullmatch(r"/attachments/([^/]+)/pin/?", path)):
+                    pinned = body.get("pinned")
+                    if not isinstance(pinned, bool):
+                        raise ActionError(400, "pinned 必須是布林值。")
+                    found = attachments.pin_attachment(store, unquote(pin_match[1]), pinned)
+                    if found is None:
+                        raise ActionError(404, "找不到這個附件。")
+                    value = found
+                elif path.rstrip("/") == "/artifacts/cleanup":
+                    value = attachments.cleanup_expired(store)
                 else:
                     value = actions.handle(path, body)
-                status = {"/chat": 202, "/projects": 201, "/settings/runtime": 202}.get(path.rstrip("/"), 200)
+                status = {
+                    "/chat": 202,
+                    "/projects": 201,
+                    "/settings/runtime": 202,
+                    "/attachments/from-artifact": 201,
+                }.get(path.rstrip("/"), 200)
             except ActionError as error:
                 status, value = error.status, {"error": str(error)}
                 if error.details:
@@ -395,6 +425,16 @@ def server(
                     status, value = 500, {"error": "internal error"}
                 self._json(status, value)
                 return
+            artifact = re.fullmatch(r"/api/runs/([^/]+)/artifacts/(.+)", url.path)
+            if artifact:
+                inline = parse_qs(url.query).get("inline") == ["1"]
+                self._artifact(unquote(artifact[1]), unquote(artifact[2]), inline=inline)
+                return
+            attachment = re.fullmatch(r"/api/attachments/([^/]+)", url.path)
+            if attachment:
+                inline = parse_qs(url.query).get("inline") == ["1"]
+                self._download_attachment(unquote(attachment[1]), inline=inline)
+                return
             if listener and url.path == "/api/cortex":
                 self._json(200, cortex.links(store, root))
                 return
@@ -450,6 +490,85 @@ def server(
             projects = load_effective_projects(root, actions.config_path)
             found = requests.detail(store, unquote(path[1:]), projects)
             return (200, found) if found else (404, {"error": "找不到這件工作。"})
+
+        def _send_file(self, target: Path, *, name: str | None = None, inline: bool = False) -> None:
+            try:
+                data = target.read_bytes()
+            except OSError:
+                self._json(404, {"error": "無法讀取這個檔案。"})
+                return
+            filename = name or target.name
+            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            disposition_kind = "inline" if inline and media_type in attachments.PREVIEW_TYPES else "attachment"
+            ascii_name = "".join(
+                ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename
+            )
+            self.extra_headers = ((
+                "Content-Disposition",
+                (
+                    f'{disposition_kind}; filename="{ascii_name or "file"}"; '
+                    f"filename*=UTF-8''{quote(filename, safe='')}"
+                ),
+            ),)
+            if media_type.startswith("text/"):
+                media_type = f"{media_type}; charset=utf-8"
+            self._send(200, data, media_type)
+
+        def _artifact(self, run_id: str, relative: str, *, inline: bool = False) -> None:
+            target = requests.artifact_file(store, run_id, relative)
+            if target is None:
+                self._json(404, {"error": "找不到這個產出檔案。"})
+                return
+            self._send_file(target, inline=inline)
+
+        def _download_attachment(self, attachment_id: str, *, inline: bool = False) -> None:
+            found = attachments.attachment_file(store, attachment_id)
+            if found is None:
+                self._json(404, {"error": "找不到這個附件。"})
+                return
+            meta, target = found
+            self._send_file(target, name=meta["name"], inline=inline)
+
+        def _upload_attachment(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if not self._host_ok():
+                return
+            origin = self.headers.get("Origin")
+            site = self.headers.get("Sec-Fetch-Site")
+            if origin not in self._origins() or site not in (None, "same-origin"):
+                self._json(403, {"error": "跨來源請求被拒絕。"})
+                return
+            if not self._authenticated():
+                self._json(401, {"error": "請先登入。"})
+                return
+            supplied = self.headers.get("X-Org-Token", "")
+            if not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
+                self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
+                return
+            if length <= 0 or length > attachments.MAX_FILE_BYTES:
+                self._json(400, {"error": f"檔案大小必須介於 1 byte 到 {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB 之間。"})
+                return
+            self.connection.settimeout(30)
+            try:
+                data = self.rfile.read(length)
+            except OSError:
+                return
+            finally:
+                self.connection.settimeout(self.timeout)
+            if len(data) != length:
+                self._json(400, {"error": "檔案上傳不完整。"})
+                return
+            raw_name = unquote(self.headers.get("X-Filename", "file"))
+            mime = self.headers.get("Content-Type", "")
+            try:
+                meta = attachments.save_upload(store, raw_name, data, mime=mime)
+            except ValueError as error:
+                self._json(400, {"error": str(error)})
+                return
+            self._json(201, meta)
 
         def _agent(self, method: str, path: str, query: str, payload: bytes | None) -> None:
             value: object

@@ -106,3 +106,35 @@ export async function post(path, body = {}) {
   }
   return data;
 }
+
+export async function upload(file) {
+  const token = document.querySelector('meta[name="org-token"]')?.content ?? "";
+  let response;
+  try {
+    response = await fetch("api/attachments", {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": file.type || "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name),
+        "X-Org-Token": token,
+      },
+      body: file,
+    });
+  } catch {
+    throw new ApiError(0, "暫時無法連線到 Agent Org，檔案上傳失敗。");
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // 非 JSON 回應交由下方狀態碼處理。
+  }
+  if (response.status === 401) {
+    location.reload();
+    throw new ApiError(401, "請先登入");
+  }
+  if (!response.ok) throw new ApiError(response.status, data?.error ?? `HTTP ${response.status}`);
+  return data;
+}

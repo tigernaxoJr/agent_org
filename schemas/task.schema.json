@@ -33,6 +33,7 @@
       "properties": {"paths": {"$ref": "#/$defs/textList", "description": "Globs the card may change. An empty list means the whole repository."}}
     },
     "labels": {"$ref": "#/$defs/textList"},
+    "attachments": {"$ref": "#/$defs/textList", "description": "Optional attachment IDs staged into .org-inputs/ before execution."},
     "context": {
       "type": "object",
       "additionalProperties": false,

@@ -1,7 +1,7 @@
 // 對話：與執行長交代工作。首次使用時先帶使用者完成登入與登記專案。
 
 import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
-import { get, post, viewId } from "../lib/api.js";
+import { get, post, upload, viewId } from "../lib/api.js";
 import { cls, h, icon } from "../lib/dom.js";
 import { full, STATES, STATE_LABEL } from "../lib/format.js";
 import { maskedText, renderMarkdown } from "../lib/markdown.js";
@@ -295,6 +295,52 @@ export default {
       class: "composer-input", rows: 1, maxlength: 12000,
       "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "描述你想完成的事",
     });
+    let pendingAttachments = [];
+    const attachmentBar = h("div", { class: "composer-tools", hidden: true });
+    const fileInput = h("input", { type: "file", multiple: true, hidden: true });
+    const attachButton = h("button", {
+      type: "button", class: "button ghost small", "aria-label": "附加檔案",
+      onclick: () => fileInput.click(),
+    }, icon("file", 15), "附加");
+    function drawAttachments() {
+      attachmentBar.hidden = pendingAttachments.length === 0;
+      attachmentBar.replaceChildren(...pendingAttachments.map((item) => h("span", { class: "chip" },
+        h("span", { class: "mono" }, item.name),
+        h("button", {
+          type: "button", class: "button ghost small", "aria-label": `移除 ${item.name}`,
+          onclick: () => {
+            pendingAttachments = pendingAttachments.filter((entry) => entry.id !== item.id);
+            drawAttachments();
+          },
+        }, icon("close", 12)))));
+    }
+    try {
+      const staged = sessionStorage.getItem("org-pending-attachment");
+      if (staged) {
+        sessionStorage.removeItem("org-pending-attachment");
+        const parsed = JSON.parse(staged);
+        if (parsed?.id && parsed?.name) {
+          pendingAttachments = [parsed];
+          drawAttachments();
+        }
+      }
+    } catch {
+      // 忽略瀏覽器儲存限制。
+    }
+    fileInput.addEventListener("change", async () => {
+      const files = [...(fileInput.files ?? [])];
+      fileInput.value = "";
+      for (const file of files) {
+        try {
+          const meta = await upload(file);
+          if (disposed) return;
+          pendingAttachments = [...pendingAttachments, meta];
+          drawAttachments();
+        } catch (error) {
+          setFeedback(error.message || "檔案上傳失敗。");
+        }
+      }
+    });
     const provider = h("select", { class: "composer-select", "aria-label": "使用的服務" }, h("option", { value: "" }, "自動選擇"));
     const routePreview = h("span", { class: "composer-route", "aria-live": "polite" });
     const send = h("button", { type: "submit", class: "composer-send", "aria-label": "送出", "data-tip": "送出（Enter）", disabled: true }, icon("send", 18));
@@ -319,9 +365,11 @@ export default {
       }),
     );
     const form = h("form", { class: "composer", onsubmit: sendMessage },
+      attachmentBar,
       area,
+      fileInput,
       h("div", { class: "composer-tools" },
-        provider, routePreview,
+        attachButton, provider, routePreview,
         h("span", { class: "composer-keys", id: "chat-keyboard" }, "Shift + Enter 換行"),
         stop, send,
       ),
@@ -592,9 +640,16 @@ export default {
       setFeedback(null);
       controls();
       try {
-        const { turn } = await post("/chat", { text, ...(provider.value ? { provider: provider.value } : {}) });
+        const attachmentIds = pendingAttachments.map((item) => item.id);
+        const { turn } = await post("/chat", {
+          text,
+          ...(provider.value ? { provider: provider.value } : {}),
+          ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
+        });
         if (disposed) return;
         area.value = "";
+        pendingAttachments = [];
+        drawAttachments();
         grow();
         const user = { turn, role: "user", at: Date.now() / 1000, text, cards: [] };
         history = [...history.filter((message) => message.turn < turn), user];

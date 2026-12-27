@@ -15,6 +15,7 @@ from agent_org.config import Project
 from agent_org.runner.worktree import git
 
 REQUEST_ID = re.compile(r"c[1-9][0-9]{0,17}|t[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 STATUSES = ("needs_you", "running", "to_review", "accepted")
 _ASKS = ("human_action", "role_request")  # Never dispatched: only a person can finish them.
 _ACCEPTED_LIMIT = 50
@@ -187,6 +188,32 @@ def _artifact(value: object) -> str | None:
     return value[:300]
 
 
+def artifact_file(store: Board, run_id: str, value: str) -> Path | None:
+    """Resolve a submitted artifact inside the run's kept artifacts directory."""
+    if not _RUN_ID.fullmatch(run_id):
+        return None
+    relative = _artifact(value)
+    if relative is None:
+        return None
+    parts = PurePosixPath(relative).parts
+    if not parts or any(part.casefold() == ".git" for part in parts):
+        return None
+    run = store.get_run(run_id)
+    if run is None:
+        return None
+    allowed = (run.get("submission") or {}).get("artifacts") or []
+    if relative not in allowed:
+        return None
+    root = (store.path.parent / "runs" / run_id / "artifacts").resolve()
+    try:
+        target = (root / PurePosixPath(relative)).resolve(strict=True)
+    except OSError:
+        return None
+    if not target.is_relative_to(root) or not target.is_file():
+        return None
+    return target
+
+
 def _result(
     store: Board, card: dict[str, Any], runs: list[dict[str, Any]], project: Project | None,
 ) -> dict[str, Any] | None:
@@ -200,6 +227,7 @@ def _result(
     ), None)
     files = _files(store, card, run, project)
     return {
+        "run_id": run["run_id"],
         "outcome": submission.get("outcome"),
         "summary": _text(submission.get("summary"), 4000),
         "checks": [

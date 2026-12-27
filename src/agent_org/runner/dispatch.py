@@ -31,6 +31,7 @@ from agent_org.adapters.base import (
 )
 from agent_org.adapters.outbox import save_reply_messages
 from agent_org.adapters.registry import AdapterRegistry
+from agent_org.attachments import INPUTS_DIRECTORY, format_inputs_prompt, stage_inputs
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
 from agent_org.config import (
     Project,
@@ -932,6 +933,13 @@ class Runner:
                     )
                 archive(worktree.path, directory / "previous-outbox")
             snapshot = "" if use_mcp else board_snapshot(self.store, self.root, role, card)
+            staged_inputs = []
+            if card.get("attachments"):
+                if git(worktree.path, "ls-files", "--", INPUTS_DIRECTORY).stdout:
+                    raise ValueError(
+                        f"這個 repo 追蹤了 Agent Org 保留的 {INPUTS_DIRECTORY} 目錄。請把它移出版本控制。"
+                    )
+                staged_inputs = stage_inputs(self.store, card.get("attachments") or [], worktree.path)
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -946,6 +954,8 @@ class Runner:
             instructions = target_context = worktree.target_instructions(baseline)
             past_runs = self.store.runs_for_card(card_id)
             handoff = executor_handoff(past_runs[:-1], route)
+            if staged_inputs:
+                target_context = format_inputs_prompt(staged_inputs) + target_context
             if handoff:
                 target_context += "\n\n## Previous executor handoff\n\n" + handoff
             human_note = next(
@@ -1052,6 +1062,8 @@ class Runner:
                 try:
                     if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
                         raise ValueError(".org-outbox 是結果回報資料夾。請從這次儲存的專案變更中移除它。")
+                    if git(worktree.path, "ls-files", "--", INPUTS_DIRECTORY).stdout:
+                        raise ValueError(f"{INPUTS_DIRECTORY} 是輸入附件資料夾。請從這次儲存的專案變更中移除它。")
                     if route.read_only and result.exit_code == 0 and result.message:
                         result = replace(
                             result, message=save_reply_messages(worktree.path, result.message),

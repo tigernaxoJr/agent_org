@@ -24,7 +24,7 @@ from uuid import uuid4
 import yaml
 from jsonschema import ValidationError
 
-from agent_org import api
+from agent_org import api, attachments
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api import requests
@@ -638,8 +638,19 @@ class Actions:
                 request = body.get("request")
                 if request is not None:
                     self._known_request(request)
+                text = body.get("text")
+                attachment_ids = body.get("attachment_ids")
+                if attachment_ids is not None:
+                    if not isinstance(attachment_ids, list) or not isinstance(text, str):
+                        raise ActionError(400, "附件清單格式不正確。")
+                    try:
+                        metas = attachments.mark_referenced(self.store, attachment_ids)
+                    except ValueError as error:
+                        raise ActionError(400, str(error)) from error
+                    if metas:
+                        text = f"{text}{attachments.format_chat_attachments(metas)}"
                 turn = self.chat.submit(
-                    body.get("text"), body.get("provider"), request=request,
+                    text, body.get("provider"), request=request,
                     author=None if self.who == WHO else self.who.removeprefix("agent:"),
                 )
                 self._audit("chat_send", f"chat:{turn}")

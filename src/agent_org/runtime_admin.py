@@ -23,7 +23,7 @@ DELETE_MARKER = ".agent-org-deleting-runtime"
 RuntimeAction = Literal["create", "switch", "delete"]
 # Everything Agent Org writes in a runtime. Deletion refuses a directory with anything else.
 _ENTRIES = {
-    "artifacts", "audit.jsonl", "chat", "index", "locks", "merge", "profiles", "projects",
+    "artifacts", "attachments", "audit.jsonl", "chat", "index", "locks", "merge", "profiles", "projects",
     "role-admin", "runs", "worktrees", DELETE_MARKER,
     *(f"{name}.db{suffix}" for name in ("board", "state") for suffix in ("", "-wal", "-shm", "-journal")),
 }

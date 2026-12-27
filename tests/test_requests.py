@@ -248,3 +248,52 @@ def test_an_older_board_opens_and_keeps_its_cards(tmp_path, card):
             db.execute(f"DROP TABLE {table}")
         db.commit()
     assert requests.listing(Board(path))["requests"][0]["id"] == f"t{card['id']}"
+
+
+def test_artifact_download_serves_only_listed_files(tmp_path, store, card):
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    from agent_org.ui import server
+
+    root, (card_id,) = ask(store, card, "產生報告")
+    run_id = finish(store, card_id, {"artifacts": ["reports/summary.html", "reports/missing.txt"]})
+    detail = requests.detail(store, root, {})
+    assert detail["cards"][0]["result"]["run_id"] == run_id
+
+    kept = tmp_path / "runs" / run_id / "artifacts"
+    (kept / "reports").mkdir(parents=True)
+    report = kept / "reports" / "summary.html"
+    report.write_text("<h1>ok</h1>", encoding="utf-8")
+    (kept / "reports" / "extra.txt").write_text("nope", encoding="utf-8")
+    (tmp_path / "runs" / run_id / "stdout.log").write_text("secret log", encoding="utf-8")
+
+    assert requests.artifact_file(store, run_id, "reports/summary.html") == report.resolve()
+    assert requests.artifact_file(store, run_id, "reports/extra.txt") is None
+    assert requests.artifact_file(store, run_id, "reports/missing.txt") is None
+    assert requests.artifact_file(store, run_id, "../stdout.log") is None
+    assert requests.artifact_file(store, "../bad", "reports/summary.html") is None
+
+    http = server(store, tmp_path, 0)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{http.server_port}"
+        with urlopen(f"{base}/api/runs/{run_id}/artifacts/reports/summary.html") as response:
+            assert response.status == 200
+            assert response.read() == b"<h1>ok</h1>"
+            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+        for bad in (
+            f"/api/runs/{run_id}/artifacts/reports/extra.txt",
+            f"/api/runs/{run_id}/artifacts/%2e%2e/stdout.log",
+            f"/api/runs/{run_id}/artifacts/reports/missing.txt",
+        ):
+            with pytest.raises(HTTPError) as error:
+                urlopen(f"{base}{bad}")
+            assert error.value.code == 404
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=2)

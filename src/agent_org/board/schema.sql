@@ -245,3 +245,17 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 CREATE INDEX IF NOT EXISTS tool_calls_by_tool ON tool_calls(tool_id, id);
 CREATE INDEX IF NOT EXISTS tool_runs_by_tool ON tool_runs(tool_id, id);
 CREATE INDEX IF NOT EXISTS tool_runs_pending ON tool_runs(id) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    source_run_id TEXT,
+    source_path TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    created_at REAL NOT NULL,
+    referenced_at REAL
+);
+CREATE INDEX IF NOT EXISTS attachments_by_created ON attachments(created_at);
