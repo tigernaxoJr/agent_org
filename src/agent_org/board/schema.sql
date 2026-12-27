@@ -230,5 +230,18 @@ CREATE TABLE IF NOT EXISTS tool_runs (
     card_id TEXT REFERENCES cards(id),
     UNIQUE (schedule_id, scheduled_at)
 );
+-- Each time a role runs a tool with run_tool while it works.
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    role_id TEXT NOT NULL,
+    card_id TEXT REFERENCES cards(id),
+    status TEXT NOT NULL CHECK (status IN ('ok', 'needs_ai', 'needs_person', 'failed')),
+    summary TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    finished_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tool_calls_by_tool ON tool_calls(tool_id, id);
 CREATE INDEX IF NOT EXISTS tool_runs_by_tool ON tool_runs(tool_id, id);
 CREATE INDEX IF NOT EXISTS tool_runs_pending ON tool_runs(id) WHERE status = 'pending';

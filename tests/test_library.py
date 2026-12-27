@@ -1,5 +1,6 @@
 import json
 import socket
+import sqlite3
 from datetime import datetime
 
 import pytest
@@ -375,6 +376,58 @@ def test_old_runs_go_but_each_schedule_keeps_its_last(org, card, spec, monkeypat
         release(org, day)
     assert len(store.schedules.tool_runs()) == 2
     assert all(not row["last_skipped"] and row["last_tool_status"] == "ok" for row in store.schedules.list())
+
+
+@needs_sandbox
+def test_a_role_runs_a_shared_tool_while_it_works(org, card, spec, monkeypatch):
+    root, store, library = org
+    store.create_card({**card, "id": "T-1", "kind": "human_action"})
+    store.create_card(card)
+    run = store.claim(card["id"], lease_seconds=60)
+
+    def session():
+        return create_server(store, root, ROLE, run["run_id"], card["id"])
+
+    propose(org, {**spec, "role_id": "orchestrator"}, who="orchestrator")
+    assert library.get(spec["id"])["path"] == "roles/orchestrator"
+    assert "run_tool" not in session().tools
+    library.move(spec["id"], "org")
+    server = session()
+    assert "run_tool runs" in library.catalog(ROLE, card["project"], "x")
+    assert "run_tool" not in library.catalog(ROLE, card["project"], "x", inline=True)
+    assert "Default input: {}" in server.call("get_skill", {"name": spec["id"]})
+    done = server.call("run_tool", {"id": spec["id"]})
+    assert (done["ok"], done["status"], done["data"]) == (True, "ok", {"waiting": {"T-1": 1}})
+    assert not server.call("run_tool", {"id": spec["id"], "project": "another"})["ok"]
+
+    code = 'import json, sys; g = json.load(sys.stdin)["input"]; print(json.dumps({"status": "needs_ai", "summary": str(g["a"] + g["b"])}))'
+    case = {"given": {"input": {"a": 1, "b": 2}}, "expect": {"status": "needs_ai", "summary": "3"}}
+    propose(org, {**spec, "id": "add", "tool": {"code": code, "input": {"a": 1, "b": 2}, "cases": [case] * 3}})
+    assert server.call("run_tool", {"id": "add", "input": {"b": 5}})["summary"] == "6"
+    for _ in range(4):
+        assert not server.call("run_tool", {"id": "add", "input": {"b": None}})["ok"]
+    assert library.get("add")["paused"] is None  # The input was wrong, not the tool.
+    library.pause("add", "person")
+    assert "沒有可用" in server.call("run_tool", {"id": "add"})["error"]
+
+    item = Actions(store, root, root / "runner" / "config.yaml").library("add")
+    assert (item["usage"]["runs"], item["usage"]["calls"], item["usage"]["failures"]) == (0, 5, 4)
+    assert (item["runs"][0]["role_id"], item["runs"][0]["card_id"]) == (ROLE, card["id"])
+
+    chat = create_server(store, root, "orchestrator", "chat")
+    assert "project" in chat.call("run_tool", {"id": spec["id"]})["error"]
+    assert "找不到專案" in chat.call("run_tool", {"id": spec["id"], "project": "no-such-project"})["error"]
+    monkeypatch.setattr("agent_org.mcp_server.load_effective_projects", lambda *_: {card["project"]: None})
+    assert chat.call("run_tool", {"id": spec["id"], "project": card["project"]})["ok"]
+
+    def locked(*_, **__):
+        raise sqlite3.OperationalError("database is locked")
+
+    library.pause("add", None)
+    monkeypatch.setattr(type(store.schedules), "record_call", locked)
+    assert server.call("run_tool", {"id": "add"})["ok"]
+    monkeypatch.setattr(tools, "_CALL_LIMIT", 10)
+    assert "縮小" in server.call("run_tool", {"id": "add"})["error"]
 
 
 def test_a_slow_page_is_cut_off(monkeypatch):

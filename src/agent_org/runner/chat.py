@@ -386,7 +386,7 @@ class Chat:
             )
             context = (
                 f"## Current org context\n\n{self._context(include_schedules=include_schedules)}\n\n"
-                f"{snapshot_section(snapshot)}{library.catalog(_ROLE, None, text, inline=not use_mcp)}{guide}"
+                f"{snapshot_section(snapshot)}{library.catalog(_ROLE, None, text, inline=not use_mcp, can_run="run_tool" in tools["allow"])}{guide}"
                 f"{self._request_context(turn)}## User message\n\n{text}"
             )
             request = RunRequest(

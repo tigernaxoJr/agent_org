@@ -183,6 +183,7 @@ def test_codex_command(process, prompts, tmp_path):
     assert "model_auto_compact_token_limit=170000" in argv
     assert 'mcp_servers.org.default_tools_approval_mode="approve"' in argv
     assert "mcp_servers.org.required=true" in argv
+    assert "mcp_servers.org.tool_timeout_sec=120" in argv
     assert 'mcp_servers.org.enabled_tools=["get_card"]' in argv
     assert {"apps", "plugins", "in_app_local_automation"} <= {
         feature for flag, feature in pairwise(argv) if flag == "--disable"

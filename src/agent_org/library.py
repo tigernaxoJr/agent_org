@@ -102,12 +102,16 @@ GUIDE = """Save steps that you repeat, so that nobody has to work them out again
 spec is {"id":"lowercase-name","title":"short name in the language of the user",
 "description":"one line: what it is for and when to use it","text":"Markdown: the steps, and
 when not to use it","tool":{...}}. Leave out "tool" for a skill that is only text. With it, a
-schedule runs the code by itself and uses no AI unless the tool asks for it.
+schedule runs the code by itself and uses no AI unless the tool asks for it, and roles that
+may use it can call run_tool(id, input) while they work.
 tool.code is one Python 3.12 program using only the standard library. It reads one JSON
 object from stdin and prints one: {"status":"ok|needs_ai|needs_person","summary":"one line
 for a person","data":{}}. ok: nothing more to do. needs_ai: the normal task card is opened with
-the data. needs_person: a card asks a person. The code has no files, network or programs.
-stdin holds "input", "now" (ISO time), "previous" (its last result or null), with "board":true
+the data. needs_person: a schedule opens a
+card for a person. The code has no files, network or programs.
+stdin holds "input" (tool.input with the defaults, replaced by what the caller gives; explain
+the fields in "text"), "now" (ISO time), "previous" (its last result in this
+schedule, else null), with "board":true
 "board":{"cards":[{"id","title","kind","state","role_id","lane_id","labels","history":[
 {"from_state","to_state","reason","occurred_at"}]}]}, and with "web":["https://..."]
 "web":{"<url>":"<text>"}. Use needs_ai whenever the rules do not clearly apply.
@@ -119,7 +123,7 @@ orchestrator decides on that. If you run a scheduled card, the tool is used for 
 
 def tool_names(role_id: str, tools: dict[str, Any]) -> list[str]:
     """The board tools for the library. They need no entry in role.yaml, but it may deny them."""
-    names = ["get_skill", "search_skills", "propose_skill", *(["assign_skill"] if role_id == ORCHESTRATOR else [])]
+    names = ["get_skill", "search_skills", "run_tool", "propose_skill", *(["assign_skill"] if role_id == ORCHESTRATOR else [])]
     return [name for name in names if name not in tools["deny"]]
 
 
@@ -264,7 +268,9 @@ class Library:
     def search(self, role_id: str, project: str | None, query: str, limit: int = 8) -> list[dict[str, Any]]:
         return _rank(self.visible(role_id, project), query)[:limit]
 
-    def catalog(self, role_id: str, project: str | None, task: str, *, inline: bool = False) -> str:
+    def catalog(
+        self, role_id: str, project: str | None, task: str, *, inline: bool = False, can_run: bool = True,
+    ) -> str:
         """The part of a prompt that names the items. It varies, so it stays out of the prefix.
 
         With inline, for a CLI that cannot call get_skill, the closest skills come in full.
@@ -278,9 +284,12 @@ class Library:
             f"\n\nThese are the {len(shown)} of {len(items)} that fit this task best. "
             "Use search_skills to find others, if you have it."
         )
+        run = " run_tool runs a tool and returns its result." if can_run and not inline and any(
+            item["current"]["spec"].get("tool") for item in shown
+        ) else ""
         text = (
             "## Skills and tools made in this org\n\nCheck these before working out the steps "
-            f"yourself. get_skill returns the instructions.\n\n{lines or '(no close match)'}{more}\n\n"
+            f"yourself. get_skill returns the instructions.{run}\n\n{lines or '(no close match)'}{more}\n\n"
         )
         if inline:
             for item in _rank(items, task)[:3]:

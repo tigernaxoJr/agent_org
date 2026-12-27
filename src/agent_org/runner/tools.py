@@ -1,10 +1,13 @@
-"""Run the tools of due schedules. No AI takes part unless a tool asks for it."""
+"""Run tools: for due schedules, without AI unless a tool asks for it, and for roles at work."""
 
 import http.client
 import ipaddress
+import json
 import logging
 import socket
+import sqlite3
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +24,7 @@ from agent_org.runner import sandbox
 LOG = logging.getLogger(__name__)
 FAILURES_BEFORE_PAUSE = 3
 _PAGE_LIMIT = 1 << 20
+_CALL_LIMIT = 20_000  # characters that a role gets to read
 _PAGE_TIMEOUT = 15  # for each wait
 _PAGE_DEADLINE = 45  # for a whole answer
 
@@ -92,6 +96,54 @@ def _board(store: Board, project: str) -> dict[str, Any]:
     return {"cards": cards}
 
 
+def _output(
+    store: Board, tool: dict[str, Any], given: dict[str, Any], project: str | None,
+    zone: ZoneInfo | None = None, previous: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect what the tool may read, and run it."""
+    payload: dict[str, Any] = {
+        "input": {**tool.get("input", {}), **given},
+        "now": datetime.now().astimezone(zone).isoformat(timespec="seconds"),
+        "previous": previous,
+    }
+    if tool.get("board"):
+        if project is None:
+            raise ValueError("這個工具要讀取任務卡，請指定 project。")
+        payload["board"] = _board(store, project)
+    if tool.get("web"):
+        with ThreadPoolExecutor(len(tool["web"])) as pool:
+            payload["web"] = dict(zip(tool["web"], pool.map(fetch, tool["web"]), strict=True))
+    return result(sandbox.run(tool["code"], payload))
+
+
+def call(
+    store: Board, library: Library, id: str, given: dict[str, Any], *, role_id: str, project: str | None,
+    own_project: str | None, card_id: str | None,
+) -> dict[str, Any]:
+    """Run a tool for a role that may use it. Returns its result, or why there is none."""
+    item = next((item for item in library.visible(role_id, own_project) if item["id"] == id), None)
+    if item is None or not (tool := item["current"]["spec"].get("tool")):
+        return {"ok": False, "error": f"沒有可用的工具「{id}」。"}
+    version, started = item["current"]["version"], monotonic()
+    try:
+        output = _output(store, tool, given, project)
+        if len(json.dumps(output, ensure_ascii=False)) > _CALL_LIMIT:
+            raise ValueError(f"工具的輸出超過 {_CALL_LIMIT} 字，沒有回傳。請縮小輸入範圍。")
+        status, summary = output["status"], output["summary"]
+    except Exception as error:  # noqa: BLE001 - the role then does the work itself
+        output = None
+        status, summary = "failed", str(error)[:1000] or type(error).__name__
+    # No pause after failures: the input may be at fault, and the role sees the error.
+    try:
+        store.schedules.record_call(
+            id, version=version, role_id=role_id, card_id=card_id, status=status, summary=summary,
+            seconds=monotonic() - started,
+        )
+    except sqlite3.Error:
+        LOG.warning("Could not record the use of tool %s", id, exc_info=True)
+    return {"ok": True, "version": version, **output} if output else {"ok": False, "error": summary}
+
+
 def _run(store: Board, library: Library, run: dict[str, Any]) -> None:
     started = monotonic()
     item = library.get(run["tool_id"])
@@ -103,16 +155,11 @@ def _run(store: Board, library: Library, run: dict[str, Any]) -> None:
     tool, version, template = current["spec"]["tool"], current["version"], run["body"]
     output = None
     try:
-        payload: dict[str, Any] = {
-            "input": {**tool.get("input", {}), **(template.get("tool") or {}).get("input", {})},
-            "now": datetime.now(ZoneInfo(template["timezone"])).isoformat(timespec="seconds"),
-            "previous": run["previous"],
-        }
-        if tool.get("board"):
-            payload["board"] = _board(store, run["project"])
-        if tool.get("web"):
-            payload["web"] = {url: fetch(url) for url in tool["web"]}
-        output = result(sandbox.run(tool["code"], payload))
+        output = _output(
+            store, tool, (template.get("tool") or {}).get("input", {}), run["project"],
+            ZoneInfo(template["timezone"]),
+            run["previous"],
+        )
         status, summary = output["status"], output["summary"]
     except Exception as error:  # noqa: BLE001 - the work must still be done, by an AI
         LOG.warning("Tool %s failed: %s", run["tool_id"], error)

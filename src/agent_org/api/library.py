@@ -83,5 +83,5 @@ def detail(store: Board, root: Path, config_path: Path, id: str) -> dict[str, An
         "text": _public_text(spec["text"]), "code": _public_text((spec.get("tool") or {}).get("code")),
         "cases": len((spec.get("tool") or {}).get("cases", [])),
         "versions": [{key: row[key] for key in ("version", "who", "created_at", "withdrawn")} for row in item["versions"]],
-        "runs": [{**row, "summary": _public_text(row["summary"])} for row in store.schedules.tool_runs(id)],
+        "runs": [{**row, "summary": _public_text(row["summary"])} for row in store.schedules.tool_history(id)],
     }

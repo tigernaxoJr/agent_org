@@ -12,6 +12,8 @@ const RESULT = {
   ok: ["正常", "ok"], needs_ai: ["交給 AI", "info"], needs_person: ["需要人處理", "warn"],
   failed: ["失敗，改用 AI", "bad"], unavailable: ["未執行，改用 AI", "muted"], pending: ["執行中", "info"],
 };
+// 員工在任務中使用時，結果直接交給該員工。
+const CALL_RESULT = { needs_ai: ["由員工判斷", "info"], needs_person: ["由員工轉告", "warn"], failed: ["失敗", "bad"] };
 export const toolResult = (status) => RESULT[status] ?? [status, "muted"];
 const pathOf = (id) => `/library/${encodeURIComponent(id)}`;
 const permissionText = (name) => (name === "board" ? "讀取專案的任務卡" : `讀取網頁 ${name.slice(4)}`);
@@ -35,8 +37,9 @@ function usageText(item) {
   const used = item.usage;
   if (item.built_in) return item.roles.length ? `使用：${item.roles.map(roleName).join("、")}` : "目前沒有職位使用";
   if (item.kind !== "tool") return "文字技能";
-  if (!used) return item.schedules.length ? "已排程，還沒執行過" : "還沒有排程使用";
-  return [`執行 ${used.runs} 次`, used.without_ai ? `${used.without_ai} 次不用 AI` : null,
+  if (!used) return item.schedules.length ? "已排程，還沒執行過" : "還沒有使用過";
+  return [used.runs ? `排程執行 ${used.runs} 次（${used.without_ai} 次不用 AI）` : null,
+    used.calls ? `任務中使用 ${used.calls} 次` : null,
     used.saved_tokens ? `約省 ${compact(used.saved_tokens)} token` : null,
     used.failures ? `失敗 ${used.failures} 次` : null].filter(Boolean).join("，");
 }
@@ -152,10 +155,11 @@ function detail(view, id) {
       section("路徑", h("span", { class: "mono" }, item.path), keep("path", () => h("div", { class: "panel pad" }, pathEditor(item, places)))),
       item.kind === "tool" ? section("最近執行", null, item.runs.length
         ? h("div", { class: "table-wrap" }, h("table", { class: "table is-stack" },
-          h("thead", null, h("tr", null, ["時間", "結果", "說明", "任務"].map((text) => h("th", null, text)))),
+          h("thead", null, h("tr", null, ["時間", "使用者", "結果", "說明", "任務"].map((text) => h("th", null, text)))),
           h("tbody", null, item.runs.map((run) => {
-            const [text, tone] = toolResult(run.status);
-            return h("tr", null, h("td", { "data-label": "時間" }, rel(run.finished_at)), h("td", { "data-label": "結果" }, tag(text, tone)),
+            const [text, tone] = run.role_id && CALL_RESULT[run.status] || toolResult(run.status);
+            return h("tr", null, h("td", { "data-label": "時間" }, rel(run.finished_at)), h("td", { "data-label": "使用者" }, run.role_id ? roleName(run.role_id) : "排程"),
+              h("td", { "data-label": "結果" }, tag(text, tone)),
               h("td", { "data-label": "說明" }, run.summary ?? "—"),
               h("td", { "data-label": "任務" }, run.card_id ? h("a", { class: "mono link", href: `#/history/${encodeURIComponent(run.card_id)}` }, run.card_id) : "—"));
           }))))

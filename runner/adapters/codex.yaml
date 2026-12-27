@@ -69,7 +69,8 @@ capabilities:
     command: [-c, 'mcp_servers.{server}.command={encoded_command}']
     argv: [-c, 'mcp_servers.{server}.args={encoded_argv}']
     approval: [-c, 'mcp_servers.{server}.default_tools_approval_mode="approve"']
-    required: [-c, 'mcp_servers.{server}.required=true']
+    # Without tool_timeout_sec a call ends after 60 seconds, too short for tools that read pages.
+    required: [-c, 'mcp_servers.{server}.required=true', -c, 'mcp_servers.{server}.tool_timeout_sec=120']
     # Defense in depth. The trusted server must enforce its own role permissions.
     tools: [-c, 'mcp_servers.{server}.enabled_tools={encoded_tools}']
   isolate_user_config: false

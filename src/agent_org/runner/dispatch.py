@@ -967,6 +967,7 @@ class Runner:
                     board=snapshot_section(snapshot)
                     + self.library.catalog(
                         role["id"], card["project"], f"{card['title']} {card['description']}", inline=not use_mcp,
+                        can_run="run_tool" not in role["tools"]["deny"],
                     )
                     + (
                         f"## The spec of propose_skill\n\n{GUIDE}\n\n"

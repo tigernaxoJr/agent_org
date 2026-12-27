@@ -295,8 +295,34 @@ class ScheduleStore:
                     {where} ORDER BY t.id DESC LIMIT ?""", args,
             )]
 
+    def record_call(
+        self, tool_id: str, *, version: int, role_id: str, card_id: str | None, status: str, summary: str,
+        seconds: float,
+    ) -> None:
+        with self.board._write() as db:
+            db.execute(
+                """INSERT INTO tool_calls (tool_id, version, role_id, card_id, status, summary, seconds, finished_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (tool_id, version, role_id, card_id, status, summary, seconds, time()),
+            )
+            db.execute(
+                """DELETE FROM tool_calls WHERE tool_id = ? AND id NOT IN (
+                       SELECT id FROM tool_calls WHERE tool_id = ? ORDER BY id DESC LIMIT ?)""",
+                (tool_id, tool_id, TOOL_RUNS_KEPT),
+            )
+
+    def tool_history(self, tool_id: str, limit: int = 10) -> builtins.list[dict[str, Any]]:
+        """The latest runs of a tool, by schedules and by roles, which have a role_id."""
+        with self.board._connect() as db:
+            calls = [dict(row) for row in db.execute(
+                """SELECT version, role_id, card_id, status, summary, seconds, finished_at
+                   FROM tool_calls WHERE tool_id = ? ORDER BY id DESC LIMIT ?""", (tool_id, limit),
+            )]
+        rows = [*self.tool_runs(tool_id, limit), *calls]
+        return sorted(rows, key=lambda row: -(row["finished_at"] or time()))[:limit]
+
     def tool_usage(self) -> dict[str, dict[str, Any]]:
-        """Per tool: runs, failures and the tokens saved, judged by its schedules' runs without it."""
+        """Per tool: scheduled runs, calls by roles, failures and the tokens saved, judged by its schedules' runs without it."""
         with self.board._connect() as db:
             rows = db.execute(
                 """WITH before AS (
@@ -312,4 +338,16 @@ class ScheduleStore:
                    FROM tool_runs t LEFT JOIN typical USING (schedule_id)
                    WHERE t.status != 'pending' GROUP BY t.tool_id"""
             )
-            return {row["tool_id"]: dict(row) for row in rows}
+            usage = {row["tool_id"]: {**dict(row), "calls": 0} for row in rows}
+            for row in db.execute(
+                """SELECT tool_id, COUNT(*) AS calls, SUM(status = 'failed') AS failures,
+                          MAX(finished_at) AS last_used_at FROM tool_calls GROUP BY tool_id"""
+            ):
+                used = usage.setdefault(row["tool_id"], {
+                    "tool_id": row["tool_id"], "runs": 0, "failures": 0, "without_ai": 0, "last_used_at": 0,
+                    "saved_tokens": None,
+                })
+                used["calls"] = row["calls"]
+                used["failures"] += row["failures"]
+                used["last_used_at"] = max(used["last_used_at"], row["last_used_at"])
+            return usage
