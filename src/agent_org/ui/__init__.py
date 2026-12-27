@@ -3,8 +3,10 @@
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,6 +14,7 @@ from threading import Event
 from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from agent_org import cortex
 from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
@@ -64,6 +67,16 @@ class UiServer(LoopbackServer):
             super().handle_error(request, client_address)
 
 
+def worker_idle(store: Board) -> bool:
+    # Waiting for a person (including a provider login) needs no running process.
+    return not (
+        store.active_runs() or store.list(state="in_review")
+        or any(card["kind"] == "task" and not card["dispatch_hold"]
+               for card in store.list(state="queued"))
+        or any(schedule["next_at"] for schedule in store.schedules.list())
+    )
+
+
 def static_file(static: Path, request_path: str) -> Path | None:
     """Map a URL path to a packaged static file, or None if it is not one."""
     name = request_path.lstrip("/") or "index.html"
@@ -98,6 +111,9 @@ def server(
     Everything under /api/v1 needs an access token issued by a person instead.
     When ``ORG_ADMIN_PASSWORD`` is set, the web UI requires signing in first.
     """
+    listener = os.environ.pop("ORG_LISTENER_FD", None)
+    if listener:
+        runtime = None  # Managed accounts always stay on their own board.
     web = web_config or WebConfig.from_env()
     auth = AuthManager(web)
     token = secrets.token_urlsafe(32)
@@ -199,7 +215,7 @@ def server(
                 self._json(401, {"error": "請先登入。"})
                 return
             supplied = self.headers.get("X-Org-Token", "")
-            if not hmac.compare_digest(supplied.encode(), token.encode()):
+            if not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
                 self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
                 return
             if url.path.rstrip("/") == "/api/auth/logout":
@@ -214,7 +230,14 @@ def server(
                 if not isinstance(body, dict):
                     raise ActionError(400, "請求格式不正確。")
                 path = unquote(url.path.removeprefix("/api"))
-                value = actions.handle(path, body)
+                if listener and path == "/cortex":
+                    try:
+                        cortex.change_link(store, root, body)
+                    except ValueError as error:
+                        raise ActionError(400, str(error)) from error
+                    value: dict[str, Any] = {"ok": True}
+                else:
+                    value = actions.handle(path, body)
                 status = {"/chat": 202, "/projects": 201, "/settings/runtime": 202}.get(path.rstrip("/"), 200)
             except ActionError as error:
                 status, value = error.status, {"error": str(error)}
@@ -372,6 +395,12 @@ def server(
                     status, value = 500, {"error": "internal error"}
                 self._json(status, value)
                 return
+            if listener and url.path == "/api/cortex":
+                self._json(200, cortex.links(store, root))
+                return
+            if listener and url.path == "/api/idle":
+                self._json(200, not chat.live and worker_idle(store))
+                return
             if url.path in ("/api/settings", "/api/audit"):
                 try:
                     self._json(
@@ -510,9 +539,14 @@ def server(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    http = UiServer((host, port), Handler)
+    http = UiServer((host, port), Handler, bind_and_activate=not listener)
+    if listener:
+        http.socket.close()
+        http.socket = socket.socket(fileno=int(listener))
+        http.socket.set_inheritable(False)
+        http.server_port = port
     http.chat = chat
     http.actions = actions
-    if runtime is not None:
+    if listener or runtime is not None:
         http.daemon_threads = False
     return http

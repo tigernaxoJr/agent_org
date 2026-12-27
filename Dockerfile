@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS application
 
 # git is required for worktree isolation and branch merges;
 # nodejs/npm can be added here if you install codex or claude CLI via npm inside the container.
@@ -29,3 +29,11 @@ ENV PATH="/app/.venv/bin:/home/org/.local/bin:${PATH}" \
 EXPOSE 8766
 
 CMD ["org", "start", "--root", "/app", "--host", "0.0.0.0", "--port", "8766", "--no-browser"]
+
+FROM application AS tenants
+USER root
+RUN chown -R root:root /app && chmod -R go-w /app && chmod 700 /data /workspace /home/org
+ENV PATH="/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+CMD ["/app/.venv/bin/python", "-I", "-m", "agent_org.tenants"]
+
+FROM application AS standalone

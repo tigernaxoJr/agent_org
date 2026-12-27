@@ -422,3 +422,9 @@ body[data-page="settings"] #view { max-width: 1120px; }
 .tool-code { margin: 0; padding: 14px 18px; overflow: auto; max-height: 480px; border-top: 1px solid var(--border); font: 12.5px/1.6 var(--mono); }
 .tool-versions li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; padding: 6px 0; font-size: 13.5px; }
 @media (max-width: 720px) { .tool-path { grid-template-columns: minmax(0, 1fr); } }
+
+.workspace-settings .setting .act-buttons { margin: 0; flex-wrap: wrap; }
+.workspace-settings .setting .act-buttons .form-input { width: auto; max-width: 100%; }
+.capability-list { display: grid; gap: 10px; }
+.capability-list .act-buttons { justify-content: flex-end; }
+.capability-list .field-label { margin-right: auto; }

@@ -15,7 +15,7 @@ from threading import Condition, Event, Thread
 from time import monotonic, time
 from typing import Any, cast
 
-from agent_org import api
+from agent_org import api, cortex
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
 from agent_org.adapters.outbox import save_reply_messages
@@ -376,6 +376,8 @@ class Chat:
             if can_schedule:
                 tools = {**tools, "allow": [*tools["allow"], *SCHEDULE_TOOLS]}
             tools = {**tools, "allow": [*tools["allow"], *tool_names(_ROLE, tools)]}
+            if use_mcp:
+                tools = {**tools, "allow": [*tools["allow"], *cortex.names(self.store, _ROLE)]}
             library = Library(self.root, self.config_path)
             system = prefix if Capability.SYSTEM_INSTRUCTIONS in caps else ""
             include_schedules = not use_mcp and can_schedule and "list_schedules" not in tools["deny"]

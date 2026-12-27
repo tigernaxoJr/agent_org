@@ -1,7 +1,7 @@
 // 對話：與執行長交代工作。首次使用時先帶使用者完成登入與登記專案。
 
 import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
-import { get, post } from "../lib/api.js";
+import { get, post, viewId } from "../lib/api.js";
 import { cls, h, icon } from "../lib/dom.js";
 import { full, STATES, STATE_LABEL } from "../lib/format.js";
 import { maskedText, renderMarkdown } from "../lib/markdown.js";
@@ -15,7 +15,7 @@ const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" }
 const PROVIDER_NOTES = { codex: "OpenAI", claude: "Anthropic 的 Claude Code", agy: "Google" };
 const NO_REPLY = "這輪已停止或沒有完成";
 const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些任務卡住了？原因是什麼？"];
-const DRAFT = "agent-org-chat-draft";
+const DRAFT = "agent-org-chat-draft" + viewId;
 const NEAR_BOTTOM = 32;
 const PAGE_TURNS = 50;
 const FAR_FROM_BOTTOM = 160;
@@ -511,7 +511,7 @@ export default {
     function connect(user, selectedRoute) {
       if (stream?.turn === user.turn) return;
       disconnect();
-      const source = new EventSource("api/chat/stream?turn=" + user.turn);
+      const source = new EventSource("api/chat/stream?turn=" + user.turn + (viewId ? "&view=" + viewId : ""));
       const value = { ...selectedRoute, role: "orchestrator", at: user.at, text: "", cards: user.cards };
       const row = assistantRow(value, true);
       const active = { turn: user.turn, source, row, interrupted: false, frame: null };

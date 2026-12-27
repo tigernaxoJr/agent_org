@@ -50,7 +50,7 @@
         return;
       }
       try {
-        const response = await fetch("api/board", { cache: "no-store" });
+        const response = await fetch("api/board", { cache: "no-store", headers: { "X-Org-View": document.querySelector('meta[name="org-view"]')?.content ?? "" } });
         if (!response.ok || settled()) return;
         clearInterval(timer);
         sessionStorage.setItem(RETRIES, String(count + 1));

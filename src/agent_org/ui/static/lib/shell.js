@@ -1,6 +1,6 @@
 // 外殼：導覽、徽章、當班名單、手機分頁列與主題。資料與各頁讀同一組 API。
 
-import { post } from "./api.js";
+import { post, viewId } from "./api.js";
 import { attentionItems } from "./attention.js";
 import { cls, h, icon, swap } from "./dom.js";
 import { roughDuration } from "./format.js";
@@ -24,6 +24,10 @@ const SECTIONS = {
     ["settings/data", "資料", "inbox"], ["settings/audit", "操作紀錄", "history"],
   ],
 };
+if (viewId) {
+  SETTINGS_PAGES.push("workspace");
+  SECTIONS.settings.splice(1, 0, ["settings/workspace", "工作區與能力", "key"]);
+}
 export const PAGE_LIST = [
   ...NAV, ["board", "看板", "board"], ["history", "任務清單", "history"],
   ["roles", "職位", "roles"], ["tools", "工具箱", "flask"], ["accounts", "帳號與額度", "accounts"], ["usage", "用量", "usage"], MANAGE,

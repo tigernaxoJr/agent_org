@@ -8,6 +8,7 @@ requires ``ORG_ADMIN_PASSWORD`` so a public instance cannot start unprotected.
 import hmac
 import os
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from http.cookies import CookieError, SimpleCookie
@@ -112,10 +113,11 @@ class WebConfig:
 class AuthManager:
     """In-memory session store and login rate limiter for the web UI."""
 
-    def __init__(self, config: WebConfig) -> None:
+    def __init__(self, config: WebConfig, verify: Callable[[str, str], bool] | None = None) -> None:
         self.config = config
+        self.verify = verify
         self._lock = Lock()
-        self._sessions: dict[str, float] = {}
+        self._sessions: dict[str, tuple[float, str]] = {}
         self._failures: dict[str, tuple[int, float]] = {}
 
     @property
@@ -134,20 +136,22 @@ class AuthManager:
         return morsel.value if morsel is not None and morsel.value else None
 
     def is_authenticated(self, cookie_header: str | None) -> bool:
-        if not self.enabled:
-            return True
+        return not self.enabled or self.principal(cookie_header) is not None
+
+    def principal(self, cookie_header: str | None) -> str | None:
         session_id = self.extract_session(cookie_header)
         if not session_id:
-            return False
-        now = monotonic()
+            return None
         with self._lock:
-            expires = self._sessions.get(session_id)
-            if expires is None:
-                return False
-            if expires <= now:
-                self._sessions.pop(session_id, None)
-                return False
-            return True
+            session = self._sessions.get(session_id)
+            if session and session[0] > monotonic():
+                return session[1]
+            self._sessions.pop(session_id, None)
+            return None
+
+    def invalidate(self, username: str) -> None:
+        with self._lock:
+            self._sessions = {k: v for k, v in self._sessions.items() if v[1] != username}
 
     def login(self, username: str, password: str, client_key: str) -> tuple[str | None, bool]:
         """Return ``(session_id, rate_limited)``."""
@@ -163,6 +167,8 @@ class AuthManager:
             valid = _constant_eq(username, self.config.admin_user) and _constant_eq(
                 password, self.config.admin_password
             )
+            if self.verify and not _constant_eq(username, self.config.admin_user):
+                valid = self.verify(username, password)
             if not valid:
                 count += 1
                 if len(self._failures) >= _MAX_TRACKED_CLIENTS and client_key not in self._failures:
@@ -173,13 +179,22 @@ class AuthManager:
                 )
                 return None, count >= _MAX_FAILURES
             self._failures.pop(client_key, None)
-            self._prune(now)
-            if len(self._sessions) >= _MAX_SESSIONS:
-                oldest = min(self._sessions, key=self._sessions.__getitem__)
-                self._sessions.pop(oldest, None)
-            session_id = secrets.token_urlsafe(32)
-            self._sessions[session_id] = now + SESSION_TTL_SECONDS
-            return session_id, False
+            return self._issue(username, now), False
+
+    def oidc_session(self, username: str) -> str:
+        if not self.enabled or username == self.config.admin_user:
+            raise PermissionError
+        with self._lock:
+            return self._issue(username, monotonic())
+
+    def _issue(self, username: str, now: float) -> str:
+        self._prune(now)
+        if len(self._sessions) >= _MAX_SESSIONS:
+            oldest = min(self._sessions, key=self._sessions.__getitem__)
+            self._sessions.pop(oldest, None)
+        session_id = secrets.token_urlsafe(32)
+        self._sessions[session_id] = (now + SESSION_TTL_SECONDS, username)
+        return session_id
 
     def logout(self, cookie_header: str | None) -> None:
         session_id = self.extract_session(cookie_header)
@@ -201,6 +216,6 @@ class AuthManager:
         return "; ".join(parts)
 
     def _prune(self, now: float) -> None:
-        expired = [key for key, deadline in self._sessions.items() if deadline <= now]
+        expired = [key for key, (deadline, _) in self._sessions.items() if deadline <= now]
         for key in expired:
             self._sessions.pop(key, None)

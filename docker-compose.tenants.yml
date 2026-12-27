@@ -1,0 +1,14 @@
+services:
+  agent-org:
+    build:
+      context: .
+      target: tenants
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - agent-org-tenants:/tenants
+      - agent-org-workspace:/workspace
+
+volumes:
+  agent-org-tenants:
+  agent-org-workspace:

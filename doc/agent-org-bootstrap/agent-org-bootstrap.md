@@ -16,6 +16,8 @@
 | 目錄結構 | org repo 放預設定義（`schemas/`、`org-skills/`、`roles/`、`runner/`）；本機 `settings.db` 放機台設定與覆寫；runtime 目錄放執行期狀態（卡片、session 表、run、worktree），在 repo 外 | [repo-structure.md](repo-structure.md) |
 | 職位 | 種子職位 orchestrator（唯一對人窗口）；職位設計原則；skill 分層載入；`role.yaml` 規格 | [roles.md](roles.md) |
 | 看板 | `queued → claimed → in_review → done`，打回超限轉 `blocked`；每次執行留下追溯紀錄 | [board.md](board.md) |
+| Cortex | 個人與企業職位從工作區連接 Cortex MCP，支援 OAuth 與手動授權 | [cortex.md](cortex.md) |
+| 多租戶 | 共用 Linux 容器、OIDC 登入與管理員核准、帳號隔離、預設與可選能力 | [tenants.md](tenants.md) |
 | Runner | 無頭、非互動、併發守門、憑證與工作區隔離；職位 cwd 在 runtime 目錄、上下文由 Runner 組裝；對人入口 | [runner.md](runner.md) |
 | Session | task 級重用、session lease、自動壓縮與輪替、fork | [session.md](session.md) |
 | CLI adapter | 規格只寫能力，具體指令只在 adapter；版本變更時跑契約測試，失效就降級 | [cli-adapters.md](cli-adapters.md) |

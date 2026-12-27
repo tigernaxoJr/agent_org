@@ -1,6 +1,7 @@
 // 設定包含派工、專案管理、外部 agent、執行資料與操作紀錄。
 
-import { get, post } from "../lib/api.js";
+import { workspace } from "./workspace.js";
+import { get, post, viewId } from "../lib/api.js";
 import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { cls, empty, h } from "../lib/dom.js";
 import { clock, full } from "../lib/format.js";
@@ -212,6 +213,7 @@ function runtimeManagement() {
 
 // 每個分頁只處理一件事。沒有列在這裡的網址一律顯示任務執行。
 const TABS = {
+  ...(viewId && { workspace: ["工作區與能力", "管理帳號與 Agent 可使用的服務。模型訂閱請到「帳號與額度」登入。"] }),
   run: ["任務執行", "決定 AI 何時開工、同時做幾件事，以及要不要再審查一次。"],
   agents: ["外部工具", "讓其他 AI 工具替你交辦工作、查看進度。"],
   data: ["資料", "看板、對話與執行紀錄存放的位置。平常不需要調整。"],
@@ -223,6 +225,14 @@ export default {
   title: (route) => route.param === "projects" ? projects.title() : TABS[tabOf(route)][0],
   load: async (route) => {
     if (route.param === "projects") return projects.load();
+    if (tabOf(route) === "workspace") {
+      const [user, links] = await Promise.all([get("/workspace"), get("/cortex")]);
+      return { user, links };
+    }
+    if (viewId && tabOf(route) === "agents") {
+      const user = await get("/workspace");
+      if (!user.capabilities.agent_api.enabled) return { unavailable: true };
+    }
     return tabOf(route) === "audit" ? { audit: await get("/audit") } : { settings: await get("/settings") };
   },
   mount(root, route) {
@@ -230,13 +240,22 @@ export default {
     const body = h("div", { class: "page-body settings-page" });
     const tab = tabOf(route);
     root.append(pageHead(...TABS[tab]), body);
+    if (tab === "workspace") body.classList.add("workspace-settings");
+    if (tab === "workspace") return ({ user, links }) => workspace(body, user, links);
     if (tab === "audit") {
       return ({ audit }) => body.replaceChildren(auditTable(audit));
     }
     if (tab !== "run") {
       const panel = tab === "agents" ? agentAccess() : runtimeManagement();
       body.append(panel.element);
-      return ({ settings }) => panel.update(tab === "agents" ? settings.tokens : settings.runtime);
+      return ({ settings, unavailable }) => {
+        if (unavailable) {
+          body.replaceChildren(h("a", { class: "link", href: "#/settings/workspace" }, "外部工具 API 尚未開啟，請查看工作區與能力。"));
+          return;
+        }
+        if (!body.contains(panel.element)) body.replaceChildren(panel.element);
+        panel.update(tab === "agents" ? settings.tokens : settings.runtime);
+      };
     }
     let data = null;
     let draft = null; // 尚未儲存的並發上限

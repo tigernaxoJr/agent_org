@@ -6,6 +6,15 @@ try {
   // Ignore storage errors and keep the light theme.
 }
 
+const result = new URLSearchParams(location.search).get("login");
+if (result && !document.getElementById("oidc-login").hidden) {
+  const status = document.getElementById("login-status");
+  status.hidden = false;
+  status.textContent = result === "pending"
+    ? "身分驗證完成，等待管理員核准。核准後請再用企業帳號登入。"
+    : "企業登入失敗或帳號已停用，請重試或聯絡管理員。";
+}
+
 const form = document.getElementById("login-form");
 const username = document.getElementById("username");
 const password = document.getElementById("password");

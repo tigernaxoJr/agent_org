@@ -1,0 +1,161 @@
+"""Linux worker pool. Only the gateway opens sockets and chooses the OS identity."""
+
+import asyncio
+import json
+import os
+import socket
+import sys
+from contextlib import closing
+from pathlib import Path
+from time import monotonic
+from typing import Any
+
+import httpx
+
+from agent_org.accounts import ENTERPRISE, Accounts
+from agent_org.cortex import POLICIES
+
+IDLE_SECONDS = 900
+
+
+class Workers:
+    def __init__(self, base: Path, accounts: Accounts, url: str) -> None:
+        self.base = base
+        self.accounts = accounts
+        self.url = url
+        self.running: dict[int, asyncio.subprocess.Process] = {}
+        self.last: dict[int, float] = {}
+        self.locks: dict[int, asyncio.Lock] = {}
+
+    def publish(self, user: dict[str, Any]) -> None:
+        uid = user["uid"]
+        policy = user["capabilities"]["cortex"]
+        path = POLICIES / str(uid)
+        staged = path.with_suffix(".new")
+        staged.write_text(
+            json.dumps(
+                {
+                    "enabled": bool(user["active"] and policy["enabled"]),
+                    "url": self.url,
+                    "revision": policy["revision"],
+                }
+            )
+        )
+        os.chown(staged, 0, uid)
+        staged.chmod(0o640)
+        staged.replace(path)
+
+    def _mark(self, uid: int, awake: bool) -> None:
+        with closing(self.accounts.connect()) as db, db:
+            db.execute("UPDATE accounts SET awake=? WHERE id=?", (awake, uid - 20000))
+
+    async def start(self, user: dict[str, Any]) -> None:
+        uid = user["uid"]
+        async with self.locks.setdefault(uid, asyncio.Lock()):
+            if self.accounts.lookup(user["name"]) != user or not user["active"]:
+                raise PermissionError("帳號設定已更新，請重試。")
+            self.last[uid] = monotonic()
+            if uid in self.running and self.running[uid].returncode is None:
+                return
+            self.publish(user)
+            if uid == ENTERPRISE:
+                home, data, workspace = (
+                    Path("/home/org"),
+                    Path("/data"),
+                    Path("/workspace"),
+                )
+                login = "org"
+            else:
+                home = self.base / str(uid)
+                if not home.exists():
+                    home.mkdir(mode=0o700)
+                    os.chown(home, uid, uid)
+                data, workspace = home / "data", home / "workspace"
+                login = f"tenant{uid}"
+            # The gateway never opens tenant-controlled files or follows paths below HOME.
+            if (
+                home.is_symlink()
+                or home.stat().st_uid != uid
+                or home.stat().st_mode & 0o077
+            ):
+                raise RuntimeError("Worker home must be private and owned by its UID")
+            path = POLICIES / f"{uid}.sock"
+            path.unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(path))
+                listener.listen(128)
+                fd = listener.fileno()
+                env = {
+                    "HOME": str(home),
+                    "USER": login,
+                    "LOGNAME": login,
+                    "LANG": "C.UTF-8",
+                    "TZ": os.environ.get("TZ", "UTC"),
+                    "ORG_LISTENER_FD": str(fd),
+                    "ORG_DATA_DIR": str(data),
+                    "ORG_WORKSPACE_DIR": str(workspace),
+                    "PATH": f"/app/.venv/bin:/usr/local/bin:/usr/bin:/bin:{home}/.local/bin",
+                }
+                self.running[uid] = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "agent_org",
+                    "start",
+                    "--no-browser",
+                    "--root",
+                    "/app",
+                    "--port",
+                    "8766",
+                    user=uid,
+                    group=uid,
+                    extra_groups=(),
+                    start_new_session=True,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    env=env,
+                    umask=0o077,
+                    pass_fds=(fd,),
+                )
+                self._mark(uid, True)
+
+    def client(self, uid: int) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(POLICIES / f"{uid}.sock")),
+            base_url="http://127.0.0.1:8766",
+            trust_env=False,
+            timeout=210,
+        )
+
+    async def stop(self, uid: int, *, idle: bool = False) -> None:
+        async with self.locks.setdefault(uid, asyncio.Lock()):
+            if idle and monotonic() - self.last[uid] < IDLE_SECONDS:
+                return
+            proc = self.running.pop(uid, None)
+            if proc and proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), 35)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            if idle:
+                self._mark(uid, False)
+
+    async def maintain(self) -> None:
+        with closing(self.accounts.connect()) as db:
+            names = [
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM accounts WHERE active AND awake"
+                )
+            ]
+        for name in [self.accounts.admin, *names]:
+            user = self.accounts.lookup(name)
+            uid = user["uid"]
+            if uid not in self.running or self.running[uid].returncode is not None:
+                await self.start(user)
+            elif uid != ENTERPRISE and monotonic() - self.last[uid] >= IDLE_SECONDS:
+                async with self.client(uid) as client:
+                    response = await client.get("/api/idle", timeout=5)
+                    if response.status_code == 200 and response.json() is True:
+                        await self.stop(uid, idle=True)

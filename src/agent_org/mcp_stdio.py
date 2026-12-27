@@ -1,8 +1,8 @@
 """A small MCP server over stdio that offers tools and nothing else.
 
 Every card and every chat turn starts one. Importing the MCP Python SDK alone takes
-several times longer than all the rest of that start, so it is only used by the tests,
-where its client checks this server.
+several times longer than all the rest of that start, so only the tests and the optional Cortex
+client load it.
 """
 
 import json
@@ -59,7 +59,7 @@ class ToolServer:
         if tool is None:
             raise ValueError(f"Unknown tool: {name}")
         # An explicit null means the same as leaving an optional argument out.
-        optional = tool.input_schema["properties"].keys() - tool.input_schema["required"]
+        optional = tool.input_schema.get("properties", {}).keys() - tool.input_schema.get("required", [])
         given = {key: value for key, value in arguments.items() if value is not None or key not in optional}
         errors = sorted(Draft202012Validator(tool.input_schema).iter_errors(given), key=lambda item: list(item.path))
         if errors:

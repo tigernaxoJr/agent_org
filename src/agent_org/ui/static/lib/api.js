@@ -7,6 +7,7 @@ export class ApiError extends Error {
   }
 }
 
+export const viewId = document.querySelector('meta[name="org-view"]')?.content ?? "";
 let generation = null;
 
 // 外殼與頁面常在同一刻讀同一個端點：進行中的請求共用一次連線，但各自解析，互不影響。
@@ -16,7 +17,7 @@ const latest = new Map();
 
 async function read(path) {
   const known = latest.get(path);
-  const headers = { Accept: "application/json", ...(known && { "If-None-Match": known.etag }) };
+  const headers = { ...(viewId && { "X-Org-View": viewId }), Accept: "application/json", ...(known && { "If-None-Match": known.etag }) };
   const response = await fetch(`api${path}`, { cache: "no-store", headers });
   const generation = response.headers.get("X-Org-Generation");
   if (known && response.status === 304) return { ...known, generation };

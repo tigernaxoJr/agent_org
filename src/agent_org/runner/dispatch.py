@@ -19,7 +19,7 @@ from typing import Any, Literal, TypedDict, cast
 from jsonschema import ValidationError
 from yaml import YAMLError
 
-from agent_org import api
+from agent_org import api, cortex
 from agent_org.adapters import _process
 from agent_org.adapters.base import (
     Capability,
@@ -1027,7 +1027,10 @@ class Runner:
                     rotate_after=settings["rotate_after_compactions"],
                     tools={
                         **role["tools"],
-                        "allow": [*role["tools"]["allow"], *tool_names(role["id"], role["tools"])],
+                        "allow": [
+                            *role["tools"]["allow"], *tool_names(role["id"], role["tools"]),
+                            *(cortex.names(self.store, role["id"]) if use_mcp else []),
+                        ],
                     },
                     directory=directory,
                     parent=parent,

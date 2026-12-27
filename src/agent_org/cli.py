@@ -22,7 +22,7 @@ from time import monotonic, sleep
 from jsonschema import ValidationError
 from yaml import YAMLError
 
-from agent_org import api
+from agent_org import api, cortex
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api.actions import RuntimeControl
 from agent_org.api.http import server
@@ -62,6 +62,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     validate.add_argument("cards", type=Path, nargs="*", help="task card JSON files")
     for command, help_text in (
+        ("cortex", "connect a role to Cortex MCP"),
         ("mcp", "serve role-scoped board tools over stdio"),
         ("runner", "dispatch and verify queued cards"),
         ("status", "show board counts and active runs"),
@@ -87,6 +88,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--run-id", help=argparse.SUPPRESS)
             sub.add_argument("--data-dir", type=Path, help=argparse.SUPPRESS)
             sub.add_argument("--workspace-dir", type=Path, help=argparse.SUPPRESS)
+        elif command == "cortex":
+            sub.add_argument("action", choices=("connect", "list", "disconnect"))
+            sub.add_argument("--role", required=True)
+            sub.add_argument("--url")
+            sub.add_argument("--tool", action="append", default=[])
         elif command == "runner":
             sub.add_argument("--once", action="store_true")
         elif command == "review":
@@ -173,6 +179,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0 if ok else 1
         store = Board.from_config(config)
+        if args.command == "cortex":
+            if args.action == "connect":
+                api.role_package(root, args.role, config_path=config_path)
+            cortex.configure(store, args.role, args.action, args.url, args.tool)
+            return 0
         if args.command == "mcp":
             return _serve(store, root, args.role, args.card, args.run_id, config_path)
         if args.command == "index":

@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from jsonschema import ValidationError
 
-from agent_org import api
+from agent_org import api, cortex
 from agent_org.api.projects import register_project as save_project
 from agent_org.api.schedules import prepare_schedule
 from agent_org.board import Board, Card, State
@@ -424,4 +424,5 @@ def create_server(
             }}, ("schedule",))
         if "list_schedules" not in role["tools"]["deny"]:
             server.add(list_schedules, {"project": _TEXT}, ("project",))
+    cortex.attach(server, store, role_id, role["tools"]["deny"], run_id, card_id)
     return server

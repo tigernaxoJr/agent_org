@@ -1,7 +1,7 @@
 // 工作台：先交辦，再依「該你做什麼」排列。每件工作只出現在一個地方。
 
 import { action, errorBlock, requestRefresh, toast } from "../lib/actions.js";
-import { get, post } from "../lib/api.js";
+import { get, post, viewId } from "../lib/api.js";
 import { art } from "../lib/art.js";
 import { attentionItems } from "../lib/attention.js";
 import { h, icon } from "../lib/dom.js";
@@ -9,7 +9,7 @@ import { keyedList } from "../lib/keyed.js";
 import { acceptRequests, askPanel, needsPerson, requestRow, requestTitle, STATUS, workHref } from "../lib/requests.js";
 import { rel } from "../lib/ui.js";
 
-const DRAFT = "agent-org-home-draft";
+const DRAFT = "agent-org-home-draft" + viewId;
 const RECENT = 4;
 const EXAMPLES = [["edit", "幫登入頁加上忘記密碼"], ["flask", "找出測試變慢的原因並修好"], ["book", "整理 README，讓新人看得懂"]];
 

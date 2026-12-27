@@ -2,6 +2,8 @@
 
 Agent Org 是以看板協調 AI 職位執行任務並驗收成果的協作系統。
 
+支援[企業多租戶模式](doc/agent-org-bootstrap/tenants.md)，在同一個容器內分開帳號、訂閱與 AI 職位。
+
 ## 快速開始
 
 - **Windows**：雙擊 `start.cmd`。
@@ -48,6 +50,7 @@ Claude Code、Codex 或你自己的腳本可以透過 HTTP API 開卡、看進�
 | 指令 | 用途 |
 |---|---|
 | `uv run org start` | 啟動 Runner 與網頁介面 |
+| `uv run org cortex connect --role orchestrator --url URL --tool 工具名` | [接入 Cortex](doc/agent-org-bootstrap/cortex.md)，授權碼由終端機隱藏輸入 |
 | `start.cmd --dev`／`sh start.sh --dev` | 開發模式：改了原始碼會自動重新啟動並更新網頁 |
 | `uv run org login codex` | 登入指定 CLI，亦可選 claude 或 agy |
 | `uv run org status` | 查看狀態 |
