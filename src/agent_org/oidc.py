@@ -100,9 +100,16 @@ class Login:
                 "client_id": self.client_id,
                 "response_type": "code",
                 "redirect_uri": self.redirect,
-                "scope": "openid profile email"
-                if "email" in (doc.get("scopes_supported") or [])
-                else "openid profile",
+                "scope": " ".join(
+                    ["openid"]
+                    + [
+                        s
+                        for s in ("profile", "email")
+                        if s in (doc.get("scopes_supported") or [])
+                    ]
+                )
+                if isinstance(doc.get("scopes_supported"), list)
+                else "openid profile email",
                 "state": flow.state,
                 "nonce": flow.nonce,
                 "code_challenge": challenge,
