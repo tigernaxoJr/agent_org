@@ -133,6 +133,16 @@ function roleEditor() {
         TIERS.map((value) => option(value, label(TIER_LABEL, value))),
       );
       tier.value = routing.model_tier;
+      const unscopedCheck = h("input", {
+        type: "checkbox",
+        checked: Boolean(routing.allow_unscoped_writes),
+      });
+      const unscopedField = h(
+        "div",
+        { class: "field", hidden: true },
+        h("label", { class: "project-toggle" }, unscopedCheck, "允許在無寫入沙盒的服務執行寫入任務"),
+        h("span", { class: "field-hint" }, "部分服務（例如 agy）未提供目錄層級寫入沙盒；勾選後才可將修改專案的任務派給這類服務。"),
+      );
       // 模型清單向各 CLI 取得（伺服器快取 10 分鐘）；CLI 不提供清單時，用等級設定與執行紀錄裡的模型。
       const models = CLI.map((cli) => {
         const override = routing.models[cli] ?? {};
@@ -221,12 +231,15 @@ function roleEditor() {
           h("legend", { class: "field-label" }, "可使用的 AI 服務"),
           CLI.map((cli) => h("label", null, checks[cli], cli)),
         ),
+        unscopedField,
         h("div", { class: "routing-basics" }, field("優先使用的服務", preferred), field("備用服務", fallback), field("預設等級", tier)),
         h("div", { class: "routing-models" }, h("div", { class: "routing-models-head" }, h("h3", null, "各服務的模型"), reload), models.map(({ row }) => row)),
       );
 
       function update() {
         const values = allowed();
+        const hasUnscoped = values.some((cli) => role.supports_write_sandbox?.[cli] === false);
+        unscopedField.hidden = !hasUnscoped && !unscopedCheck.checked;
         for (const select of [preferred, fallback]) {
           const previous = select.value;
           select.replaceChildren(...values.map((cli) => option(cli)));
@@ -243,6 +256,7 @@ function roleEditor() {
         const allowed_cli = allowed();
         return {
           allowed_cli, preferred_cli: preferred.value, fallback_cli: fallback.value, model_tier: tier.value,
+          allow_unscoped_writes: unscopedCheck.checked,
           models: Object.fromEntries(models.map(({ cli, value, effort }) => [
             cli,
             allowed_cli.includes(cli) ? { model: value(), ...(effort ? { effort: effort.value } : {}) } : {},

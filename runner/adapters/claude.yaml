@@ -2,6 +2,12 @@ cli: claude
 verified_with: Claude Code 2.1.354
 verified_at: 2026-12-22
 contract_model: haiku
+headless_env:
+  append:
+    PYTEST_ADDOPTS: "-p no:cacheprovider"
+  set:
+    PYTHONDONTWRITEBYTECODE: "1"
+    RUFF_NO_CACHE: "true"
 capabilities:
   version: {cmd: [claude, --version]}
   run_headless: {cmd: [claude, -p, --output-format, stream-json, --verbose], test: tests/test_live.py}

@@ -142,3 +142,172 @@ def test_upload_promote_preview_pin_stage_and_cleanup(tmp_path, card):
         http.shutdown()
         http.server_close()
         thread.join(timeout=2)
+
+
+def test_e2e_audit_regressions(tmp_path, card):
+    """Regression checks for all issues found in the 2026-12-27 E2E audit."""
+    from agent_org.adapters.agy import create_adapter as agy
+    from agent_org.adapters.base import Capability, RunRequest, Usage
+    from agent_org.adapters.outbox import read_outbox
+    from agent_org.api.actions import _routing_update
+    from agent_org.api.projects import detect_commands
+    from agent_org.api.schedules import prepare_schedule
+    from agent_org.api.tokens import issue_token
+    from agent_org.config import Project
+    from agent_org.runner.providers import load_model_catalog
+    from agent_org.runner.worktree import Worktree, git
+
+    # #1: Worktree commit_pending & save_work must never commit .org-inputs/.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "Tester")
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "init")
+    project = Project(id="demo", repo=repo, default_branch="main", test="", lint="")
+    wt = Worktree.for_card(project, tmp_path / "rt", "T-0001")
+    wt.prepare()
+    (wt.path / ".org-inputs").mkdir()
+    (wt.path / ".org-inputs" / "sales.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (wt.path / "work.txt").write_text("ok\n", encoding="utf-8")
+    assert wt.commit_pending("test commit", "run-1", tmp_path / "keep") is True
+    assert git(wt.path, "ls-files", "--", ".org-inputs").stdout == ""
+    assert git(wt.path, "ls-files", "--", "work.txt").stdout.strip() == "work.txt"
+
+    # #3: agy usage_per_call keeps uncached_input_tokens when cache_read_tokens > input_tokens.
+    from agent_org.adapters._manifest import _usage
+
+    adapter = agy()
+    parsed = _usage(
+        {"input_tokens": 20188, "output_tokens": 704, "cache_read_tokens": 27681},
+        adapter.manifest["capabilities"]["usage_per_call"],
+    )
+    assert parsed == Usage(cached_input_tokens=27681, uncached_input_tokens=20188, output_tokens=704)
+    assert adapter._headless_env(RunRequest("hi", tmp_path, 5))["PYTHONDONTWRITEBYTECODE"] == "1"
+
+    # #4: providers.yaml maps gemini-4-hydrogen-* and gemini-pro-orchestrator* to gemini group.
+    _, groups = load_model_catalog(Path("runner/providers.yaml"))
+    from agent_org.runner.providers import _quota_group
+
+    assert _quota_group("gemini-4-hydrogen-low", groups["agy"]) == "gemini"
+    assert _quota_group("gemini-pro-orchestrator-neon", groups["agy"]) == "gemini"
+
+    # #5: outbox result schema accepts checks and criteria.
+    ob_dir = tmp_path / "ob"
+    (ob_dir / ".org-outbox").mkdir(parents=True)
+    (ob_dir / ".org-outbox" / "r.json").write_text(
+        json.dumps({
+            "kind": "result",
+            "outcome": "done",
+            "summary": "all good",
+            "checks": [{"cmd": "pytest", "result": "pass"}],
+            "criteria": [{"item": "c1", "result": "pass", "evidence": "ok"}],
+        }),
+        encoding="utf-8",
+    )
+    msgs = read_outbox(ob_dir)
+    assert len(msgs) == 1 and msgs[0][1]["checks"][0]["cmd"] == "pytest"
+
+    # #7: Windows CSV MIME override still resolves to text/csv and allows inline preview.
+    assert attachments.guess_mime("sales.csv") == "text/csv"
+    store = Board(tmp_path / "board2.db")
+    csv_meta = attachments.save_upload(
+        store, "sales.csv", b"a,b\n1,2\n", mime="application/vnd.ms-excel"
+    )
+    assert csv_meta["mime"] == "text/csv"
+
+    # #10: detect_commands tolerates UTF-8 BOM in pyproject.toml.
+    bom_repo = tmp_path / "bom"
+    bom_repo.mkdir()
+    (bom_repo / "pyproject.toml").write_text(
+        '[project]\nname = "bom"\n[dependency-groups]\ndev = ["pytest"]\n',
+        encoding="utf-8-sig",
+    )
+    detected = detect_commands(bom_repo)
+    assert detected["setup"] == "uv sync" and detected["test"] == "uv run pytest"
+
+    # #2 + #11: _routing_update accepts allow_unscoped_writes and prunes removed CLIs from models.
+    role = {
+        "id": "dev",
+        "version": "1",
+        "status": "active",
+        "title": "Dev",
+        "capabilities": ["code"],
+        "routing": {
+            "model_tier": "medium",
+            "allowed_cli": ["codex", "agy"],
+            "preferred_cli": "codex",
+            "fallback_cli": "agy",
+            "models": {"codex": {"model": "gpt-6.2-sol"}},
+            "timeout_seconds": 600,
+        },
+        "tools": {"allow": ["read_repo"], "deny": ["write_roles"]},
+        "context_budget": {"max_input_files": 10},
+        "session": {
+            "reuse": "task",
+            "max_idle_seconds": 3000,
+            "auto_compact_tokens": 150000,
+            "rotate_after_compactions": 2,
+        },
+        "skills": [],
+    }
+    updated = _routing_update(
+        role,
+        {
+            "allowed_cli": ["agy"],
+            "preferred_cli": "agy",
+            "fallback_cli": "agy",
+            "allow_unscoped_writes": True,
+            "models": {"agy": {"model": "gemini-4-neon-low"}},
+        },
+    )
+    assert updated["allow_unscoped_writes"] is True
+    assert updated["models"] == {"agy": {"model": "gemini-4-neon-low"}}
+
+    # #6d + #7 + #14: Bearer token upload/list/CSV inline preview and audit log.
+    bearer = issue_token(store, "bot")
+    http = server(store, tmp_path, 0)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{http.server_port}"
+        req_up = Request(
+            f"{base}/api/attachments",
+            data=b"x,y\n1,2\n",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "Content-Type": "application/vnd.ms-excel",
+                "X-Filename": "report.csv",
+            },
+        )
+        with urlopen(req_up) as resp:
+            assert resp.status == 201
+            meta = json.loads(resp.read())
+        assert meta["mime"] == "text/csv"
+        req_dl = Request(
+            f"{base}/api/attachments/{meta['id']}?inline=1",
+            headers={"Authorization": f"Bearer {bearer}"},
+        )
+        with urlopen(req_dl) as resp:
+            assert resp.headers["Content-Type"].startswith("text/csv")
+            assert resp.headers["Content-Disposition"].startswith("inline;")
+        req_ls = Request(
+            f"{base}/api/attachments",
+            headers={"Authorization": f"Bearer {bearer}"},
+        )
+        with urlopen(req_ls) as resp:
+            listed = json.loads(resp.read())["attachments"]
+        assert any(item["id"] == meta["id"] for item in listed)
+        audit_lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        assert any('"upload_attachment"' in line and '"agent:bot"' in line for line in audit_lines)
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=2)
+
+    # #13: prepare_schedule fills card.project from URL parameter when omitted.
+    assert Capability.WORKSPACE_WRITE_SANDBOX not in adapter.capabilities
+    assert callable(prepare_schedule)

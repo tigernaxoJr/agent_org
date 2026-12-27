@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import replace
@@ -16,6 +17,7 @@ from time import monotonic, time
 from typing import Any, cast
 
 from agent_org import api, cortex
+from agent_org import attachments as att
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, RunError, RunRequest, RunResult
 from agent_org.adapters.outbox import save_reply_messages
@@ -156,10 +158,20 @@ class Chat:
                  **({"partial": True} if row["role"] == "orchestrator" and row["status"] else {}),
                  **({"error": row["error"]} if row["error"] else {}),
                  **({"request": request} if (request := _request_of(row)) else {}),
+                 **({"attachments": items} if (items := self._attachment_views(row.get("attachments"))) else {}),
                  "cards": row["cards"] if row["role"] == "orchestrator" or row["status"] != "ok" else []}
                 for row in rows
             ],
         }
+
+    def _attachment_views(self, ids: object) -> list[dict[str, Any]]:
+        if not isinstance(ids, list):
+            return []
+        views: list[dict[str, Any]] = []
+        for aid in ids:
+            if isinstance(aid, str) and (meta := att.get_attachment(self.store, aid)):
+                views.append({key: meta[key] for key in ("id", "name", "mime", "size")})
+        return views
 
     def _recent(
         self, after: int, limit: int | None
@@ -198,6 +210,7 @@ class Chat:
     def submit(
         self, text: object, provider: object = None, *, profile: str | None = None,
         author: str | None = None, request: str | None = None,
+        attachments: list[str] | None = None,
     ) -> int:
         if not isinstance(text, str) or not text.strip() or len(text) > 12000 or "\0" in text:
             raise ChatRefused("訊息要有 1 到 12000 個字。")
@@ -209,7 +222,9 @@ class Chat:
         with ExitStack() as stack:
             if not stack.enter_context(self._lock()):
                 raise ChatBusy("已有一輪對話進行中，請等它完成或停止它。")
-            turn, run_id = self.store.begin_chat(self.lane, text, author, request)
+            turn, run_id = self.store.begin_chat(
+                self.lane, text, author, request, attachments=attachments,
+            )
             stream = _Stream()
             self.live[turn] = stream
             owner = stack.pop_all()
@@ -366,6 +381,12 @@ class Chat:
             directory = self.store.path.parent / "runs" / run_id
             if not use_mcp:
                 archive(workdir, directory / "previous-outbox")
+            inputs_dir = workdir / att.INPUTS_DIRECTORY
+            if inputs_dir.exists():
+                shutil.rmtree(inputs_dir, ignore_errors=True)
+            turn_row = self.store.chat_turn(self.lane, turn)
+            attachment_ids = list((turn_row or {}).get("attachments") or [])
+            staged_inputs = att.stage_inputs(self.store, attachment_ids, workdir) if attachment_ids else []
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -386,10 +407,26 @@ class Chat:
                 f"## The spec of propose_skill\n\n{GUIDE}\n\n"
                 if not use_mcp and re.search(r"技能|工具|自動化|skill|tool", text, re.IGNORECASE) else ""
             )
+            role_guide = ""
+            if (
+                not use_mcp
+                and "role-design" in skills
+                and not skills["role-design"].preload
+                and re.search(r"職位|角色|員工|草稿|role", text, re.IGNORECASE)
+            ):
+                self.store.record_skill(_ROLE, run_id, skills["role-design"].log_entry(), card_id=None)
+                role_guide = f"## Skill: role-design\n\n{skills['role-design'].text}\n\n"
+            attachment_prompt = ""
+            if staged_inputs:
+                attachment_prompt = (
+                    att.format_inputs_prompt(staged_inputs)
+                    + att.format_chat_attachments(staged_inputs).lstrip("\n")
+                    + "\n\n"
+                )
             context = (
                 f"## Current org context\n\n{self._context(include_schedules=include_schedules)}\n\n"
-                f"{snapshot_section(snapshot)}{library.catalog(_ROLE, None, text, inline=not use_mcp, can_run="run_tool" in tools["allow"])}{guide}"
-                f"{self._request_context(turn)}## User message\n\n{text}"
+                f"{snapshot_section(snapshot)}{library.catalog(_ROLE, None, text, inline=not use_mcp, can_run="run_tool" in tools["allow"])}{guide}{role_guide}"
+                f"{self._request_context(turn)}{attachment_prompt}## User message\n\n{text}"
             )
             request = RunRequest(
                 prompt=context if system else f"{prefix}\n{context}",
@@ -449,7 +486,8 @@ class Chat:
             reply = streamed or result.message or ""
             if notes:
                 # The file channel is one-way, so the runner reports what it applied.
-                summary = "\n\n系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)
+                prefix_nl = "\n\n" if reply.strip() else ""
+                summary = f"{prefix_nl}系統處理結果：\n" + "\n".join(f"- {note}" for note in notes)
                 stream.add(summary)
                 reply += summary
             if not reply.strip() and not self.store.chat_cards(run_id):

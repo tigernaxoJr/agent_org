@@ -5,6 +5,7 @@ import { get, post, viewId } from "../lib/api.js";
 import { button, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { cls, empty, h } from "../lib/dom.js";
 import { clock, full } from "../lib/format.js";
+import { attachmentHref } from "../lib/attachments.js";
 import { pageHead } from "../lib/ui.js";
 import projects from "./projects.js";
 import { agentAccess } from "./settings-agents.js";
@@ -20,6 +21,7 @@ const ACTION_LABEL = {
   login: "啟動登入",
   install_cli: "安裝或更新服務工具",
   add_project: "登記專案",
+  update_project: "更新專案設定",
   remove_project: "刪除專案",
   set_project_remote: "設定遠端伺服器",
   propose_role: "提出職位草稿",
@@ -42,6 +44,10 @@ const ACTION_LABEL = {
   runtime_create: "建立空白執行資料",
   runtime_switch: "切換執行資料",
   runtime_delete: "永久刪除執行資料",
+  upload_attachment: "上傳附件",
+  promote_artifact: "將產出轉為附件",
+  pin_attachment: "切換附件釘選",
+  cleanup_artifacts: "清理過期附件與產出",
 };
 
 function targetLink(target) {
@@ -211,6 +217,77 @@ function runtimeManagement() {
   return { element, update(next) { runtime = next; render(); } };
 }
 
+function attachmentsManagement() {
+  const list = h("div");
+  const feedback = h("div", { "aria-live": "polite" });
+  let busy = false;
+  let items = [];
+  const cleanupBtn = button("清理過期檔案", {
+    tone: "quiet",
+    onclick: async () => {
+      if (busy) return;
+      busy = true;
+      cleanupBtn.disabled = true;
+      feedback.replaceChildren();
+      try {
+        const res = await post("/artifacts/cleanup", {});
+        toast(`已清理 ${res.removed_attachments} 個附件與 ${res.removed_artifact_runs} 筆過期產出。`);
+        requestRefresh();
+      } catch (error) {
+        feedback.replaceChildren(errorBlock(error));
+      } finally {
+        busy = false;
+        cleanupBtn.disabled = false;
+      }
+    },
+  });
+
+  async function togglePin(item, btn) {
+    btn.disabled = true;
+    try {
+      await post(`/attachments/${encodeURIComponent(item.id)}/pin`, { pinned: !item.pinned });
+      toast(item.pinned ? "已取消釘選。" : "已釘選，清理時將保留。");
+      requestRefresh();
+    } catch (error) {
+      feedback.replaceChildren(errorBlock(error));
+      btn.disabled = false;
+    }
+  }
+
+  function render() {
+    list.replaceChildren(
+      items.length
+        ? h("div", { class: "table-wrap" }, h("table", { class: "table is-lines" },
+            h("thead", null, h("tr", null, h("th", null, "檔名"), h("th", null, "大小"), h("th", null, "建立時間"), h("th", null, "狀態"), h("th", null, "操作"))),
+            h("tbody", null, ...items.map((item) => h("tr", null,
+              h("td", null, h("a", { class: "link mono", href: attachmentHref(item.id), download: item.name }, item.name)),
+              h("td", { class: "mono nowrap" }, `${Math.max(1, Math.round(item.size / 1024))} KB`),
+              h("td", { class: "nowrap" }, clock(item.created_at)),
+              h("td", { class: "muted" }, item.pinned ? "已釘選" : item.referenced_at ? "已使用" : "未引用"),
+              h("td", null, button(item.pinned ? "取消釘選" : "釘選", { tone: "ghost", onclick: (event) => togglePin(item, event.currentTarget) })),
+            )))))
+        : h("p", { class: "muted small" }, "目前沒有已儲存的附件。"),
+    );
+  }
+
+  const element = h("div", { class: "settings" },
+    h("div", { class: "setting" },
+      h("div", { class: "setting-text" },
+        h("div", { class: "setting-title" }, "附件與產出儲存"),
+        h("div", { class: "setting-desc" }, "未引用的附件超過 24 小時、一般附件與產出超過 30 天會自動或手動清理；釘選的附件會永久保留。")),
+      h("div", { class: "setting-control" }, cleanupBtn)),
+    list,
+    feedback,
+  );
+  return {
+    element,
+    update(next) {
+      items = next ?? [];
+      render();
+    },
+  };
+}
+
 // 每個分頁只處理一件事。沒有列在這裡的網址一律顯示任務執行。
 const TABS = {
   ...(viewId && { workspace: ["工作區與能力", "管理帳號與 Agent 可使用的服務。模型訂閱請到「帳號與額度」登入。"] }),
@@ -233,6 +310,10 @@ export default {
       const user = await get("/workspace");
       if (!user.capabilities.agent_api.enabled) return { unavailable: true };
     }
+    if (tabOf(route) === "data") {
+      const [settings, att] = await Promise.all([get("/settings"), get("/attachments").catch(() => ({ attachments: [] }))]);
+      return { settings, attachments: att.attachments ?? [] };
+    }
     return tabOf(route) === "audit" ? { audit: await get("/audit") } : { settings: await get("/settings") };
   },
   mount(root, route) {
@@ -247,14 +328,16 @@ export default {
     }
     if (tab !== "run") {
       const panel = tab === "agents" ? agentAccess() : runtimeManagement();
-      body.append(panel.element);
-      return ({ settings, unavailable }) => {
+      const attPanel = tab === "data" ? attachmentsManagement() : null;
+      body.append(panel.element, ...(attPanel ? [attPanel.element] : []));
+      return ({ settings, attachments: attList, unavailable }) => {
         if (unavailable) {
           body.replaceChildren(h("a", { class: "link", href: "#/settings/workspace" }, "外部工具 API 尚未開啟，請查看工作區與能力。"));
           return;
         }
-        if (!body.contains(panel.element)) body.replaceChildren(panel.element);
+        if (!body.contains(panel.element)) body.replaceChildren(panel.element, ...(attPanel ? [attPanel.element] : []));
         panel.update(tab === "agents" ? settings.tokens : settings.runtime);
+        attPanel?.update(attList);
       };
     }
     let data = null;

@@ -10,14 +10,16 @@ from jsonschema import Draft202012Validator
 OUTBOX_DIRECTORY = ".org-outbox"
 _KINDS = """Use only the kinds whose tool your role allows:
 - submit_result: {"kind":"result","outcome":"done","summary":"...","artifacts":["relative/path"]}
+  Optional: "checks":[{"cmd":"...","result":"pass|fail","evidence":"..."}] and
+  "criteria":[{"item":"...","result":"pass|fail","evidence":"..."}].
   If you could not finish, use "outcome":"blocked" and say why in "blocked_reason".
   Work reported as done is reviewed and merged.
-- write_task_card: {"kind":"card","card":{...}}. A card has exactly these fields:
+- write_task_card: {"kind":"card","card":{...}}. A card has these fields:
   {"title":"...","description":"...","acceptance":["..."],"kind":"task","project":"...",
   "role_id":"...","model_tier":"low","scope":{"paths":[]},"labels":[],
   "context":{"related_cards":[],"lessons":[]}}
+  Optional: "attachments":["a_..."] when passing uploaded files, "lane_id", or "model_tier".
   kind is task, role_request or human_action. Only a task is run; the others ask a person.
-  model_tier is high, medium or low and may be left out, as may "lane_id".
   Leave out "id", because the board numbers cards. Give one only so that another card
   in the same reply can name it in "related_cards".
 - propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
@@ -29,6 +31,10 @@ _KINDS = """Use only the kinds whose tool your role allows:
   "deny":["destructive_shell","write_roles"]},"context_budget":{"max_input_files":20},
   "session":{"reuse":"task","max_idle_seconds":3000,"auto_compact_tokens":150000,
   "rotate_after_compactions":2},"skills":[]}
+  Include "write_repo" and "run_tests" in tools.allow when the role edits code. If allowed_cli
+  only has CLIs without a write sandbox (such as agy) and the role writes files, note that
+  the user must enable allow_unscoped_writes (or set "allow_unscoped_writes":true in routing).
+  Each item in "skills" must be an object {"path":"org-skills/...","preload":true}, or use [].
   role.title is a job title in the language of the user, such as 帳務專員, not a task name.
 - register_project: {"kind":"project","project":{"id":"...","repo":"<absolute path>"}}
   with optional "setup", "test" and "lint" commands.
@@ -77,6 +83,14 @@ _SCHEMAS = {
             "artifacts": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
+            },
+            "checks": {
+                "type": "array",
+                "items": {"type": "object"},
+            },
+            "criteria": {
+                "type": "array",
+                "items": {"type": "object"},
             },
         },
     },

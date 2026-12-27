@@ -125,7 +125,7 @@ def detect_commands(repo: Path) -> dict[str, str]:
     """
     def read(name: str) -> str:
         try:
-            return (repo / name).read_text(encoding="utf-8", errors="replace")
+            return (repo / name).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return ""
 
@@ -327,6 +327,36 @@ def register_project(
     project = add_project(config_path, root, runtime, body)
     append_audit(runtime, who, "add_project", f"project:{project.id}")
     return public_project(project)
+
+
+def update_project(
+    root: Path, config_path: Path, runtime: Path, project_id: str, body: dict[str, Any], *, who: str,
+) -> dict[str, Any]:
+    """Update editable fields (setup, test, lint, auto_merge) of a settings.db project."""
+    if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
+        raise ValueError("專案 ID 格式不正確。")
+    allowed = {"setup", "test", "lint", "auto_merge"}
+    if body.keys() - allowed:
+        raise ValueError("專案表單含有未知欄位。")
+    if not body:
+        raise ValueError("請提供至少一個要更新的欄位。")
+    entries = load_effective_projects(root, config_path)
+    if project_id not in entries:
+        raise KeyError("找不到這個專案。")
+    updates: dict[str, Any] = {}
+    for name in ("setup", "test", "lint"):
+        if name in body:
+            value = _command_field(body, name)
+            updates[name] = value or ""
+    if "auto_merge" in body:
+        if not isinstance(body["auto_merge"], bool):
+            raise TypeError("auto_merge 必須是布林值。")
+        updates["auto_merge"] = body["auto_merge"]
+    if not SettingsStore.for_config(config_path).update_project(project_id, updates):
+        raise ProjectBusy("這個專案定義在 projects.yaml，請直接編輯該檔案修改。")
+    append_audit(runtime, who, "update_project", f"project:{project_id}")
+    updated = load_effective_projects(root, config_path)[project_id]
+    return public_project(updated)
 
 
 def remove_project(

@@ -2,6 +2,7 @@
 
 import { errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
+import { attachmentChips, attachmentPicker } from "../lib/attachments.js";
 import { art } from "../lib/art.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { keyedList } from "../lib/keyed.js";
@@ -190,6 +191,7 @@ function message(row) {
   return h("article", { class: cls("talk", mine && "is-mine") },
     h("header", null, h("strong", null, mine ? "你" : "執行長"), rel(row.at)),
     mine ? h("p", null, publicText(row.text)) : h("div", { class: "md" }, renderMarkdown(row.text)),
+    attachmentChips(row.attachments),
     row.error ? h("p", { class: "bad-text small" }, row.error)
       : mine && ["stopped", "error"].includes(row.status) ? h("p", { class: "muted small" }, row.status === "stopped" ? "已停止這次安排，可以再說一次。" : "這次沒有完成，可以再說一次。") : null);
 }
@@ -214,7 +216,9 @@ function mountWork(root, route) {
   const change = h("button", { type: "submit", class: "btn btn-quiet" }, icon("edit", 15), h("span", null, "要求修改"));
   const accept = h("button", { type: "button", class: "btn btn-primary", onclick: acceptWork }, icon("check", 15), h("span", null, "接受成果"));
   const feedback = h("div", { hidden: true });
-  const form = h("form", { class: "composer verdict-bar", onsubmit: send }, area, h("div", { class: "composer-tools" }, h("span", { class: "home-note" }), change, accept));
+  const picker = attachmentPicker({ onError: (error) => fail(error) });
+  const form = h("form", { class: "composer verdict-bar", onsubmit: send }, picker.bar, area, picker.input,
+    h("div", { class: "composer-tools" }, picker.button, h("span", { class: "home-note" }), change, accept));
   // 驗收時直接顯示；其他時候收成一顆按鈕，免得跟任務裡的回覆框混淆。
   let wantsForm = false;
   const opener = h("button", { type: "button", class: "btn btn-quiet dock-open", onclick: () => {
@@ -278,8 +282,14 @@ function mountWork(root, route) {
     event.preventDefault();
     if (busy || replying || !area.value.trim()) return;
     attempt(async () => {
-      await post("/chat", { text: area.value, request: work.id });
+      const attachmentIds = picker.ids();
+      await post("/chat", {
+        text: area.value,
+        request: work.id,
+        ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
+      });
       area.value = "";
+      picker.clear();
       wantsForm = false;
       toast("已交給執行長安排。");
     });

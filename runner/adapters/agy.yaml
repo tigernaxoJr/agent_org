@@ -1,7 +1,13 @@
 cli: agy
-verified_with: agy 1.6.1
-verified_at: 2026-12-20
+verified_with: agy 1.6.4
+verified_at: 2026-12-27
 contract_model: gemini-4-neon-low
+headless_env:
+  append:
+    PYTEST_ADDOPTS: "-p no:cacheprovider"
+  set:
+    PYTHONDONTWRITEBYTECODE: "1"
+    RUFF_NO_CACHE: "true"
 capabilities:
   version: {cmd: [agy, --version]}
   run_headless: {cmd: [agy, --output-format, json], test: tests/test_live.py}
@@ -22,7 +28,7 @@ capabilities:
     input: input_tokens
     cache_read: cache_read_tokens
     output: output_tokens
-    input_includes_cache: true
+    input_includes_cache: false
     cumulative: true
   quota_snapshot: {cmd: [agy, usage, --json]}
   auth_status: {cmd: [agy, login, --status], ok_exit: 0, test: tests/test_live.py}

@@ -13,7 +13,7 @@ import yaml
 from jsonschema import ValidationError
 from yaml import YAMLError
 
-from agent_org.adapters.base import ModelOption
+from agent_org.adapters.base import Capability, ModelOption
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.board import Board, Card, State
 from agent_org.config import read_yaml
@@ -215,6 +215,13 @@ def role_routing(
 ) -> list[dict[str, Any]]:
     registry = registry or default_registry()
     effort = {cli: supports_effort(registry.get(cli)) for cli in PROVIDERS}
+    sandbox = {
+        cli: bool(
+            (adapter := registry.get(cli)) is not None
+            and Capability.WORKSPACE_WRITE_SANDBOX in adapter.capabilities
+        )
+        for cli in PROVIDERS
+    }
     models, groups = load_model_catalog(root / "runner" / "providers.yaml")
     saved = _settings_store(root, config_path).all_role_routing()
     result = []
@@ -247,9 +254,13 @@ def role_routing(
         row.update(
             routing={key: routing[key] for key in (
                 "allowed_cli", "preferred_cli", "fallback_cli", "model_tier"
-            )} | {"models": overrides},
+            )} | {
+                "models": overrides,
+                "allow_unscoped_writes": bool(routing.get("allow_unscoped_writes", False)),
+            },
             resolved=resolved,
             supports_effort=effort,
+            supports_write_sandbox=sandbox,
         )
     return result
 

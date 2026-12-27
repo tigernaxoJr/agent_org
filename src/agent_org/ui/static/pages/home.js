@@ -2,6 +2,7 @@
 
 import { action, errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { get, post, viewId } from "../lib/api.js";
+import { attachmentPicker } from "../lib/attachments.js";
 import { art } from "../lib/art.js";
 import { attentionItems } from "../lib/attention.js";
 import { h, icon } from "../lib/dom.js";
@@ -69,8 +70,14 @@ export default {
       changed();
       area.focus();
     } }, icon(name, 15), text)));
-    const form = h("form", { class: "composer home-composer", onsubmit: submit }, area,
-      h("div", { class: "composer-tools" }, h("span", { class: "home-note" }, "執行長會拆成任務，交給合適的 AI 員工"), send));
+    const picker = attachmentPicker({
+      onError: (error) => {
+        feedback.replaceChildren(errorBlock(error));
+        feedback.hidden = false;
+      },
+    });
+    const form = h("form", { class: "composer home-composer", onsubmit: submit }, picker.bar, area, picker.input,
+      h("div", { class: "composer-tools" }, picker.button, h("span", { class: "home-note" }, "執行長會拆成任務，交給合適的 AI 員工"), send));
     form.addEventListener("click", (event) => event.target === form && area.focus());
     let sending = false;
 
@@ -88,8 +95,13 @@ export default {
       changed();
       feedback.hidden = true;
       try {
-        await post("/chat", { text: area.value });
+        const attachmentIds = picker.ids();
+        await post("/chat", {
+          text: area.value,
+          ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
+        });
         area.value = "";
+        picker.clear();
         draft("");
         location.hash = "/chat";
       } catch (error) {

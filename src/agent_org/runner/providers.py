@@ -629,6 +629,26 @@ class ProviderRouter:
             return min(available, key=lambda pair: pair[0])[1], None
         return None, min(blocked_until, default=None)
 
+    def hold_reason(self, role: dict[str, Any], card: Card) -> str | None:
+        """Explain why select() found no route when no quota window is exhausted."""
+        routing = role["routing"]
+        allowed = set(routing["allowed_cli"])
+        if card.get("provider_pref"):
+            allowed.intersection_update(card["provider_pref"])
+        access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+        write = bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+        if write and not routing.get("allow_unscoped_writes", False):
+            for provider in allowed:
+                if provider not in self.enabled:
+                    continue
+                _, caps = self.enabled[provider]
+                if (
+                    {Capability.RUN_HEADLESS, Capability.SET_CWD} <= caps
+                    and Capability.WORKSPACE_WRITE_SANDBOX not in caps
+                ):
+                    return "needs_unscoped_writes"
+        return "no_eligible_cli"
+
     def _resolve_login(self, provider: str, profile: str) -> None:
         """Close the login request once the account works again."""
         if self.store is None:

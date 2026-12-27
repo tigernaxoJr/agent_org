@@ -145,7 +145,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     -- Who sent the message when it was not the person: the name of an API token.
     author TEXT,
     -- Explains to the person why a turn failed.
-    error TEXT
+    error TEXT,
+    attachments TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS chat_by_lane ON chat_messages (lane, turn);

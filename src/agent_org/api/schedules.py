@@ -12,6 +12,8 @@ from agent_org.schedules import schedule_template
 def prepare_schedule(
     root: Path, config: Path, body: dict[str, Any], *, project: str | None = None,
 ) -> dict[str, Any]:
+    if project is not None and isinstance(body.get("card"), dict) and not body["card"].get("project"):
+        body = {**body, "card": {**body["card"], "project": project}}
     template = schedule_template(body)
     card = template["card"]
     if project is not None and card["project"] != project:

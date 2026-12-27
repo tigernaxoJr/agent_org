@@ -111,8 +111,19 @@ def _public_text(value: str | None, limit: int | None = None) -> str | None:
     return _PRIVATE_TEXT.sub("[redacted]", value)[:limit]
 
 
+_SAFE_FAILURE_PREFIXES = (
+    "這個 repo ",
+    ".org-",
+    "執行結束後，Runner ",
+    "改到任務範圍以外的檔案",
+)
+
+
 def _rejection_reason(reason: str, run: dict[str, Any]) -> str | None:
     if run.get("exit_code") not in (None, 0) or run.get("error_kind"):
+        first = (reason or "").strip().splitlines()[0] if reason else ""
+        if first.startswith(_SAFE_FAILURE_PREFIXES):
+            return _public_text(reason, 500)
         return "執行失敗，沒有進入自動檢查。"
     summary = []
     for line in reason.splitlines():
@@ -168,6 +179,16 @@ def _response(
             for row in board["active_runs"]
         ]
         return 200, board
+    if url.path.startswith("/cards/"):
+        card = api.get_card(store, unquote(url.path.removeprefix("/cards/")))
+        if card is None:
+            return 404, {"error": "card not found"}
+        return 200, {
+            **_card(card),
+            "description": _public_text(card.get("description"), 2000),
+            "acceptance": [_public_text(item) for item in card.get("acceptance", [])],
+            "attachments": list(card.get("attachments") or []),
+        }
     if url.path.startswith("/card_history/"):
         history = api.card_history(
             store, unquote(url.path.removeprefix("/card_history/"))
@@ -254,7 +275,11 @@ def _response(
             {
                 **_fields(row, "id version status model_tier preferred_cli"),
                 "title": _public_text(str(row["title"]), 60) if row.get("title") else None,
-                **{key: row[key] for key in ("routing", "resolved", "supports_effort") if key in row},
+                **{
+                    key: row[key]
+                    for key in ("routing", "resolved", "supports_effort", "supports_write_sandbox")
+                    if key in row
+                },
             }
             for row in api.role_routing(root, registry, config_path=config_path)
         ]

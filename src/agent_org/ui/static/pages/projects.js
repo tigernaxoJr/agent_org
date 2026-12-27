@@ -155,7 +155,52 @@ function remoteSettings(project) {
   return panel;
 }
 
-export function projectList(onRemoved, { manageRemote = false } = {}) {
+function projectCommandsEditor(project, onUpdated) {
+  const path = `/projects/${encodeURIComponent(project.id)}/update`;
+  const error = h("div");
+  const submit = button("儲存專案設定", { tone: "quiet" });
+  submit.type = "submit";
+  const autoMerge = h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: Boolean(project.auto_merge) });
+  const setupInput = h("input", { class: "form-input", name: "setup", type: "text", spellcheck: "false", value: project.setup ?? "" });
+  const testInput = h("input", { class: "form-input", name: "test", type: "text", spellcheck: "false", value: project.test ?? "" });
+  const lintInput = h("input", { class: "form-input", name: "lint", type: "text", spellcheck: "false", value: project.lint ?? "" });
+  const fields = h("fieldset", { class: "form-fields" },
+    h("label", { class: "project-toggle" }, autoMerge, "驗收通過後自動套用成果"),
+    h("label", { class: "field" }, h("span", { class: "field-label" }, "準備環境的指令"), setupInput),
+    h("label", { class: "field" }, h("span", { class: "field-label" }, "測試指令"), testInput),
+    h("label", { class: "field" }, h("span", { class: "field-label" }, "檢查指令"), lintInput),
+    error,
+    h("div", { class: "form-actions" }, submit),
+  );
+  const form = h("form", { autocomplete: "off" }, fields);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (fields.disabled) return;
+    fields.disabled = true;
+    error.replaceChildren();
+    try {
+      const updated = await post(path, {
+        setup: setupInput.value.trim(),
+        test: testInput.value.trim(),
+        lint: lintInput.value.trim(),
+        auto_merge: autoMerge.checked,
+      });
+      onUpdated?.(updated);
+      toast(`已更新專案 ${project.id} 的設定`);
+      requestRefresh();
+    } catch (failure) {
+      error.replaceChildren(errorBlock({ message: publicText(failure.message) }));
+    } finally {
+      fields.disabled = false;
+    }
+  });
+  return h("details", { class: "project-commands" },
+    h("summary", null, icon("chevron", 14), "編輯指令與自動合併"),
+    h("div", null, form),
+  );
+}
+
+export function projectList(onRemoved, { manageRemote = false, onUpdated = null } = {}) {
   const root = h("div", { class: "project-list" });
   const keep = keeper();
   let json;
@@ -194,6 +239,7 @@ export function projectList(onRemoved, { manageRemote = false } = {}) {
                 ["更新目標", project.default_branch], ["準備環境", project.setup], ["測試", project.test], ["檢查", project.lint],
               ].map(([label, value]) => h("div", null, h("dt", null, label), h("dd", null, value ? h("code", null, publicText(value)) : h("span", { class: "muted" }, "未設定"))))),
             ),
+            manageRemote ? keep(`edit:${project.id}`, () => projectCommandsEditor(project, onUpdated)) : null,
             manageRemote && project.repo_exists !== false ? keep(`remote:${project.id}`, () => remoteSettings(project)) : null,
           )))
         : empty("projects", "還沒有專案", "建立空白專案或匯入已有版本紀錄的專案，即可開始交辦。"));
@@ -209,7 +255,13 @@ export default {
     const list = projectList((removedId) => {
       projects = projects.filter((item) => item.id !== removedId);
       list.update(projects);
-    }, { manageRemote: true });
+    }, {
+      manageRemote: true,
+      onUpdated: (updated) => {
+        projects = projects.map((item) => (item.id === updated.id ? updated : item));
+        list.update(projects);
+      },
+    });
     const onAdded = (project) => {
       projects = [...projects.filter((item) => item.id !== project.id), project];
       list.update(projects);

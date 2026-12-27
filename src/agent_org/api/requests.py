@@ -135,6 +135,17 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
         card["merged_sha"] = next((run["merged_sha"] for run in reversed(runs) if run["merged_sha"]), None)
         card["result"] = _result(store, full, runs, projects.get(full.get("project", "")))
     messages = store.request_messages([turn["run_id"] for turn in group["turns"]])
+    from agent_org import attachments as att
+
+    def msg_attachments(ids: object) -> list[dict[str, Any]]:
+        if not isinstance(ids, list):
+            return []
+        items = []
+        for aid in ids:
+            if isinstance(aid, str) and (meta := att.get_attachment(store, aid)):
+                items.append({key: meta[key] for key in ("id", "name", "mime", "size")})
+        return items
+
     return {
         **value,
         "text": _public_text(group["text"]),
@@ -143,6 +154,7 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
                 "turn": row["turn"], "role": row["role"], "text": _public_text(row["text"]),
                 "at": row["at"], "status": row["status"] or "ok",
                 **({"error": _public_text(row["error"], 500)} if row["error"] else {}),
+                **({"attachments": items} if (items := msg_attachments(row.get("attachments"))) else {}),
             }
             for row in messages
         ],
@@ -226,18 +238,25 @@ def _result(
         if row["review_of"] == run["run_id"] and row["review_result"]
     ), None)
     files = _files(store, card, run, project)
+    checks = [
+        {
+            "name": _text(row.get("cmd") or row.get("name"), 300) or "檢查",
+            "status": _status(row.get("result", row.get("status"))),
+            "evidence": _text(row.get("evidence") or row.get("detail"), 1000),
+        }
+        for row in _rows(submission.get("checks"))
+    ]
+    if not checks and card.get("state") == "done" and project is not None and run.get("artifact_path"):
+        run_dir = Path(run["artifact_path"])
+        for kind in ("test", "lint"):
+            cmd = getattr(project, kind, "")
+            if cmd and (run_dir / f"{kind}.log").is_file():
+                checks.append({"name": _text(cmd, 300) or kind, "status": "passed", "evidence": "由 Runner 驗證通過"})
     return {
         "run_id": run["run_id"],
         "outcome": submission.get("outcome"),
         "summary": _text(submission.get("summary"), 4000),
-        "checks": [
-            {
-                "name": _text(row.get("cmd") or row.get("name"), 300) or "檢查",
-                "status": _status(row.get("result", row.get("status"))),
-                "evidence": _text(row.get("evidence") or row.get("detail"), 1000),
-            }
-            for row in _rows(submission.get("checks"))
-        ],
+        "checks": checks,
         "criteria": _criteria(_rows(submission.get("criteria")), card.get("acceptance", [])),
         "artifacts": [
             path for value in (submission.get("artifacts") or [])[:50]

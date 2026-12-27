@@ -24,6 +24,7 @@ LOG = logging.getLogger(__name__)
 # Commands that write a whole checkout or run hooks need longer than a plain query.
 SLOW_GIT_SECONDS = 600
 _OUTBOX = ".org-outbox"
+_INPUTS = ".org-inputs"
 
 type SandboxCleanup = Callable[[Path, str], bool]
 
@@ -421,7 +422,7 @@ class Worktree:
         )
         for name in self.pending():
             source, target = self.path / name, folder / name
-            if _in_outbox(name) or source.is_symlink() or not source.exists():
+            if _is_internal(name) or source.is_symlink() or not source.exists():
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.is_dir():
@@ -458,7 +459,7 @@ class Worktree:
         but not commit. The Runner records those edits on the card branch instead.
         """
         self.head()
-        pending = {name: code for name, code in self.pending().items() if not _in_outbox(name)}
+        pending = {name: code for name, code in self.pending().items() if not _is_internal(name)}
         if self._notes().get("committed") == run_id:
             # The checks of this run started before, so this is not the executor's work.
             self.keep_pending(keep)
@@ -495,7 +496,7 @@ class Worktree:
             return
         self.abort_rebase()
         self.rejoin()
-        pending = {name: code for name, code in self.pending().items() if not _in_outbox(name)}
+        pending = {name: code for name, code in self.pending().items() if not _is_internal(name)}
         # A commit would end the merge and make these conflicts look resolved.
         self._verify_resolved(pending)
         # A snapshot of unfinished work is not expected to pass the project's hooks.
@@ -722,6 +723,10 @@ def _unmerged(code: str) -> bool:
 
 def _in_outbox(name: str) -> bool:
     return name.split("/")[0] == _OUTBOX
+
+
+def _is_internal(name: str) -> bool:
+    return name.split("/")[0] in (_OUTBOX, _INPUTS)
 
 
 def short_list(names: Collection[str]) -> str:

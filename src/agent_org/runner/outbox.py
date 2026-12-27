@@ -98,6 +98,8 @@ def ingest(
             submission = {
                 "outcome": message.get("outcome"),
                 "summary": message["summary"],
+                "checks": message.get("checks", []),
+                "criteria": message.get("criteria", []),
                 "artifacts": message.get("artifacts", []),
             }
             if reason := message.get("blocked_reason", "").strip():

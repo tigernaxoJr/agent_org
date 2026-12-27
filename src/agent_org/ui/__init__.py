@@ -3,7 +3,6 @@
 import hmac
 import json
 import logging
-import mimetypes
 import os
 import re
 import secrets
@@ -24,6 +23,7 @@ from agent_org.api.http import LoopbackServer, _response
 from agent_org.board import Board
 from agent_org.config import load_effective_projects
 from agent_org.dev import static_versions
+from agent_org.roles_admin import append_audit
 from agent_org.runner.chat import Chat
 from agent_org.ui.auth import AuthManager, WebConfig
 
@@ -251,6 +251,7 @@ def server(
                         raise ActionError(404, str(error)) from error
                     except ValueError as error:
                         raise ActionError(400, str(error)) from error
+                    append_audit(store.path.parent, "human-ui", "promote_artifact", f"attachment:{value['id']}")
                 elif (pin_match := re.fullmatch(r"/attachments/([^/]+)/pin/?", path)):
                     pinned = body.get("pinned")
                     if not isinstance(pinned, bool):
@@ -258,9 +259,13 @@ def server(
                     found = attachments.pin_attachment(store, unquote(pin_match[1]), pinned)
                     if found is None:
                         raise ActionError(404, "找不到這個附件。")
+                    append_audit(
+                        store.path.parent, "human-ui", "pin_attachment", f"attachment:{found['id']}", after=pinned
+                    )
                     value = found
                 elif path.rstrip("/") == "/artifacts/cleanup":
                     value = attachments.cleanup_expired(store)
+                    append_audit(store.path.parent, "human-ui", "cleanup_artifacts", "runtime:attachments")
                 else:
                     value = actions.handle(path, body)
                 status = {
@@ -338,7 +343,15 @@ def server(
                 self._json(403, {"error": "跨來源請求被拒絕。"})
                 return
             if url.path == "/api" or url.path.startswith("/api/"):
-                if not self._authenticated():
+                bearer_ok = bool(
+                    (
+                        url.path.rstrip("/") == "/api/attachments"
+                        or url.path.startswith("/api/attachments/")
+                        or re.fullmatch(r"/api/runs/[^/]+/artifacts/.+", url.path)
+                    )
+                    and agents.authenticate(self.headers.get("Authorization", "")) is not None
+                )
+                if not bearer_ok and not self._authenticated():
                     self._json(401, {"error": "請先登入。"})
                     return
             elif auth.enabled and not self._authenticated():
@@ -430,6 +443,9 @@ def server(
                 inline = parse_qs(url.query).get("inline") == ["1"]
                 self._artifact(unquote(artifact[1]), unquote(artifact[2]), inline=inline)
                 return
+            if url.path.rstrip("/") == "/api/attachments":
+                self._json(200, {"attachments": attachments.list_attachments(store)})
+                return
             attachment = re.fullmatch(r"/api/attachments/([^/]+)", url.path)
             if attachment:
                 inline = parse_qs(url.query).get("inline") == ["1"]
@@ -491,14 +507,23 @@ def server(
             found = requests.detail(store, unquote(path[1:]), projects)
             return (200, found) if found else (404, {"error": "找不到這件工作。"})
 
-        def _send_file(self, target: Path, *, name: str | None = None, inline: bool = False) -> None:
+        def _send_file(
+            self,
+            target: Path,
+            *,
+            name: str | None = None,
+            mime: str | None = None,
+            inline: bool = False,
+        ) -> None:
             try:
                 data = target.read_bytes()
             except OSError:
                 self._json(404, {"error": "無法讀取這個檔案。"})
                 return
             filename = name or target.name
-            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            media_type = (
+                mime if mime and mime in attachments.PREVIEW_TYPES else attachments.guess_mime(filename)
+            )
             disposition_kind = "inline" if inline and media_type in attachments.PREVIEW_TYPES else "attachment"
             ascii_name = "".join(
                 ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename
@@ -527,7 +552,7 @@ def server(
                 self._json(404, {"error": "找不到這個附件。"})
                 return
             meta, target = found
-            self._send_file(target, name=meta["name"], inline=inline)
+            self._send_file(target, name=meta["name"], mime=meta["mime"], inline=inline)
 
         def _upload_attachment(self) -> None:
             try:
@@ -538,16 +563,24 @@ def server(
                 return
             origin = self.headers.get("Origin")
             site = self.headers.get("Sec-Fetch-Site")
-            if origin not in self._origins() or site not in (None, "same-origin"):
-                self._json(403, {"error": "跨來源請求被拒絕。"})
-                return
-            if not self._authenticated():
-                self._json(401, {"error": "請先登入。"})
-                return
-            supplied = self.headers.get("X-Org-Token", "")
-            if not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
-                self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
-                return
+            bearer_who = agents.authenticate(self.headers.get("Authorization", ""))
+            if bearer_who is not None:
+                if origin is not None and origin not in self._origins():
+                    self._json(403, {"error": "跨來源請求被拒絕。"})
+                    return
+                actor = f"agent:{bearer_who}"
+            else:
+                if origin not in self._origins() or site not in (None, "same-origin"):
+                    self._json(403, {"error": "跨來源請求被拒絕。"})
+                    return
+                if not self._authenticated():
+                    self._json(401, {"error": "請先登入。"})
+                    return
+                supplied = self.headers.get("X-Org-Token", "")
+                if not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
+                    self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
+                    return
+                actor = "human-ui"
             if length <= 0 or length > attachments.MAX_FILE_BYTES:
                 self._json(400, {"error": f"檔案大小必須介於 1 byte 到 {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB 之間。"})
                 return
@@ -568,6 +601,7 @@ def server(
             except ValueError as error:
                 self._json(400, {"error": str(error)})
                 return
+            append_audit(store.path.parent, actor, "upload_attachment", f"attachment:{meta['id']}")
             self._json(201, meta)
 
         def _agent(self, method: str, path: str, query: str, payload: bytes | None) -> None:

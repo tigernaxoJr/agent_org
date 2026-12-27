@@ -230,6 +230,24 @@ class SettingsStore:
             except sqlite3.IntegrityError as error:
                 raise FileExistsError("這個專案 ID 已被使用。") from error
 
+    def update_project(self, project_id: str, fields: dict[str, Any]) -> bool:
+        if not self.path.is_file() or not fields:
+            return False
+        allowed = {"test", "lint", "setup", "auto_merge"}
+        if fields.keys() - allowed:
+            raise ValueError("Unknown project fields")
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        values = [
+            int(bool(value)) if key == "auto_merge" else value
+            for key, value in fields.items()
+        ]
+        with self._write() as db:
+            cursor = db.execute(
+                f"UPDATE projects SET {assignments} WHERE id = ?",
+                (*values, project_id),
+            )
+            return cursor.rowcount > 0
+
     def remove_project(self, project_id: str) -> bool:
         if not self.path.is_file():
             return False

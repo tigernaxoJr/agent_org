@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
@@ -31,7 +32,12 @@ from agent_org.adapters.base import (
 )
 from agent_org.adapters.outbox import save_reply_messages
 from agent_org.adapters.registry import AdapterRegistry
-from agent_org.attachments import INPUTS_DIRECTORY, format_inputs_prompt, stage_inputs
+from agent_org.attachments import (
+    INPUTS_DIRECTORY,
+    cleanup_expired,
+    format_inputs_prompt,
+    stage_inputs,
+)
 from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
 from agent_org.config import (
     Project,
@@ -81,13 +87,15 @@ from agent_org.runner.worktree import (
     safe_component,
     short_list,
 )
-from agent_org.settings import SettingsStore
+from agent_org.settings import SettingsStore, roles_dir
 from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 1
 SWEEP_SECONDS = 60
+CLEANUP_SECONDS = 6 * 3600
 CHECK_TIMEOUT = 600
+_BUDGET_HOLDS = frozenset({"card_token_budget", "daily_token_budget"})
 # A running card renews its leases, so they only need to outlast a stalled Runner.
 LEASE_SECONDS = 600
 RENEW_SECONDS = 30
@@ -253,6 +261,8 @@ class Runner:
             self.projects_path.stat().st_mtime_ns if self.projects_path.is_file() else None,
             self._settings.stamp(),
         )
+        self._roles_stamp = self._read_roles_stamp()
+        self._cleanup_at = 0.0
         revision = git(
             self.root,
             "-c",
@@ -295,10 +305,13 @@ class Runner:
             for card in self.store.list(state="queued"):
                 if (
                     card.get("kind", "task") == "task"
-                    and not card["dispatch_hold"]
+                    and card["dispatch_hold"] not in _BUDGET_HOLDS
                     and (
                         reconsider_capacity
-                        or not card["waiting_capacity"]
+                        or (
+                            not card["waiting_capacity"]
+                            and not card["dispatch_hold"]
+                        )
                         or (
                             card["capacity_reset_at"] is not None
                             and card["capacity_reset_at"] <= now
@@ -456,6 +469,13 @@ class Runner:
             "Could not check token budgets", lambda: self.store.refresh_budget_holds(self.limits)
         )
         self._attempt("Could not look for finished worktrees", self._sweep)
+        now = monotonic()
+        if now >= self._cleanup_at:
+            self._cleanup_at = now + CLEANUP_SECONDS
+            self._attempt(
+                "Could not clean expired attachments and artifacts",
+                lambda: cleanup_expired(self.store),
+            )
 
     def _sweep(self) -> None:
         """Clean up after finished cards.
@@ -565,6 +585,25 @@ class Runner:
         self._errors.pop("Could not reload projects", None)
         return True
 
+    def _read_roles_stamp(self) -> tuple[tuple[str, int], ...]:
+        base = roles_dir(self.root)
+        if not base.is_dir():
+            return ()
+        stamps: list[tuple[str, int]] = []
+        for path in sorted(base.rglob("*.yaml")):
+            try:
+                stamps.append((str(path.relative_to(base)), path.stat().st_mtime_ns))
+            except OSError:
+                continue
+        return tuple(stamps)
+
+    def _roles_changed(self) -> bool:
+        stamp = self._read_roles_stamp()
+        if stamp == self._roles_stamp:
+            return False
+        self._roles_stamp = stamp
+        return True
+
     def _release_schedules(self) -> None:
         now = time()
         if self.store.schedules.needs_release(now):
@@ -613,6 +652,7 @@ class Runner:
                     try:
                         reloaded = self._reload_concurrency()
                         projects_changed = self._reload_projects()
+                        roles_changed = self._roles_changed()
                         self._attempt("Could not release scheduled tasks", self._release_schedules)
                         self._attempt("Could not run scheduled tools", self._start_tools)
                         if reloaded:
@@ -626,7 +666,7 @@ class Runner:
                                 probing = Thread(target=probe, name="org-probe", daemon=True)
                                 probing.start()
                             self._maintenance()
-                        reconsider = sweep_due or probed.is_set()
+                        reconsider = sweep_due or probed.is_set() or projects_changed or roles_changed
                         # Without any probe result, every card would seem to lack capacity.
                         ready = ready or probed.is_set() or now >= started_at + SWEEP_SECONDS
                         probed.clear()
@@ -770,14 +810,21 @@ class Runner:
                 role, card, worktree.path, first_lane_run=first_lane_run
             )
             if route is None:
-                if not card["waiting_capacity"] or retry_at != reset_at:
-                    self.store.waiting_capacity(card_id, reset_at=reset_at)
+                hold = self.router.hold_reason(role, card) if reset_at is None else None
+                if (
+                    not card["waiting_capacity"]
+                    or retry_at != reset_at
+                    or card["dispatch_hold"] != hold
+                ):
+                    self.store.waiting_capacity(card_id, reset_at=reset_at, hold=hold)
                 return False
             paths = card["scope"]["paths"]
             use_paths = bool(paths) or not route.read_only
             if use_paths and self.router.state.paths_busy(project.id, paths):
                 return False
-            if card["waiting_capacity"]:
+            if card["waiting_capacity"] or (
+                card["dispatch_hold"] and card["dispatch_hold"] not in _BUDGET_HOLDS
+            ):
                 self.store.clear_waiting_capacity(card_id)
             claimed = self.store.claim(
                 card_id,
@@ -905,6 +952,7 @@ class Runner:
         update: Session | None = None
         interrupted = False
         obstacle = None
+        staged_inputs: list[dict[str, Any]] = []
         try:
             baseline = worktree.prepare(sandbox_cleanup=self._sandbox_cleanup)
             if not route.read_only:
@@ -1092,6 +1140,10 @@ class Runner:
                 exit_code=1, stderr=_run_error(error), error=RunError.OTHER
             )
         finally:
+            if staged_inputs and not git(
+                worktree.path, "ls-files", "--", INPUTS_DIRECTORY, check=False
+            ).stdout:
+                shutil.rmtree(worktree.path / INPUTS_DIRECTORY, ignore_errors=True)
             if key:
                 self.router.state.finish(key, run_id, update=update)
         # First of all, so that the tokens count whatever happens next.

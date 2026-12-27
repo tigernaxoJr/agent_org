@@ -12,7 +12,7 @@ providers:
       low: {model: haiku}
   agy:
     quota_groups:
-      gemini: [gemini-4-neon-*, gemini-4-carbon-*, gemini-helium-*, gemini-hydrogen-*]
+      gemini: [gemini-4-neon-*, gemini-4-carbon-*, gemini-helium-*, gemini-4-hydrogen-*, gemini-hydrogen-*, gemini-pro-orchestrator*]
       third_party: [claude-opus-5-5-*, claude-sonnet-5-5-*]
     tiers:
       high: {model: gemini-4-neon-high}

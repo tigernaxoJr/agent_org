@@ -38,6 +38,7 @@ from agent_org.api.projects import (
     register_project,
     remove_project,
     set_project_remote,
+    update_project,
 )
 from agent_org.api.requests import REQUEST_ID
 from agent_org.api.schedules import prepare_schedule
@@ -79,12 +80,17 @@ NOTE_LIMIT = 500
 SOUL_LIMIT = 20_000
 ROLE_TITLE_LIMIT = 30
 # Fields of a new card that go into it unchanged. The rest are derived in create_card.
-_CARD_FIELDS = ("id", "title", "description", "acceptance", "project", "role_id", "model_tier", "provider_pref", "lane_id")
+_CARD_FIELDS = (
+    "id", "title", "description", "acceptance", "project", "role_id",
+    "model_tier", "provider_pref", "lane_id", "attachments",
+)
 _AGENT = re.compile(r"agent:[a-z0-9][a-z0-9-]{0,31}")
 _CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
 _TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _MODEL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
-_ROUTING_FIELDS = {"allowed_cli", "preferred_cli", "fallback_cli", "model_tier", "models"}
+_ROUTING_FIELDS = {
+    "allowed_cli", "preferred_cli", "fallback_cli", "model_tier", "models", "allow_unscoped_writes",
+}
 _ACTIONS = {
     "approve_role",
     "set_role_routing",
@@ -96,6 +102,7 @@ _ACTIONS = {
     "login",
     "install_cli",
     "add_project",
+    "update_project",
     "remove_project",
     "set_project_remote",
     "create_schedule",
@@ -120,6 +127,10 @@ _ACTIONS = {
     "runtime_create",
     "runtime_switch",
     "runtime_delete",
+    "upload_attachment",
+    "promote_artifact",
+    "pin_attachment",
+    "cleanup_artifacts",
 }
 _ABSOLUTE = re.compile(r"(?:\b[A-Z]:[/\\]|(?<![\w/])/)[^\s\"'<>]*", re.IGNORECASE)
 
@@ -201,12 +212,20 @@ def _same_except(before: object, after: object, change: Callable[[Any], None]) -
 def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     if body.keys() - _ROUTING_FIELDS:
         raise ActionError(400, "包含未知的路由設定欄位。")
+    if "allow_unscoped_writes" in body and not isinstance(body["allow_unscoped_writes"], bool):
+        raise ActionError(400, "allow_unscoped_writes 必須是布林值。")
     routing = {**role["routing"], **{key: value for key, value in body.items() if key != "models"}}
+    existing_models = dict(routing.get("models", {}))
+    allowed_set = set(routing["allowed_cli"]) if isinstance(routing.get("allowed_cli"), list) else set()
     if "models" in body:
         patch = body["models"]
         if not isinstance(patch, dict):
             raise ActionError(400, "模型覆寫必須按 CLI 設定。")
-        models = dict(routing.get("models", {}))
+        # Prune pre-existing overrides for CLIs removed from allowed_cli unless explicitly passed in patch.
+        models = {
+            cli: cfg for cli, cfg in existing_models.items()
+            if cli in allowed_set or cli in patch
+        }
         for cli, override in patch.items():
             if cli not in PROVIDERS or not isinstance(override, dict) or override.keys() - {"model", "effort"}:
                 raise ActionError(400, "CLI 模型覆寫格式不正確。")
@@ -223,6 +242,10 @@ def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
                 models.pop(cli, None)
         if models or "models" in routing:
             routing["models"] = models
+    elif "allowed_cli" in body and existing_models:
+        pruned = {cli: cfg for cli, cfg in existing_models.items() if cli in allowed_set}
+        if pruned != existing_models:
+            routing["models"] = pruned
     try:
         validate_role({**role, "routing": routing})
     except ValidationError as error:
@@ -531,6 +554,8 @@ class Actions:
                 return self._schedule_action(parts, body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "delete":
                 return self._remove_project(parts[1], body)
+            if len(parts) == 3 and parts[0] == "projects" and parts[2] == "update":
+                return self._update_project(parts[1], body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "remote":
                 return self.project_remote(parts[1], body)
             if len(parts) == 3 and parts[0] == "library":
@@ -582,6 +607,25 @@ class Actions:
             raise ActionError(409, str(error)) from error
         except OSError as error:
             raise ActionError(400, "無法寫入工作區。請確認資料夾的存取權限。") from error
+        except (TypeError, ValueError) as error:
+            raise ActionError(400, str(error)) from error
+
+    def _update_project(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._config_matches():
+            raise ActionError(409, "無法寫入專案設定。")
+        try:
+            return update_project(
+                self.root,
+                self.config_path,
+                self.store.path.parent,
+                project_id,
+                body,
+                who=self.who,
+            )
+        except KeyError as error:
+            raise ActionError(404, str(error.args[0])) from error
+        except ProjectBusy as error:
+            raise ActionError(409, str(error)) from error
         except (TypeError, ValueError) as error:
             raise ActionError(400, str(error)) from error
 
@@ -640,6 +684,7 @@ class Actions:
                     self._known_request(request)
                 text = body.get("text")
                 attachment_ids = body.get("attachment_ids")
+                validated_ids: list[str] | None = None
                 if attachment_ids is not None:
                     if not isinstance(attachment_ids, list) or not isinstance(text, str):
                         raise ActionError(400, "附件清單格式不正確。")
@@ -647,11 +692,11 @@ class Actions:
                         metas = attachments.mark_referenced(self.store, attachment_ids)
                     except ValueError as error:
                         raise ActionError(400, str(error)) from error
-                    if metas:
-                        text = f"{text}{attachments.format_chat_attachments(metas)}"
+                    validated_ids = [meta["id"] for meta in metas]
                 turn = self.chat.submit(
                     text, body.get("provider"), request=request,
                     author=None if self.who == WHO else self.who.removeprefix("agent:"),
+                    attachments=validated_ids,
                 )
                 self._audit("chat_send", f"chat:{turn}")
                 return {"turn": turn}
@@ -935,6 +980,11 @@ class Actions:
         except ValidationError as error:
             detail = card_error(error).replace("scope.paths", "paths")
             raise ActionError(400, f"任務內容不正確：{detail}") from error
+        if card.get("attachments"):
+            try:
+                attachments.mark_referenced(self.store, card["attachments"])
+            except ValueError as error:
+                raise ActionError(400, str(error)) from error
         projects = [project["id"] for project in self.projects()]
         if card["project"] not in projects:
             raise ActionError(400, f"沒有這個專案。已登記：{'、'.join(projects) or '無，請先登記專案'}。")

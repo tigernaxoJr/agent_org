@@ -102,6 +102,10 @@ class Board:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
+            cols = {row[1] for row in db.execute("PRAGMA table_info(chat_messages)").fetchall()}
+            if "attachments" not in cols:
+                with db:
+                    db.execute("ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
             # Work that ended before this moment must not all ask to be reviewed.
             with db:
                 db.execute("INSERT OR IGNORE INTO request_acceptances VALUES ('', ?)", (time(),))
@@ -583,7 +587,8 @@ class Board:
             held = db.execute(
                 f"""SELECT id, COALESCE((SELECT SUM({_TOKENS}) FROM runs WHERE card_id = cards.id), 0)
                            - budget_base AS spent
-                    FROM cards WHERE state = 'queued' AND dispatch_hold IS NOT NULL"""
+                    FROM cards WHERE state = 'queued'
+                      AND dispatch_hold IN ('card_token_budget', 'daily_token_budget')"""
             ).fetchall()
             if not held:
                 return
@@ -745,7 +750,12 @@ class Board:
             )
 
     def waiting_capacity(
-        self, card_id: str, *, reset_at: float | None, run_id: str | None = None
+        self,
+        card_id: str,
+        *,
+        reset_at: float | None,
+        run_id: str | None = None,
+        hold: str | None = None,
     ) -> Card:
         """Defer a queued card, or requeue its active run without penalty."""
         if reset_at is not None and not math.isfinite(reset_at):
@@ -762,14 +772,16 @@ class Board:
                     reason="waiting_capacity",
                     waiting=True,
                     reset_at=reset_at,
+                    hold=hold,
                 )
             self._require(db, card_id, "queued")
             rows = db.execute(
                 """
-                UPDATE cards SET waiting_capacity = 1, capacity_reset_at = ? WHERE id = ?
+                UPDATE cards SET waiting_capacity = 1, capacity_reset_at = ?, dispatch_hold = ?
+                WHERE id = ?
                 RETURNING *
                 """,
-                (reset_at, card_id),
+                (reset_at, hold, card_id),
             ).fetchall()
             return self._card(rows[0])
 
@@ -779,7 +791,15 @@ class Board:
             self._require(db, card_id, "queued")
             rows = db.execute(
                 """
-                UPDATE cards SET waiting_capacity = 0, capacity_reset_at = NULL WHERE id = ?
+                UPDATE cards
+                SET waiting_capacity = 0,
+                    capacity_reset_at = NULL,
+                    dispatch_hold = CASE
+                        WHEN dispatch_hold IN ('card_token_budget', 'daily_token_budget')
+                        THEN dispatch_hold
+                        ELSE NULL
+                    END
+                WHERE id = ?
                 RETURNING *
                 """,
                 (card_id,),
@@ -1100,11 +1120,14 @@ class Board:
 
     def request_messages(self, run_ids: builtins.list[str]) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
-            return [dict(row) for row in db.execute(
-                """SELECT turn, role, text, at, status, error FROM chat_messages
-                   WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY turn""",
-                (json.dumps(run_ids),),
-            )]
+            return [
+                {**dict(row), "attachments": json.loads(row["attachments"] or "[]")}
+                for row in db.execute(
+                    """SELECT turn, role, text, at, status, error, attachments FROM chat_messages
+                       WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY turn""",
+                    (json.dumps(run_ids),),
+                )
+            ]
 
     def accept_request(self, request_id: str) -> None:
         with self._write() as db:
@@ -1131,9 +1154,15 @@ class Board:
             return row[0] if row else None
 
     def begin_chat(
-        self, lane: str, text: str, author: str | None = None, request: str | None = None,
+        self,
+        lane: str,
+        text: str,
+        author: str | None = None,
+        request: str | None = None,
+        attachments: Sequence[str] | None = None,
     ) -> tuple[int, str]:
         """Start a turn while holding the OS lock for this lane."""
+        encoded_attachments = json.dumps(list(attachments or []))
         with self._write() as db:
             self._recover_chat(db, lane)
             run_id = uuid4().hex
@@ -1144,9 +1173,9 @@ class Board:
                 (run_id, now),
             )
             turn = db.execute(
-                """INSERT INTO chat_messages (lane, role, text, at, run_id, status, author)
-                   VALUES (?, 'user', ?, ?, ?, 'running', ?) RETURNING turn""",
-                (lane, text, now, run_id, author),
+                """INSERT INTO chat_messages (lane, role, text, at, run_id, status, author, attachments)
+                   VALUES (?, 'user', ?, ?, ?, 'running', ?, ?) RETURNING turn""",
+                (lane, text, now, run_id, author, encoded_attachments),
             ).fetchone()[0]
             if request is not None:
                 db.execute("INSERT INTO request_revisions VALUES (?, ?)", (run_id, request))
@@ -1241,7 +1270,11 @@ class Board:
                 card = dict(row)
                 cards.setdefault(card.pop("run_id"), []).append(card)
             return [
-                {**dict(row), "cards": cards.get(row["run_id"], [])}
+                {
+                    **dict(row),
+                    "attachments": json.loads(row["attachments"] or "[]"),
+                    "cards": cards.get(row["run_id"], []),
+                }
                 for row in db.execute(
                     """SELECT m.*, r.provider, r.profile, r.model, r.effort, q.request_id
                        FROM chat_messages AS m JOIN interactive_runs AS r
@@ -1267,7 +1300,11 @@ class Board:
                    WHERE m.lane = ? AND m.turn = ? AND m.role = 'user'""",
                 (lane, turn),
             ).fetchone()
-            return dict(row) if row else None
+            return (
+                {**dict(row), "attachments": json.loads(row["attachments"] or "[]")}
+                if row
+                else None
+            )
 
     def chat_cards(self, run_id: str) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:

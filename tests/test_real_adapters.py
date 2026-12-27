@@ -342,13 +342,14 @@ def test_codex_headless_cache_environment(process, tmp_path, monkeypatch, existi
     request = RunRequest("task", tmp_path, 5, writable_root=tmp_path)
     codex().run_headless(request)
     claude().run_headless(request)
-    env = calls[0][2]
-    assert env["PYTEST_ADDOPTS"] == " ".join(filter(None, (existing, "-p no:cacheprovider")))
-    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
-    assert env["RUFF_NO_CACHE"] == "true"
-    assert os.environ.get("PYTEST_ADDOPTS") == calls[1][2].get("PYTEST_ADDOPTS") == existing
-    assert "PYTHONDONTWRITEBYTECODE" not in calls[1][2]
-    assert "RUFF_NO_CACHE" not in calls[1][2]
+    for call in calls[:2]:
+        env = call[2]
+        assert env["PYTEST_ADDOPTS"] == " ".join(filter(None, (existing, "-p no:cacheprovider")))
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert env["RUFF_NO_CACHE"] == "true"
+    assert os.environ.get("PYTEST_ADDOPTS") == existing
+    assert "PYTHONDONTWRITEBYTECODE" not in os.environ
+    assert "RUFF_NO_CACHE" not in os.environ
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox cleanup")

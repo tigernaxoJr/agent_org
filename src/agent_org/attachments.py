@@ -39,6 +39,29 @@ PREVIEW_TYPES = frozenset({
     "image/webp",
     "application/pdf",
 })
+# Deterministic mapping avoids OS registry overrides (e.g. Excel mapping .csv to vnd.ms-excel on Windows).
+_EXT_MIME = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".svg": "image/svg+xml",
+}
+
+
+def guess_mime(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext in _EXT_MIME:
+        return _EXT_MIME[ext]
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 
 def safe_filename(raw: str) -> str:
@@ -97,8 +120,13 @@ def save_upload(
         raise ValueError(f"檔案大小超過上限（{MAX_FILE_BYTES // (1024 * 1024)} MB）。")
     clean = safe_filename(name)
     media = (mime or "").split(";", 1)[0].strip().lower()
-    if not media or media == "application/octet-stream":
-        media = mimetypes.guess_type(clean)[0] or "application/octet-stream"
+    guessed = guess_mime(clean)
+    if (
+        not media
+        or media == "application/octet-stream"
+        or (clean.lower().endswith(".csv") and media == "application/vnd.ms-excel")
+    ):
+        media = guessed
     attachment_id = f"a_{uuid4().hex[:16]}"
     digest = hashlib.sha256(data).hexdigest()
     now = time.time()
@@ -149,6 +177,15 @@ def get_attachment(store: Board, attachment_id: str) -> dict[str, Any] | None:
     with closing(_connect(store)) as db:
         row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
     return _row_dict(row) if row is not None else None
+
+
+def list_attachments(store: Board, *, limit: int = 100) -> list[dict[str, Any]]:
+    with closing(_connect(store)) as db:
+        rows = db.execute(
+            "SELECT * FROM attachments ORDER BY pinned DESC, created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_row_dict(row) for row in rows]
 
 
 def attachment_file(store: Board, attachment_id: str) -> tuple[dict[str, Any], Path] | None:

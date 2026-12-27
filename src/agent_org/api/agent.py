@@ -93,6 +93,7 @@ ROUTES = (
             "model_tier": {"enum": ["high", "medium", "low"]},
             "provider_pref": {"type": "array", "items": {"enum": ["codex", "claude", "agy"]}},
             "lane_id": _TEXT,
+            "attachments": {**_TEXTS, "description": "Attachment IDs uploaded via POST /api/attachments."},
         },
         required=("title", "description", "acceptance", "project", "role_id"),
         status=201,
@@ -118,6 +119,7 @@ ROUTES = (
         body={
             "text": {**_TEXT, "maxLength": 12000},
             "provider": {"enum": ["codex", "claude", "agy"], "description": "Chosen automatically when omitted."},
+            "attachment_ids": {**_TEXTS, "description": "Attachment IDs uploaded via POST /api/attachments."},
         },
         required=("text",),
         status=202,
