@@ -323,3 +323,25 @@ def test_e2e_audit_regressions(tmp_path, card):
         _public_text("見 [sales.csv](file:///C:/workspace/rt/.org-inputs/sales.csv) 與 file:///C:/tmp/a.txt")
         == "見 sales.csv 與 [redacted]"
     )
+
+    # Audit allowlist covers accept_request & resolve; Agent API card view exposes attachments.
+    from agent_org.api.actions import _ACTIONS
+    from agent_org.api.agent import AgentApi, Call
+
+    assert {"accept_request", "resolve"} <= _ACTIONS
+    saved_meta = attachments.save_upload(store, "notes.txt", b"hello", mime="text/plain")
+    store.create_card({
+        "id": "T-V1",
+        "kind": "task",
+        "title": "Check v1 attachments",
+        "description": "Verify /api/v1/cards/{id} returns attachments",
+        "acceptance": ["ok"],
+        "project": "demo",
+        "role_id": "dev",
+        "labels": [],
+        "scope": {"paths": []},
+        "context": {"related_cards": [], "lessons": []},
+        "attachments": [saved_meta["id"]],
+    })
+    v1_view = AgentApi(store, tmp_path, actions=None, chat=None)._card(Call("agent:bot", {"id": "T-V1"}, {}, {}))
+    assert v1_view["attachments"] == [saved_meta["id"]]

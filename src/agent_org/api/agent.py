@@ -330,7 +330,10 @@ class AgentApi:
         runs = history["runs"]
         return {
             **self._summary(card),
-            **{key: card.get(key) for key in ("description", "acceptance", "scope", "context", "rejections")},
+            **{
+                key: card.get(key)
+                for key in ("description", "acceptance", "scope", "context", "rejections", "attachments")
+            },
             "blocked_reason": self._blocked_reason(card_id) if card["state"] == "blocked" else None,
             "merged_sha": history["card"]["merged_sha"],
             "result": next((run["submission"] for run in reversed(runs) if run["submission"]), None),

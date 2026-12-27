@@ -121,6 +121,8 @@ _ACTIONS = {
     "chat_stop",
     "chat_new",
     "create_card",
+    "accept_request",
+    "resolve",
     "set_dispatch",
     "token_create",
     "token_revoke",
