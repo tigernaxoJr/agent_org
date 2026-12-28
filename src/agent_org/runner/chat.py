@@ -12,7 +12,7 @@ from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, time
 from typing import Any, cast
 
@@ -132,6 +132,7 @@ class Chat:
         self.workdir = store.path.parent / "runs" / f"human-{username}"
         self.live: dict[int, _Stream] = {}
         self._closed = False
+        self._starting = Lock()  # Nothing starts once close() has returned.
 
     def _lock(self) -> AbstractContextManager[bool]:
         return card_lock(self.store.path.parent / "chat", self.lock_id)
@@ -252,10 +253,13 @@ class Chat:
                     self._check(row["text"], provider)
                 except ChatRefused:  # The service it asked for is not allowed any more.
                     provider = None
-                self.submit(
-                    row["text"], provider, request=row["request_id"],
-                    attachments=row["attachments"], queued=row["id"],
-                )
+                with self._starting:
+                    if self._closed:
+                        return
+                    self.submit(
+                        row["text"], provider, request=row["request_id"],
+                        attachments=row["attachments"], queued=row["id"],
+                    )
                 return
             except ChatBusy:
                 return
@@ -267,7 +271,8 @@ class Chat:
 
     def close(self) -> None:
         """Start no more waiting messages. They stay for the next start."""
-        self._closed = True
+        with self._starting:
+            self._closed = True
 
     def submit(
         self, text: object, provider: object = None, *, profile: str | None = None,

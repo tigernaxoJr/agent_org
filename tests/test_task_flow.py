@@ -3,10 +3,12 @@
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 from test_requests import LANE, ask, finish, status
@@ -24,6 +26,7 @@ from agent_org.adapters.base import RunResult
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions
 from agent_org.board import Board, InvalidTransition, RunLog
+from agent_org.runner import handoff
 from agent_org.runner.worktree import git
 
 
@@ -151,6 +154,20 @@ def test_work_that_was_not_merged_is_named_by_its_branch(org_repo, card):  # noq
     runner.run_once()
     runner.run_once()
     assert "org/first" not in prompts[0] and "org/first" in prompts[1]
+
+
+def test_an_attachment_may_have_the_name_of_an_earlier_card(store, card, tmp_path):
+    first = store.create_card(new(card))["id"]
+    run_id = finish(store, first, {"artifacts": ["result.txt"]})
+    source = tmp_path / "runs" / run_id / "artifacts" / "result.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("from the first card", encoding="utf-8")
+    inputs = tmp_path / "worktree" / ".org-inputs"
+    inputs.mkdir(parents=True)
+    (inputs / first).write_text("attached", encoding="utf-8")
+    text = handoff.stage(store, store.create_card(new(card, first)), tmp_path / "worktree")
+    [copy] = inputs.glob("*/result.txt")
+    assert copy.read_text(encoding="utf-8") == "from the first card" and copy.parent.name in text
 
 
 # ---------- cancelling ----------
@@ -332,3 +349,56 @@ def test_a_board_from_before_cancelling_is_upgraded(tmp_path, card, monkeypatch)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT budget_base FROM cards WHERE id = 'T-1'").fetchone() == (7,)
         assert "cards_before" not in " ".join(row[0] or "" for row in db.execute("SELECT sql FROM sqlite_master"))
+
+
+def test_two_programs_can_open_an_older_board_at_once(tmp_path, monkeypatch):
+    path = tmp_path / "board.db"
+    Board(path)
+    ready = Barrier(2)
+
+    def add_columns(db, schema, original=Board._add_columns):
+        ready.wait(5)
+        original(db, schema)
+
+    monkeypatch.setattr(Board, "_add_columns", staticmethod(add_columns))
+    for _ in range(3):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("ALTER TABLE runs DROP COLUMN accepted_by")
+        with ThreadPoolExecutor(2) as pool:
+            assert len(list(pool.map(Board, [path, path]))) == 2
+
+
+def test_only_the_turn_of_a_cancelled_request_is_stopped(store, card, actions):
+    chat = actions.chat = SimpleNamespace(lane=LANE)
+    ids = [store.queue_chat(chat.lane, text, request=request) for text, request in (("改大一點", "c1"), ("別的事", None))]
+    first, run_id = store.begin_chat(LANE, "幫登入頁加上忘記密碼")
+    assert store.stop_request(LANE, "c1") and store.chat_cancelled(LANE, first)
+    assert [row["id"] for row in store.queued_chats(LANE)] == ids[1:]
+    store.finish_chat(LANE, first, run_id, "stopped", "", RunLog(), None)
+    other, _ = store.begin_chat(LANE, "別的事", queued=ids[1])
+    assert not store.stop_request(LANE, "c1") and not store.chat_cancelled(LANE, other)
+
+
+def test_work_that_is_in_the_project_cannot_be_cancelled(store, card):
+    id = store.create_card({key: value for key, value in card.items() if key != "id"})["id"]
+    run_id = store.claim(id, lease_seconds=60)["run_id"]
+    store.record_run(run_id, RunLog(exit_code=0))
+    store.complete(id, run_id)
+    store.record_merge(id, run_id, progress={"candidate": "a" * 40, "submodules_pending": True}, error="lib")
+    store.block_review(id, run_id, reason="lib")
+    with pytest.raises(InvalidTransition):
+        store.cancel(id, by="human")
+    assert store.unblock_by_human(id)["state"] == "in_review"
+    store.record_merge(id, run_id, progress={"candidate": "a" * 40}, error="conflict")
+    store.block_review(id, run_id, reason="conflict")
+    assert store.cancel(id, by="human") == [id]
+
+
+def test_a_finished_conversation_cannot_cancel(store, card):
+    id = store.create_card({key: value for key, value in card.items() if key != "id"})["id"]
+    turn, run_id = store.begin_chat(LANE, "幫忙看一下")
+    store.finish_chat(LANE, turn, run_id, "ok", "好", RunLog(), None)
+    with pytest.raises(PermissionError):
+        store.cancel(id, by="orchestrator", run_id=run_id)
+    _, run_id = store.begin_chat(LANE, "不做了")
+    assert store.cancel(id, by="orchestrator", run_id=run_id) == [id]

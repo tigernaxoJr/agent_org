@@ -2133,14 +2133,16 @@ def test_overlapping_task_waits_for_checks_and_merge(org_repo, card, tmp_path):
         seen.append((cwd / "source.txt").read_text(encoding="utf-8").strip())
         _commit(cwd, {"source.txt": str(len(seen))})
 
-    command = _python_command(
+    check = tmp_path / "check.py"
+    check.write_text(
         "from pathlib import Path; from time import monotonic, sleep\n"
         f"Path({str(started)!r}).touch()\n"
         "deadline = monotonic() + 15\n"
         f"while not Path({str(release)!r}).exists():\n"
         "    assert monotonic() < deadline\n"
-        "    sleep(0.02)\n"
+        "    sleep(0.02)\n", encoding="utf-8",
     )
+    command = _python_command(f"import runpy; runpy.run_path({str(check)!r})")
     runner, _ = _work_runner(org_repo, work, test=command, max_concurrency=2)
     runner.store.create_card(card)
     with ThreadPoolExecutor() as pool:
@@ -2182,20 +2184,47 @@ def test_document_can_show_conflict_marker_examples(org_repo, card):
     assert (target / "docs" / "git.md").read_text(encoding="utf-8") == example
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_fast_forward_updates_initialized_submodule(org_repo, card, tmp_path, monkeypatch, available):
-    _, target = org_repo
+@pytest.fixture
+def upstream(org_repo, tmp_path, monkeypatch):
+    """The repository of the submodule ``lib`` that the target uses."""
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    upstream = tmp_path / "upstream"
-    upstream.mkdir()
-    git(upstream, "init", "-b", "main")
-    git(upstream, "config", "user.name", "Submodule fixture")
-    git(upstream, "config", "user.email", "submodule@example.test")
-    git(upstream, "config", "commit.gpgsign", "false")
-    git(upstream, "config", "core.hooksPath", os.devnull)
-    _commit(upstream, {"lib.txt": "v1"})
-    git(target, "submodule", "add", str(upstream), "lib")
-    git(target, "commit", "-m", "Add submodule")
+    path = tmp_path / "upstream"
+    path.mkdir()
+    git(path, "init", "-b", "main")
+    git(path, "config", "user.name", "Submodule fixture")
+    git(path, "config", "user.email", "submodule@example.test")
+    git(path, "config", "commit.gpgsign", "false")
+    git(path, "config", "core.hooksPath", os.devnull)
+    _commit(path, {"lib.txt": "v1"})
+    git(org_repo[1], "submodule", "add", str(path), "lib")
+    git(org_repo[1], "commit", "-m", "Add submodule")
+    return path
+
+
+def test_a_conflict_is_still_known_after_the_checkout_was_replaced(org_repo, card, monkeypatch):
+    _, target = org_repo
+
+    def work(cwd, attempt):
+        if attempt > 1:
+            return _commit(cwd, {"source.txt": "resolved"})
+        _commit(cwd, {"source.txt": "work"})
+        _commit(target, {"source.txt": "main"})
+        runner._worktree(runner.projects[card["project"]], runner.store.get(card["id"])).start_merge()
+        git(cwd, "commit", "-am", "Commit the conflict markers by accident")
+
+    runner, _ = _work_runner(org_repo, work, test="", lint="")
+    runner.store.create_card(card)
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_review", lambda *_: False)
+        runner.run_once()
+    runner._worktree(runner.projects[card["project"]], runner.store.get(card["id"])).cleanup()
+    _run_until(runner, card["id"], "done")
+    assert (target / "source.txt").read_text(encoding="utf-8") == "resolved"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_fast_forward_updates_initialized_submodule(org_repo, card, tmp_path, monkeypatch, upstream, available):
+    _, target = org_repo
     _commit(upstream, {"lib.txt": "v2"})
     tip = git(upstream, "rev-parse", "HEAD").stdout.strip()
 
@@ -2230,15 +2259,8 @@ def test_fast_forward_updates_initialized_submodule(org_repo, card, tmp_path, mo
     _run_until(runner, "T-0002", "done", passes=1)
 
 
-def test_a_task_runs_when_the_submodules_cannot_be_fetched(org_repo, card, tmp_path, monkeypatch):
+def test_a_task_runs_when_the_submodules_cannot_be_fetched(org_repo, card, tmp_path, upstream):
     _, target = org_repo
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    upstream = tmp_path / "upstream"
-    upstream.mkdir()
-    git(upstream, "init", "-b", "main")
-    git(upstream, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--allow-empty", "-m", "v1")
-    git(target, "submodule", "add", str(upstream), "lib")
-    git(target, "commit", "-m", "Add submodule")
     upstream.rename(tmp_path / "unreachable")
 
     def work(cwd, _):
@@ -2250,6 +2272,40 @@ def test_a_task_runs_when_the_submodules_cannot_be_fetched(org_repo, card, tmp_p
     _run_until(runner, card["id"], "done", passes=1)
     assert git(target, "show", "--name-only", "--format=", "HEAD").stdout.split() == ["source.txt"]
     assert not git(target, "status", "--porcelain").stdout
+
+
+def test_a_submodule_that_cannot_be_updated_does_not_cost_the_checkout(org_repo, card, tmp_path, upstream):
+    _, target = org_repo
+    _commit(target, {".gitignore": "notes.txt\n"})
+    runner, _ = _work_runner(org_repo, lambda *_: None)
+    worktree = runner._worktree(runner.projects[card["project"]], runner.store.create_card(card))
+    worktree.prepare()
+    (worktree.path / "notes.txt").write_text("keep me", encoding="utf-8")
+    _commit(upstream, {"lib.txt": "v2"})
+    git(target, "submodule", "update", "--remote", "--", "lib")
+    git(target, "commit", "-am", "Update lib")
+    upstream.rename(tmp_path / "unreachable")
+    assert worktree.prepare() == git(target, "rev-parse", "HEAD").stdout.strip()
+    assert (worktree.path / "notes.txt").read_text(encoding="utf-8") == "keep me"
+    assert not list((worktree.path / "lib").iterdir()) and not worktree.pending()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_work_inside_a_submodule_survives_cancelling(org_repo, card, upstream, committed):
+    runner, _ = _work_runner(org_repo, lambda *_: None)
+    worktree = runner._worktree(runner.projects[card["project"]], runner.store.create_card(card))
+    worktree.prepare()
+    lib = worktree.path / "lib"
+    (lib / "lib.txt").write_text("only here", encoding="utf-8")
+    if committed:
+        git(lib, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-am", "Only here")
+    runner.store.cancel(card["id"], by="human-ui")
+    runner._finish(card["id"])
+    assert (lib / "lib.txt").read_text(encoding="utf-8") == "only here"
+    git(lib, "checkout", "--quiet", "--force", "origin/main")
+    git(worktree.path, "add", "lib")
+    runner._finish(card["id"])
+    assert not worktree.path.exists()
 
 
 def test_merge_keeps_ignored_files_and_continues_after_unblocking(org_repo, card):
@@ -3059,7 +3115,7 @@ def test_project_check_timeout_blocks_without_rejection(org_repo, card):
     runner = _runner(org_repo, CommitAdapter(passing=True))
     runner.limits = replace(runner.limits, check_timeout_seconds=1)
     project = runner.projects[card["project"]]
-    command = _python_command("import time; time.sleep(3)")
+    command = _python_command("import time; open('check.tmp', 'w').close(); time.sleep(3)")
     runner.projects[project.id] = replace(project, test=command, lint="")
     runner.store.create_card(card)
     runner.run_once()
@@ -3067,6 +3123,20 @@ def test_project_check_timeout_blocks_without_rejection(org_repo, card):
     assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
     reason = runner.store.history(card["id"])[-1]["reason"]
     assert command in reason and "1 秒" in reason and "limits.check_timeout_seconds" in reason
+    # What the check left behind is not work of the card.
+    assert "check.tmp" not in git(project.repo, "ls-tree", "--name-only", f"org/{card['id']}").stdout
+
+
+def test_a_card_that_cannot_be_dispatched_says_so_and_is_tried_again(org_repo, card, monkeypatch):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    runner.store.create_card(card)
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.router, "select", lambda *_, **__: 1 / 0)
+        runner.run_once()
+    waiting = runner.store.get(card["id"])
+    assert (waiting["state"], waiting["dispatch_hold"]) == ("queued", "dispatch_error")
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
 
 
 def test_missing_project_folder_blocks_before_executor(org_repo, card):

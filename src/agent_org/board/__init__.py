@@ -180,6 +180,7 @@ class Board:
             tables = [name for (name,) in current.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
             wanted = {name: current.execute(f"PRAGMA table_info({name})").fetchall() for name in tables}
         with db:
+            db.execute("BEGIN IMMEDIATE")  # Another process may be opening the same board.
             for table, columns in wanted.items():
                 present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
                 for _, name, kind, required, default, _ in columns if present else ():
@@ -329,7 +330,7 @@ class Board:
         if run_id is not None and not db.execute(
             "SELECT 1 FROM interactive_runs WHERE run_id = ? AND finished_at IS NULL", (run_id,)
         ).fetchone():
-            raise PermissionError("Cards can only be opened by an active run")
+            raise PermissionError("Only an active run can change the board")
         return None
 
     @staticmethod
@@ -1004,19 +1005,23 @@ class Board:
                 db, row, "done", time(), reason=f"resolved by {by}" + (f"\n{note}" if note else "")
             )
 
-    def cancel(self, card_id: str, *, by: str) -> builtins.list[str]:
+    def cancel(self, card_id: str, *, by: str, run_id: str | None = None) -> builtins.list[str]:
         """Take back an unfinished card and those that wait for it. Return all of their ids.
 
         The Runner stops the CLI of a running card when it sees that the card moved on. What
-        the card has committed so far stays on its branch.
+        the card has committed so far stays on its branch. run_id is the conversation that asks.
         """
         with self._write() as db:
             now = time()
+            if run_id is not None:
+                self._card_author(db, run_id, None)
             row = self._require(db, card_id, "queued", "claimed", "in_review", "blocked")
-            if row["state"] == "in_review" and db.execute(
-                "SELECT 1 FROM runs WHERE run_id = ? AND json_extract(merge_progress, '$.candidate') IS NOT NULL",
-                (row["run_id"],),
-            ).fetchone():
+            merging = db.execute(
+                """SELECT json_extract(merge_progress, '$.candidate'), json_extract(merge_progress, '$.submodules_pending')
+                   FROM runs WHERE card_id = ? AND phase = 'execute' ORDER BY rowid DESC LIMIT 1""", (card_id,),
+            ).fetchone()
+            # With submodules pending, the project already has the work even if the card is blocked.
+            if merging and (merging[0] and row["state"] == "in_review" or merging[1] and row["state"] == "blocked"):
                 raise InvalidTransition(f"{card_id} is being merged")
             cancelled: builtins.list[str] = []
             rows = [row]
@@ -1595,6 +1600,20 @@ class Board:
                    WHERE l.run_id = ? ORDER BY l.rowid""",
                 (run_id,),
             )]
+
+    def stop_request(self, lane: str, request: str) -> bool:
+        """Take back the waiting messages of a request, and stop the turn if it works on that one."""
+        with self._write() as db:
+            dropped = db.execute(
+                "DELETE FROM chat_queue WHERE lane = ? AND request_id = ?", (lane, request)
+            ).rowcount
+            stopped = db.execute(
+                """UPDATE chat_messages SET stop_requested = 1
+                   WHERE lane = ? AND status = 'running' AND COALESCE(
+                       (SELECT request_id FROM request_revisions AS r WHERE r.run_id = chat_messages.run_id),
+                       'c' || turn) = ?""", (lane, request),
+            ).rowcount
+            return bool(dropped or stopped)
 
     def stop_chat(self, lane: str) -> bool:
         with self._write() as db:

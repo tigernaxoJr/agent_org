@@ -1,6 +1,7 @@
 """Identity and policy boundary of the shared gateway. No real credentials or model."""
 
 import asyncio
+import os
 import re
 import socket
 from pathlib import Path
@@ -364,6 +365,7 @@ def test_gateway_behind_a_published_port_or_a_prefix(tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Only a workspace in the Linux container has a policy")
 def test_policy_checked_on_every_call(board, tmp_path, monkeypatch):
     url = "https://example.org/mcp"
     policy = {"enabled": True, "url": url, "revision": 1}

@@ -128,7 +128,7 @@ def create_server(
         Finished work is not undone.
         """
         try:
-            cancelled = store.cancel(id, by=role_id)
+            cancelled = store.cancel(id, by=role_id, run_id=run_id)
         except KeyError:
             return {"ok": False, "error": f"找不到任務 {id}。"}
         except InvalidTransition:

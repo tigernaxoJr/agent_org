@@ -799,14 +799,16 @@ class Runner:
         except Exception as error:
             LOG.exception("Could not dispatch card %s", card_id)
             self._attempt(
-                f"Could not block {card_id}",
-                partial(self._give_up_review, card_id, _run_error(error)),
+                f"Could not record the error of {card_id}",
+                partial(self._after_error, card_id, _run_error(error)),
             )
         return False
 
-    def _give_up_review(self, card_id: str, detail: str) -> None:
-        """A card whose review keeps failing would otherwise hold its slot forever."""
+    def _after_error(self, card_id: str, detail: str) -> None:
+        """Say why a card does not move. One whose review keeps failing would hold its slot forever."""
         card = self.store.get(card_id)
+        if card and card["state"] == "queued" and card["dispatch_hold"] != "dispatch_error":
+            self.store.waiting_capacity(card_id, reset_at=None, hold="dispatch_error")
         if card is None or card["state"] != "in_review":
             return
         count = self._review_errors[card_id] = self._review_errors.get(card_id, 0) + 1
@@ -1394,6 +1396,13 @@ class Runner:
                                 f"Command check {index}, invocation {artifact} passed"
                             )
         except CommitBlocked:
+            raise
+        except CheckTimeout:
+            # The work was committed before, so all of this is from the checks.
+            self._attempt(
+                f"Could not tidy up after the checks of {card['id']}",
+                lambda: worktree.discard(list(worktree.pending())),
+            )
             raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))

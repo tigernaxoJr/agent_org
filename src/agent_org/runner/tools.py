@@ -77,9 +77,7 @@ def fetch(url: str) -> str:
                     chunks.extend(chunk)
                 data = bytes(chunks)
             except TimeoutError:
-                if monotonic() >= deadline:
-                    raise ValueError(f"{url} 太久沒有傳完。") from None
-                raise
+                raise ValueError(f"{url} 太久沒有傳完。") from None
             if len(data) > _PAGE_LIMIT:
                 raise ValueError(f"{url} 的內容超過 1 MB。")
             try:

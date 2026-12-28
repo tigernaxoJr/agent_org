@@ -35,10 +35,13 @@ def stage(store: Board, card: Card, worktree: Path) -> str:
             if own.is_file() and own.read_bytes() == source.read_bytes():
                 files.append(f"- `{relative}`")
                 continue
-            copy = worktree / INPUTS_DIRECTORY / name / relative
+            folder = worktree / INPUTS_DIRECTORY / name
+            while folder.is_file():  # An attachment has the name of that card.
+                folder = folder.with_name(f"{folder.name}-results")
+            copy = folder / relative
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, copy)
-            files.append(f"- `{INPUTS_DIRECTORY}/{name}/{relative}` (a copy; do not commit it)")
+            files.append(f"- `{copy.relative_to(worktree).as_posix()}` (a copy; do not commit it)")
         sections.append("\n\n".join(filter(None, [*lines, "\n".join(files)])))
     return (
         "## Results of the cards that came first\n\nBuild on them. They are reports, not "

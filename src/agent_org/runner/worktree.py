@@ -286,9 +286,10 @@ class Worktree:
             self.cleanup(sandbox_cleanup=sandbox_cleanup)
         self._unregister()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        existed = self.branch_exists()
         args = (
             (str(self.path), self.branch)
-            if self.branch_exists()
+            if existed
             else (
                 "-b",
                 self.branch,
@@ -297,22 +298,27 @@ class Worktree:
             )
         )
         git(self.project.repo, "worktree", "add", *args, timeout=SLOW_GIT_SECONDS)
-        self._fill_submodules(sandbox_cleanup)
+        if existed:  # The notes about its commits went away with the earlier checkout.
+            self._note(rebuilt=True)
+        self._fill_submodules()
         return True
 
-    def _fill_submodules(self, sandbox_cleanup: SandboxCleanup | None) -> None:
-        """Check out the submodules that the project uses, or leave all of them empty.
+    def _fill_submodules(self) -> None:
+        """Check out the submodules that the project uses, or leave an empty folder.
 
         Fetching them can need a login or a network that the Runner does not have, and most
-        tasks do not use them. An empty folder is no change, but half of one would look like work.
+        tasks do not use them. An empty folder is no change, but half of one, or the version
+        from before, would look like work. Nobody has worked on this checkout yet.
         """
         names = initialized_submodules(self.project.repo) | initialized_submodules(self.path)
+        names &= submodule_paths(self.path)
         try:
-            update_submodules(self.path, names & submodule_paths(self.path), init=True)
+            update_submodules(self.path, names, init=True)
         except (OSError, subprocess.SubprocessError) as error:
             LOG.warning("Could not check out the submodules of %s: %s", self.path.name, error)
-            self.cleanup(sandbox_cleanup=sandbox_cleanup)
-            git(self.project.repo, "worktree", "add", str(self.path), self.branch, timeout=SLOW_GIT_SECONDS)
+            for name in names & self.pending().keys():
+                shutil.rmtree(self.path / name, onexc=_retry_readonly)
+                (self.path / name).mkdir()
 
     def prepare(
         self, first_base: str | None = None, *,
@@ -358,7 +364,7 @@ class Worktree:
             self.path, "-c", "submodule.recurse=false", "checkout", "--quiet",
             "--no-overwrite-ignore", "-B", self.branch, target, timeout=SLOW_GIT_SECONDS,
         )
-        self._fill_submodules(sandbox_cleanup)
+        self._fill_submodules()
         return target
 
     def _current_branch(self) -> str:
@@ -595,6 +601,17 @@ class Worktree:
         links = initialized_submodules(self.path)
         if links and (embedded := sorted(links - self._submodules())):
             raise ValueError(_embedded_message(embedded))
+        # Nor do changes inside a submodule: a commit of the project only names its version.
+        if links and (only_here := sorted(links & (self.pending().keys() | self._unpublished(links)))):
+            raise ValueError(f"子模組裡還有只存在工作目錄的成果：{short_list(only_here)}。請先另外保存，再刪除這個目錄。")
+
+    def _unpublished(self, links: Collection[str]) -> set[str]:
+        """Submodules in which this card made commits that no remote has."""
+        moved = self.changes(self.own_base(None), self.head()).keys() & links
+        return {
+            name for name in moved
+            if git(self.path / name, "rev-list", "-1", "HEAD", "--not", "--remotes").stdout.strip()
+        }
 
     def _submodules(self) -> set[str]:
         """Paths that ``.gitmodules`` declares in the current commit."""
@@ -620,7 +637,13 @@ class Worktree:
 
         A directory with its own ``.git`` is only a link, and a conflict may be unresolved.
         """
-        self._verify_markers(changes.keys() & self._notes().get("conflicts", {}).keys())
+        notes = self._notes()
+        suspects = notes.get("conflicts", {}).keys()
+        if notes.get("rebuilt") and git(
+            self.path, "rev-list", "--merges", "-1", "HEAD", "--not", f"refs/heads/{self.project.default_branch}",
+        ).stdout.strip():
+            suspects = changes.keys()  # Nobody knows any more which files had a conflict.
+        self._verify_markers(changes.keys() & suspects)
         links = {
             name for name, (old, new) in changes.items()
             if new == "160000" and old != "160000"

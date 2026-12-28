@@ -12,7 +12,7 @@ def no_installed_cli(tmp_path_factory):
     folder = tmp_path_factory.mktemp("clis")
     for name in PROVIDERS:
         if os.name == "nt":
-            (folder / f"{name}.cmd").write_text("@exit /b 127\n", encoding="utf-8")
+            (folder / f"{name}.exe").touch()
         else:
             (folder / name).write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
             (folder / name).chmod(0o755)

@@ -124,3 +124,27 @@ def test_tool_occurrence_waits_for_previous_tool(tmp_path, card):
     board.schedules.release_due(due, [card["project"]], [card["role_id"]])
     board.schedules.release_due(due + 7 * 86400, [card["project"]], [card["role_id"]])
     assert len(board.schedules.pending_tools()) == 1
+
+
+def test_a_schedule_that_cannot_open_its_card_does_not_stop_the_others(tmp_path, card):
+    board = Board(tmp_path / "board.db")
+    start = stamp("2026-12-28T18:00:00+08:00")
+    due = stamp("2026-12-28T19:00:00+08:00")
+    fields = {key: value for key, value in card.items() if key != "id"}
+    with pytest.raises(ValueError, match="missing"):
+        board.schedules.create(template({**card, "depends_on": ["missing"]}), now=start)
+    first = board.create_card(fields)["id"]
+    broken = board.schedules.create(template({**card, "depends_on": [first]}), now=start)
+    good = board.schedules.create(template(card), now=start)
+    tool = board.schedules.create(template({**card, "depends_on": [first]}, tool={"id": "look"}), now=start)
+    board.cancel(first, by="human")
+    board.schedules.release_due(due, [card["project"]], [card["role_id"]])
+    [run] = board.schedules.pending_tools()
+    assert board.schedules.finish_tool(run["id"], version=1, status="needs_ai", summary="Something is new") is None
+    project = card["project"]
+    states = {id: board.schedules.get(project, id) for id in (broken["id"], good["id"], tool["id"])}
+    assert [(row["status"], row["problem"]) for row in states.values()] == [
+        ("paused", "card"), ("ended", None), ("paused", "card"),
+    ]
+    assert [row["state"] for row in board.list()] == ["cancelled", "queued"]
+    assert not board.schedules.needs_release(due) and not board.schedules.pending_tools()

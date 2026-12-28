@@ -177,9 +177,8 @@ def _explanation(text: str) -> str:
     """The words of a CLI for a person: one short paragraph without secrets and reminders."""
     from agent_org.api.http import _public_text  # That module imports the adapters.
 
-    if len(text) > 4000:
-        # Without the first word, which may be the rest of a secret that is no longer recognizable.
-        text = re.sub(r"^\S*", "", text[-4000:])
+    # Shorten it after masking, which needs the beginning of a secret to recognize it.
+    text = text[-100_000:]
     lines = "\n".join(line for line in text.splitlines() if not _NOTICE.match(line))
     words = " ".join((_public_text(lines) or "").split())
     if len(words) <= _FAILURE_LENGTH:

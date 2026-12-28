@@ -12,7 +12,7 @@ from threading import Event
 import pytest
 
 from agent_org.adapters import _process
-from agent_org.adapters._manifest import ManifestAdapter
+from agent_org.adapters._manifest import ManifestAdapter, _explanation
 from agent_org.adapters.agy import create_adapter as agy
 from agent_org.adapters.base import Capability, RunError, RunRequest, Usage
 from agent_org.adapters.claude import create_adapter as claude
@@ -753,3 +753,9 @@ def test_read_outbox_validates_results_and_cards(tmp_path, card):
     result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["../a"]}))
     with pytest.raises(ValueError, match="01.json"):
         read_outbox(tmp_path)
+
+
+def test_a_long_failure_is_masked_before_it_is_shortened():
+    key = "-----BEGIN PRIVATE KEY-----\n\nKEY-CONTENT\n-----END PRIVATE KEY-----\n"
+    shown = _explanation("Error: request failed\n" + key + "details " * 480)
+    assert "KEY-CONTENT" not in shown and "request failed" in shown and len(shown) < 700
