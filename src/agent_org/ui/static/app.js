@@ -31,6 +31,7 @@ let current = null; // { key, route, page, update, lastJson }
 let lastSync = null;
 let sequence = 0;
 let named = null;
+let renewed = false; // 服務重新啟動過，但畫面上還有沒存的欄位。
 
 function parseRoute(hash = location.hash) {
   const raw = hash.replace(/^#\/?/, "");
@@ -71,8 +72,11 @@ function open(route, key) {
 }
 
 function setOffline(message) {
-  offline.hidden = !message;
+  offline.hidden = !message && !renewed;
   if (message) offline.replaceChildren(h("div", null, icon("alert", 16), h("span", null, message)));
+  else if (renewed && !offline.querySelector("button")) offline.replaceChildren(h("div", { class: "is-info" }, icon("alert", 16),
+    h("span", null, "Agent Org 已重新啟動。寫到一半的內容還在，存好後請重新載入。"),
+    h("button", { type: "button", class: "link", onclick: () => location.reload() }, "重新載入")));
 }
 
 async function refreshShell() {
@@ -134,12 +138,17 @@ function tick() {
   const set = (el, text) => el.textContent !== text && (el.textContent = text);
   for (const el of document.querySelectorAll("[data-started]")) set(el, (el.dataset.unit === "minute" ? roughDuration : shortDuration)(now - Number(el.dataset.started)));
   for (const el of document.querySelectorAll("[data-rel]")) set(el, relative(Number(el.dataset.rel), now));
-  if (!offline.hidden) shell.setSync("off", lastSync ? `停在 ${timeOfDay(lastSync)}` : "未連線");
+  if (!offline.hidden && !offline.querySelector("button")) shell.setSync("off", lastSync ? `停在 ${timeOfDay(lastSync)}` : "未連線");
   else shell.setSync(lastSync ? "ok" : "wait", lastSync ? `${timeOfDay(lastSync)} 更新` : "連線中…");
 }
 
 installTooltip(document.getElementById("tooltip"));
 window.addEventListener("hashchange", refresh);
+window.addEventListener("org:renewed", () => (renewed = true));
+// 自己會留草稿的欄位（data-kept）與搜尋欄不算沒存。
+document.addEventListener("input", ({ target }) => {
+  if (!("kept" in target.dataset) && target.type !== "search") target.dataset.touched = "";
+});
 // 寫入操作成功後立即重讀，不等下一次輪詢。
 window.addEventListener("org:refresh", () => {
   forgetInflight();

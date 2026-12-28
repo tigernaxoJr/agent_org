@@ -48,6 +48,22 @@ export function forgetInflight() {
   inflight.clear();
 }
 
+// 服務重新啟動後要換上新的畫面。還有沒存的欄位時只換權杖，什麼時候重新載入由人決定。
+async function renew(next) {
+  if (document.querySelector("[data-touched]")) {
+    const page = await fetch("./", { cache: "no-store" }).then((response) => response.text(), () => "");
+    const token = new DOMParser().parseFromString(page, "text/html").querySelector('meta[name="org-token"]')?.content;
+    if (token) {
+      document.querySelector('meta[name="org-token"]').content = token;
+      generation = next;
+      window.dispatchEvent(new Event("org:renewed"));
+      return;
+    }
+  }
+  location.reload();
+  throw new ApiError(0, "正在重新連線到 Agent Org");
+}
+
 export async function get(path) {
   let response;
   try {
@@ -56,10 +72,7 @@ export async function get(path) {
     throw new ApiError(0, "暫時無法讀取 Agent Org 的資料。");
   }
   const next = response.generation;
-  if (next && generation && next !== generation) {
-    location.reload();
-    throw new ApiError(0, "正在重新連線到 Agent Org");
-  }
+  if (next && generation && next !== generation) await renew(next);
   if (next) generation = next;
   let body = null;
   try {

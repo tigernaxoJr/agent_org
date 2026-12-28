@@ -184,6 +184,8 @@ summary { cursor: pointer; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .link { text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; transition: text-decoration-color 120ms; }
 .link:hover { text-decoration-color: currentColor; }
+button.link { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+button.link.small { font-size: 12.5px; }
 
 /* ---------- 外殼 ---------- */
 
@@ -286,6 +288,7 @@ body[data-page="board"] #view { max-width: 1800px; }
   display: flex; align-items: center; gap: 8px; height: fit-content; padding: 8px 14px; border-radius: var(--radius);
   background: var(--bad-bg); color: var(--bad-ink); font-size: 13px; box-shadow: var(--shadow-lift);
 }
+.offline > .is-info { background: var(--info-bg); color: var(--info-ink); }
 
 .topbar, .tabbar { display: none; }
 
