@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -24,6 +24,7 @@ _ASKS = ("human_action", "role_request")  # Never dispatched: only a person can 
 _CLOSED_LIMIT = 50
 _FILE_LIMIT = 200
 _CONTEXT_LIMIT = 6000
+_NOTHING: Mapping[str, bool] = {}
 _PASSED = {"pass", "passed", "ok", "done", "success", "true"}
 _FAILED = {"fail", "failed", "error", "false"}
 
@@ -46,11 +47,12 @@ def _open_reply(turn: dict[str, Any] | None, opened: set[str], seen: float) -> d
     return None
 
 
-def _group(store: Board, ids: Collection[str] = (), awaiting: Collection[str] = ()) -> list[dict[str, Any]]:
+def _group(store: Board, ids: Collection[str] = (), awaiting: Mapping[str, bool] = _NOTHING) -> list[dict[str, Any]]:
     """Every request with its raw rows, newest first.
 
     A message without cards counts while it is answered or asks the person something, or when
-    it is among `awaiting`: there, nothing can start before a person has approved a new role.
+    it is in `awaiting`: another message goes on with it (False), or does once a person has
+    approved a new role (True).
     """
     data = store.request_data([int(name[1:]) for name in {*ids, *awaiting} if name.startswith("c")])
     states = {card["id"]: card["state"] for card in data["cards"]}
@@ -101,7 +103,7 @@ def _group(store: Board, ids: Collection[str] = (), awaiting: Collection[str] = 
             group["status"] = "needs_you"
         elif len(done) < len(kept) or busy or (group["id"] in awaiting and not cards):
             group["status"] = "running"
-            group["awaits_role"] = not cards and not busy
+            group["awaits_role"] = awaiting.get(group["id"], False) and not cards and not busy
         elif cards and not done:
             group["status"] = "cancelled"
         elif (finished or 0) > (accepted or cutoff):
@@ -151,7 +153,7 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def listing(store: Board, *, everything: bool = False, awaiting: Collection[str] = ()) -> dict[str, Any]:
+def listing(store: Board, *, everything: bool = False, awaiting: Mapping[str, bool] = _NOTHING) -> dict[str, Any]:
     kept = []
     counts = Counter[str]()
     for group in _group(store, awaiting=awaiting):
@@ -164,7 +166,7 @@ def listing(store: Board, *, everything: bool = False, awaiting: Collection[str]
     return {"requests": kept, "counts": {status: counts[status] for status in STATUSES}}
 
 
-def find(store: Board, request_id: str, awaiting: Collection[str] = ()) -> dict[str, Any] | None:
+def find(store: Board, request_id: str, awaiting: Mapping[str, bool] = _NOTHING) -> dict[str, Any] | None:
     return next((group for group in _group(store, [request_id], awaiting) if group["id"] == request_id), None)
 
 
@@ -181,7 +183,7 @@ def titles(store: Board) -> dict[str, str | None]:
 
 
 def detail(
-    store: Board, request_id: str, projects: dict[str, Project], awaiting: Collection[str] = (),
+    store: Board, request_id: str, projects: dict[str, Project], awaiting: Mapping[str, bool] = _NOTHING,
 ) -> dict[str, Any] | None:
     group = find(store, request_id, awaiting)
     if group is None:

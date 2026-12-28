@@ -44,7 +44,7 @@ export function errorBlock(error) {
   );
 }
 
-// 一個需要確認的操作。confirm 為 null 時按下就直接執行；confirm.body 可以是函式，展開時才取內容。
+// 一個需要確認的操作。confirm 為 null 時按下就直接執行；confirm.body 可以是函式，展開時才取內容；內容帶有 ready（Promise）時，完成後才能確認。
 // run(values) 送出請求；success(result) 回傳提示文字。
 export function action({ text, iconName, tone = "quiet", confirm = null, floating = false, fields = null, run, success }) {
   const root = h("div", { class: cls("act", floating && "act-floating") });
@@ -114,6 +114,9 @@ export function action({ text, iconName, tone = "quiet", confirm = null, floatin
       return;
     }
     inputs ??= fields ? fields() : null;
+    const body = typeof confirm.body === "function" ? confirm.body() : confirm.body;
+    const ok = button(busy ? "處理中…" : confirm.okText, { tone: confirm.tone === "bad" ? "danger" : "primary", onclick: execute, disabled: busy || Boolean(body?.ready) });
+    if (!busy) body?.ready?.then(() => { ok.disabled = false; if ([trigger, document.body].includes(document.activeElement)) ok.focus(); });
     const panel = h(
       "div",
       {
@@ -122,13 +125,13 @@ export function action({ text, iconName, tone = "quiet", confirm = null, floatin
         "aria-label": confirm.title,
       },
       h("div", { class: "act-title" }, confirm.title),
-      confirm.body ? h("div", { class: "act-body" }, typeof confirm.body === "function" ? confirm.body() : confirm.body) : null,
+      body ? h("div", { class: "act-body" }, body) : null,
       inputs ? h("div", { class: "act-fields" }, ...Object.values(inputs).map((el) => el.wrapper ?? el)) : null,
       error ? errorBlock(error) : null,
       h(
         "div",
         { class: "act-buttons" },
-        button(busy ? "處理中…" : confirm.okText, { tone: confirm.tone === "bad" ? "danger" : "primary", onclick: execute, disabled: busy }),
+        ok,
         button(confirm.cancelText ?? "取消", { tone: "ghost", onclick: cancel, disabled: busy }),
       ),
     );

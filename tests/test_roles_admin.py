@@ -55,7 +55,7 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
     turn, run_id = store.begin_chat("human:somebody", "每月審帳單")
     assert "next" in server.call("propose_role", {"spec": spec})
     store.finish_chat("human:somebody", turn, run_id, "ok", "等你核准", RunLog(exit_code=0), None)
-    store.begin_chat("human:somebody", "別的事")
+    other = store.begin_chat("human:somebody", "別的事")[0]
     directory = root / "runner" / "roles" / "billing-review"
     draft = read_yaml(directory / "role.yaml")
     assert draft["status"] == "draft"
@@ -70,16 +70,24 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
         "target": "role:billing-review", "detail": {"version": "1"},
     }
     said = []
-    actions = Actions(store, root, chat=SimpleNamespace(send=lambda text, request: said.append((text, request))))
+    actions = Actions(store, root, chat=SimpleNamespace(
+        lane="human:somebody", send=lambda text, request: said.append((text, request)),
+    ))
     assert actions.audit()[0]["who"] == "orchestrator"
-    [waiting] = [row for row in requests.listing(store, awaiting=actions.awaiting_roles())["requests"]
-                 if row["id"] == f"c{turn}"]
-    assert (waiting["status"], waiting["awaits_role"], waiting["title"]) == ("running", True, "每月審帳單")
+
+    def job():
+        rows = requests.listing(store, awaiting=actions.open_talk())["requests"]
+        return next(((row["status"], row.get("awaits_role"), row["title"]) for row in rows if row["id"] == f"c{turn}"), None)
+
+    assert job() == ("running", True, "每月審帳單")
+    server.call("propose_role", {"spec": spec})  # Another request changes the draft, so it waits as well.
     approved = actions.approve_role("billing-review")
-    assert not actions.awaiting_roles()
+    assert job() is None
+    store.queue_chat("human:somebody", "核准了", request=f"c{turn}")
+    assert job() == ("running", None, "每月審帳單")
     # The orchestrator proposed it for some work, so that work goes on, and not as a new request.
     assert (approved["status"], approved["continued"]) == ("active", True)
-    assert "billing-review" in said[0][0] and said[0][1] == f"c{turn}"
+    assert "billing-review" in said[0][0] and [name for _, name in said] == [f"c{turn}", f"c{other}"]
     assert validate_files(root, []) == []
 
 

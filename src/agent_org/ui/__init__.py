@@ -85,7 +85,9 @@ def worker_idle(store: Board) -> bool:
     # Waiting for a person (including a provider login) needs no running process.
     return not (
         store.active_runs() or store.list(state="in_review")
-        or any(card["kind"] == "task" and not card["dispatch_hold"] for card in store.startable())
+        # An error while dispatching is tried again without anybody.
+        or any(card["kind"] == "task" and (card["dispatch_hold"] or "dispatch_error") == "dispatch_error"
+               for card in store.startable())
         or any(schedule["next_at"] for schedule in store.schedules.list())
     )
 
@@ -505,9 +507,9 @@ def server(
                 self.etag = None  # Reading a running turn also ends one whose server died.
             if not path:
                 every = parse_qs(query).get("all") == ["1"]
-                return 200, requests.listing(store, everything=every, awaiting=actions.awaiting_roles())
+                return 200, requests.listing(store, everything=every, awaiting=actions.open_talk())
             projects = load_effective_projects(root, actions.config_path)
-            found = requests.detail(store, unquote(path[1:]), projects, actions.awaiting_roles())
+            found = requests.detail(store, unquote(path[1:]), projects, actions.open_talk())
             return (200, found) if found else (404, {"error": "找不到這件工作。"})
 
         def _send_file(

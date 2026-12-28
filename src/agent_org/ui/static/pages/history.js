@@ -379,7 +379,7 @@ function mountCard(root, route) {
       h("div", { class: "card-facts" }, statePill(shownState(card)), facts)));
     const holds = [
       card.dispatch_hold ? `${card.state === "in_review" ? "還沒審查" : "暫不派工"}：${label(HOLD_LABEL, card.dispatch_hold)}。` : null,
-      card.waiting_capacity ? "正在等待額度恢復，恢復後會自動派工。" : null,
+      card.waiting_capacity && !card.dispatch_hold ? "正在等待額度恢復，恢復後會自動派工。" : null,
     ].filter(Boolean);
     const content = cardContent(card, data.others);
     swap(body,

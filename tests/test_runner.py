@@ -2274,7 +2274,9 @@ def test_a_task_runs_when_the_submodules_cannot_be_fetched(org_repo, card, tmp_p
     assert not git(target, "status", "--porcelain").stdout
 
 
-def test_a_submodule_that_cannot_be_updated_does_not_cost_the_checkout(org_repo, card, tmp_path, upstream):
+def test_a_submodule_that_cannot_be_updated_does_not_cost_the_checkout(
+    org_repo, card, tmp_path, upstream, monkeypatch,
+):
     _, target = org_repo
     _commit(target, {".gitignore": "notes.txt\n"})
     runner, _ = _work_runner(org_repo, lambda *_: None)
@@ -2287,6 +2289,15 @@ def test_a_submodule_that_cannot_be_updated_does_not_cost_the_checkout(org_repo,
     upstream.rename(tmp_path / "unreachable")
     assert worktree.prepare() == git(target, "rev-parse", "HEAD").stdout.strip()
     assert (worktree.path / "notes.txt").read_text(encoding="utf-8") == "keep me"
+    assert not list((worktree.path / "lib").iterdir()) and not worktree.pending()
+
+    def interrupted(path, *_, **__):
+        (path / "lib" / ".git").write_text("gitdir: ../missing", encoding="utf-8")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr("agent_org.runner.worktree.update_submodules", interrupted)
+    _commit(target, {"more.txt": "more"})
+    assert worktree.prepare() == git(target, "rev-parse", "HEAD").stdout.strip()
     assert not list((worktree.path / "lib").iterdir()) and not worktree.pending()
 
 
@@ -3125,6 +3136,7 @@ def test_project_check_timeout_blocks_without_rejection(org_repo, card):
     assert command in reason and "1 秒" in reason and "limits.check_timeout_seconds" in reason
     # What the check left behind is not work of the card.
     assert "check.tmp" not in git(project.repo, "ls-tree", "--name-only", f"org/{card['id']}").stdout
+    assert len([*(runner.store.path.parent / "runs").rglob("uncommitted/*/check.tmp")]) == 1  # A person may have made it.
 
 
 def test_a_card_that_cannot_be_dispatched_says_so_and_is_tried_again(org_repo, card, monkeypatch):

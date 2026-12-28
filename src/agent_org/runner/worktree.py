@@ -316,9 +316,23 @@ class Worktree:
             update_submodules(self.path, names, init=True)
         except (OSError, subprocess.SubprocessError) as error:
             LOG.warning("Could not check out the submodules of %s: %s", self.path.name, error)
-            for name in names & self.pending().keys():
-                shutil.rmtree(self.path / name, onexc=_retry_readonly)
-                (self.path / name).mkdir()
+            for name in names:
+                if not self._has_recorded_version(name):
+                    shutil.rmtree(self.path / name, onexc=_retry_readonly)
+                    (self.path / name).mkdir()
+
+    def _has_recorded_version(self, name: str) -> bool:
+        """Whether a submodule is empty or complete. Its Git data may be damaged, so nothing else is asked."""
+        folder = self.path / name
+        if not (folder / ".git").exists():  # Git would answer for the project instead.
+            return folder.is_dir() and not any(folder.iterdir())
+        try:
+            return (
+                git(folder, "rev-parse", "HEAD").stdout == git(self.path, "rev-parse", f"HEAD:{name}").stdout
+                and not git(folder, "status", "--porcelain").stdout
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def prepare(
         self, first_base: str | None = None, *,

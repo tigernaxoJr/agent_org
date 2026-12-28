@@ -403,6 +403,8 @@ def test_login_reminder_does_not_keep_worker_alive(tmp_path, card):
     assert worker_idle(board)
     board.create_card(card)
     assert not worker_idle(board)
+    board.waiting_capacity(card["id"], reset_at=None, hold="dispatch_error")
+    assert not worker_idle(board)  # It is tried again without anybody.
 
 
 def test_oidc_approval(tmp_path, monkeypatch):

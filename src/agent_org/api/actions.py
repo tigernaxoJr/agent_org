@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -810,12 +810,20 @@ class Actions:
             return False
         return True
 
-    def awaiting_roles(self) -> set[str]:
-        """The requests in which the orchestrator proposed a role that nobody has approved yet."""
-        drafts = {f"role:{row['id']}" for row in api.roles(self.root, self.config_path) if row["status"] == "draft"}
-        proposed = [row["time"] for row in self.audit(sys.maxsize)
-                    if row["action"] == "propose_role" and row["target"] in drafts and row["time"]] if drafts else []
-        return {request for moment in proposed if (request := self.store.request_at(moment))}
+    def _asked_for(self, roles: Collection[str]) -> list[str | None]:
+        """The requests in which the orchestrator proposed one of these roles, oldest first."""
+        targets = {f"role:{role}" for role in roles}
+        moments = [row["time"] for row in self.audit(sys.maxsize)
+                   if row["action"] == "propose_role" and row["target"] in targets] if targets else []
+        return [*dict.fromkeys(self.store.request_at(moment or 0) for moment in reversed(moments))]
+
+    def open_talk(self) -> dict[str, bool]:
+        """The requests that go on without a running turn, and whether a person must approve a role first."""
+        drafts = {row["id"] for row in api.roles(self.root, self.config_path) if row["status"] == "draft"}
+        queued = self.store.queued_chats(self.chat.lane) if self.chat else []
+        return {name: True for name in self._asked_for(drafts) if name} | {
+            row["request_id"]: False for row in queued if row["request_id"]
+        }
 
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
@@ -825,20 +833,15 @@ class Actions:
         # Outside the lock, because the orchestrator may propose the next role at once.
         title = self._role_entry(role_id)["title"]
         # Nobody waits for a draft that came with the program, so approving it is not worth a turn.
-        proposed = next((
-            row["time"] for row in self.audit(sys.maxsize)
-            if (row["action"], row["target"]) == ("propose_role", f"role:{role_id}")
-        ), None)
-        asked = proposed is not None
-        request = self.store.request_at(proposed) if proposed else None
+        waiting = self._asked_for({role_id})
         for card in self.store.open_role_requests(role_id):
-            asked = True
             request = requests.of_card(self.store, card)
+            waiting.append(request if request and request.startswith("c") else None)
             self.store.resolve_card(card, by=self.who, note=f"職位「{title}」已核准。")
-        result["continued"] = asked and self._go_on(
-            f"職位「{title}」（{role_id}）已經核准啟用。請接著安排原本在等這個職位的工作；沒有的話，簡短告訴我就好。",
-            request if request and request.startswith("c") else None,
-        )
+        text = f"職位「{title}」（{role_id}）已經核准啟用。請接著安排原本在等這個職位的工作；沒有的話，簡短告訴我就好。"
+        # Without a request of its own, the message only makes sense if there is no other.
+        told = [self._go_on(text, name) for name in dict.fromkeys(waiting) if name or not any(waiting)]
+        result["continued"] = any(told)
         return result
 
     def set_role_routing(self, role_id: str, body: dict[str, Any]) -> dict[str, Any]:

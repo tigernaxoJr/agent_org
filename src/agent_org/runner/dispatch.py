@@ -1398,11 +1398,12 @@ class Runner:
         except CommitBlocked:
             raise
         except CheckTimeout:
-            # The work was committed before, so all of this is from the checks.
-            self._attempt(
-                f"Could not tidy up after the checks of {card['id']}",
-                lambda: worktree.discard(list(worktree.pending())),
-            )
+            # The work was committed before, so this is from the checks, or from a person meanwhile.
+            def tidy() -> None:
+                worktree.keep_pending(directory / "uncommitted")
+                worktree.discard(list(worktree.pending()))
+
+            self._attempt(f"Could not tidy up after the checks of {card['id']}", tidy)
             raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))

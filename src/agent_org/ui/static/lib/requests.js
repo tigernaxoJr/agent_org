@@ -233,7 +233,9 @@ export function cancelAction({ text, title, okText, path, body = {}, cards, othe
           h("p", null, "已完成的成果不受影響，之後也可以重新開始。"),
         ].filter(Boolean));
         show(affected(others()));
-        get("/board").then((board) => show(affected(Object.values(board.cards).flat())), () => {});
+        // 看完整份清單才能按下確認。
+        box.ready = get("/board").then((board) => show(affected(Object.values(board.cards).flat())),
+          () => box.append(h("p", null, "現在讀不到看板。如果還有其他任務在等它，也會一起取消。")));
         return box;
       },
     },
