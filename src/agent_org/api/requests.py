@@ -99,7 +99,7 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
         cards.append({
             key: card[key] for key in (
                 "id", "title", "state", "kind", "role_id", "project", "waiting_capacity",
-                "dispatch_hold", "retry_count", "waiting_for",
+                "dispatch_hold", "retry_count", "waiting_for", "can_accept",
             )
         } | {
             "updated_at": row["updated_at"],
@@ -145,7 +145,8 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
         card["description"] = _public_text(full.get("description"), 2000)
         card["acceptance"] = [_public_text(item) for item in full.get("acceptance", [])]
         card["merged_sha"] = next((run["merged_sha"] for run in reversed(runs) if run["merged_sha"]), None)
-        card["result"] = _result(store, full, runs, projects.get(full.get("project", "")))
+        card["result"] = _result(store, full | {"can_accept": card["can_accept"]}, runs,
+                                 projects.get(full.get("project", "")))
     messages = store.request_messages([turn["run_id"] for turn in group["turns"]])
     from agent_org import attachments as att
 
@@ -250,20 +251,21 @@ def _result(
         if row["review_of"] == run["run_id"] and row["review_result"]
     ), None)
     files = _files(store, card, run, project)
-    checks = [
-        {
-            "name": _text(row.get("cmd") or row.get("name"), 300) or "檢查",
-            "status": _status(row.get("result", row.get("status"))),
-            "evidence": _text(row.get("evidence") or row.get("detail"), 1000),
-        }
-        for row in _rows(submission.get("checks"))
-    ]
-    if not checks and card.get("state") == "done" and project is not None and run.get("artifact_path"):
+    checks: list[dict[str, Any]] = []
+    if card.get("state") == "done" and project is not None and run.get("artifact_path"):
         run_dir = Path(run["artifact_path"])
         for kind in ("test", "lint"):
             cmd = getattr(project, kind, "")
             if cmd and (run_dir / f"{kind}.log").is_file():
-                checks.append({"name": _text(cmd, 300) or kind, "status": "passed", "evidence": "由 Runner 驗證通過"})
+                checks.append({"name": _text(cmd, 300) or kind, "status": "passed", "verified": True,
+                               "evidence": "交回成果後由系統重新執行"})
+    verified = {check["name"] for check in checks}
+    checks += [
+        {"name": name, "status": _status(row.get("result", row.get("status"))), "verified": False,
+         "evidence": _text(row.get("evidence") or row.get("detail"), 1000)}
+        for row in _rows(submission.get("checks"))
+        if (name := _text(row.get("cmd") or row.get("name"), 300) or "檢查") not in verified
+    ]
     return {
         "run_id": run["run_id"],
         "outcome": submission.get("outcome"),
@@ -286,7 +288,9 @@ def _result(
 def _files(
     store: Board, card: dict[str, Any], run: dict[str, Any], project: Project | None,
 ) -> list[dict[str, Any]] | None:
-    if project is None or run["read_only"] or card.get("state") not in ("done", "in_review"):
+    if project is None or run["read_only"]:
+        return None
+    if card.get("state") not in ("done", "in_review") and not card.get("can_accept"):
         return None
     try:
         if run["merged_sha"]:

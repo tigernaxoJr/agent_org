@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS runs (
     review_result TEXT,
     merge_progress TEXT,
     merged_sha TEXT,
-    merge_error TEXT
+    merge_error TEXT,
+    -- Who passed the work after an independent review that could not decide.
+    accepted_by TEXT
 );
 
 CREATE INDEX IF NOT EXISTS runs_by_card ON runs (card_id, claimed_at);

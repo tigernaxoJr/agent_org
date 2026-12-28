@@ -87,6 +87,7 @@ def card_history(store: Board, card_id: str) -> dict[str, Any]:
             ),
             None,
         )
+        card["can_accept"] = store.can_accept(card_id)
     return {
         "card": card,
         "transitions": transitions,

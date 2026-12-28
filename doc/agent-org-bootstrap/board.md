@@ -6,13 +6,17 @@
 
 - **編號**：由看板配號。開卡不用給 `id`，看板在同一個交易內取現有 `T-<數字>` 的最大值加一（至少四位），並回傳實際編號。自己給的 `id` 會成為分支與目錄名稱，只能用英文、數字、`-` 與 `_`；重複或格式錯都會被拒絕。outbox 一次送出多張時，`id` 只當同批互相引用的代號，省略、格式錯或撞號就配新號，並同步改寫同批的 `context.related_cards`。
 - **開卡權限**：職位只能在自己的 run 還有效時開卡，執行中的卡片只能在自己的專案開卡。
-- **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`
+- **狀態流轉**：`queued` → `claimed`（寫入 `lease_expires_at` / `run_id`）→ `in_review` → `done`。需要人決定時是 `blocked`，不做了是 `cancelled`。
+- **前後任務**：`depends_on` 列出要先完成的卡，全部是 `done` 或 `cancelled` 才開工，等待時卡片維持 `queued`。只能指向已存在或同一批較早的卡，所以不會互相等待；執行中的卡片只能指向自己專案的卡。開工時，前面任務的結果與檔案會交給執行者（見 [runner.md](runner.md#前面任務的結果)）。
+- **取消**：人或執行長可以取消還沒完成的卡，正在等它的 `queued`、`blocked` 卡一併取消。執行中的 CLI 會停止，做到一半的內容留在卡片分支。已經開始合併的卡不能取消。取消的卡可以由人恢復。
 - **打回機制**：自動檢查失敗、獨立審查有 `fail`、與預設分支衝突或整合後檢查失敗時，卡片回到 `queued`，`retry_count` 加一並附上失敗摘要（`rejections`）。超過上限（預設 3 次）時轉為 `blocked`。
-- **獨立審查不確定**：有 `unsure` 且沒有 `fail`，或無法取得可解析的審查結果時，卡片轉為 `blocked`，不打回也不增加 `retry_count`。
-- **單卡 token 上限**：卡片用量達到 `limits.tokens_per_card` 時轉為 `blocked`，原因寫明用量與上限。人工解除封鎖後從當時的用量重新起算，等於再給一份相同的額度。
+- **獨立審查不確定**：有 `unsure` 且沒有 `fail`，或無法取得可解析的審查結果時，卡片轉為 `blocked`，不打回也不增加 `retry_count`。人可以再審查一次、寫下要改的地方，或直接通過。
+- **審查等候**：今天的 token 用完，或沒有可以審查的帳號時，卡片留在 `in_review` 並標上 `dispatch_hold`（`daily_token_budget`、`no_reviewer`），恢復後自動接著審查，不重做工作。
+- **單卡 token 上限**：卡片用量達到 `limits.tokens_per_card` 時轉為 `blocked`，原因寫明用量與上限。人工解除封鎖後從當時的用量重新起算，等於再給一份相同的額度。已完成的工作即使達到上限，仍會審查一次。
 - **每日 token 上限**：`limits.tokens_per_day` 是派工門檻，以本機時區的午夜換日。達到後 `queued` 的卡片標上 `dispatch_hold: daily_token_budget`，換日後自動繼續。已開始的執行不會中斷，也不預扣，多張卡同時執行時當日總用量可能超過上限。
 - **需要人處理的卡**：`kind` 不是 `task` 的卡片不派工。處理完由 `queued` 或 `blocked` 直接轉為 `done`，轉換紀錄寫明是誰完成的。同一件事再次發生時重新開啟原卡，不另開新卡。
-- **人工解除封鎖**：保留 `retry_count`。只差合併的卡（該次執行有 `merge_error`，而且不是被打回）回到 `in_review`，其他回到 `queued`。最近一次解除封鎖若有人工備註，Runner 會以「人工指示」放入執行者 prompt 的變動部分。
+- **人工解除封鎖**：保留 `retry_count`。只差合併的卡（該次執行有 `merge_error`，而且不是被打回）回到 `in_review`。已完成但審查沒有結論的卡，沒有附備註時也回到 `in_review`，只重新審查。其他回到 `queued`。最近一次解除封鎖若有人工備註，Runner 會以「人工指示」放入執行者 prompt 的變動部分。
+- **人工通過**：審查沒有結論的卡可由人直接通過，記在該次執行的 `accepted_by`。之後仍會做自動檢查與合併，不再獨立審查。
 - **觸發模式**：
   - 主力：事件觸發（卡片進入 `queued` 時喚醒 Runner）。
   - 兜底：排程輪詢（每 1～5 分鐘由無 LLM 腳本回收逾時租約、重試暫時性錯誤）。
@@ -39,6 +43,7 @@ provider_pref: [codex]            # 可省略
 scope:
   paths: [src/billing/**]
 labels: [billing, retry]
+depends_on: [T-0119]             # 可省略；要先完成的卡
 context:                          # orchestrator 開卡時寫入（見 retrieval.md）
   related_cards: [T-0098]
   lessons:

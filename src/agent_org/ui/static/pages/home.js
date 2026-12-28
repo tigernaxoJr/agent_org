@@ -39,7 +39,7 @@ function needsItem(request) {
     h("header", { class: "need-head" },
       h("a", { class: "need-title", href: workHref(request) }, requestTitle(request)),
       h("span", { class: "req-time" }, rel(request.updated_at ?? request.at))),
-    cards.map((card) => askPanel(card, { showTitle: !single, cards: request.cards })));
+    cards.map((card) => askPanel(card, { showTitle: !single, cards: request.cards, href: workHref(request) })));
 }
 
 export default {

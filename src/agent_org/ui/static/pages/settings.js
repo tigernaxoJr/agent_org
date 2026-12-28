@@ -16,6 +16,7 @@ const ACTION_LABEL = {
   set_role_routing: "調整職位的模型",
   edit_role: "修改工作說明",
   unblock_card: "重新開始任務",
+  accept_card: "通過審查沒把握的成果",
   set_max_concurrency: "調整同時執行的任務上限",
   set_review: "切換獨立審查",
   login: "啟動登入",

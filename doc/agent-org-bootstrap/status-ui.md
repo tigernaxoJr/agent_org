@@ -27,7 +27,7 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 
 設計準則：
 
-- **第一次用就看得懂**：每頁標題下用一句話說明用途。介面用白話，卡片一律稱「任務」，五個狀態顯示為等待中（`queued`）、進行中（`claimed`）、檢查中（`in_review`）、需要協助（`blocked`）、完成（`done`）。
+- **第一次用就看得懂**：每頁標題下用一句話說明用途。介面用白話，卡片一律稱「任務」，狀態顯示為等待中（`queued`）、進行中（`claimed`）、檢查中（`in_review`）、需要協助（`blocked`）、完成（`done`）、已取消（`cancelled`）。
 - **淺色為主**：預設淺色主題，使用者可改成深色或跟隨系統。內容放在白色面板上。
 - **顏色分工**：松綠只用在主要按鈕、目前所在的頁面與使用者訊息。其餘彩色只代表狀態：藍是進行中、琥珀是檢查中或要留意、綠是完成、紅是需要協助或失敗、灰是等待。
 - **照使用者的工作安排，不照資料種類**：操作單位是「一件工作」，也就是使用者交代的一件事與它拆成的所有任務。流程固定為交辦、執行、驗收、完成。主導覽只有工作台、所有工作與對話，其餘收在設定。
@@ -79,8 +79,9 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 
 1. `needs_you`：有任務是 `blocked`，或有請人處理、職位申請的任務還沒結案。
 2. `running`：還有未完成的任務，或修改輪仍在回覆。
-3. `to_review`：全部完成，且完成時間晚於上次接受。
-4. `accepted`：其餘。
+3. `cancelled`：所有任務都取消了。
+4. `to_review`：其餘任務全部完成，且完成時間晚於上次接受。
+5. `accepted`：其餘。
 
 執行中的任務自己開出的任務，歸到同一件工作。升級到有驗收功能的版本前就完成的工作視為已接受。
 
@@ -97,6 +98,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/requests` | `{requests,counts}`，最近更新的在前。已接受的只回最近 50 件，`?all=1` 回傳全部。每筆有 `{id,title,at,status,origin,projects,updated_at,finished_at,accepted_at,cards,done,total}`。 |
 | `GET /api/requests/{id}` | 同上，另有 `text`、`messages`，以及每個任務的 `description`、`acceptance`、`merged_sha`、`result`。`result.criteria` 是執行者自己的說明，`result.review` 是獨立審查的整體結論。`result.files` 只含這個任務自己的變更，最多 200 個；無法確定時為 `null`。 |
 | `POST /api/requests/accept` | 接受 `{ids}`（1 到 500 個），回傳 `{accepted,skipped}`；不是 `to_review` 的會略過。 |
+| `POST /api/requests/cancel` | 取消 `{id}` 這件工作還沒完成的任務，並停止正在為它安排任務的那一輪。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
 | `POST /api/projects` | 匯入接受 `{id,repo,test?,lint?,auto_merge?}`。`repo` 可為已有版本的資料夾或遠端網址。建立空白專案時改用 `create_empty: true`，在工作區建立空白版本。兩者都寫入本機 `settings.db` 並回傳 201。重複代號或建立時遇到同名資料夾回傳 409。 |
 | `GET /api/projects/{id}/remote` | 回傳 `{configured,url}`。含憑證的既有網址以 `null` 表示。 |
@@ -130,8 +132,10 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/roles/{id}` | `{id,title,version,status,soul,tools:{allow,deny},skills:[{name,description,preload}],revision}`。`soul` 是供人編輯的原文，不遮蔽。技能讀不到時 `skills` 為 `null` |
 | `POST /roles/{id}/definition` | 接受 `{soul,revision,title?}`，修改草稿或啟用職位的工作說明與職稱。`revision` 取自上一個端點，內容已被更新時回傳 409。版本號加一，所以下一次執行會開新的 session。寫入前跑與 `org validate` 相同的校驗，失敗時三個檔案都不變。`orchestrator` 的職稱不能修改 |
 | `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由覆寫並存入本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`，職位版本號不變）。可只提交要變更的欄位，覆寫欄位送空字串可清除，寫入前依 `schemas/role.schema.json` 校驗。 |
-| `POST /cards/{id}/unblock` | `blocked → queued`，可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
-| `POST /cards/{id}/resolve` | 把請人處理（`human_action`）或申請職位（`role_request`）的卡標為已處理，`queued`、`blocked` → `done`。一般工作卡回傳 409，只能由檢查完成 |
+| `POST /cards/{id}/unblock` | `blocked`、`cancelled` → `queued` 或 `in_review`（見 [board.md](board.md) 的人工解除封鎖），可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
+| `POST /cards/{id}/accept` | 通過審查沒有結論的成果，`blocked → in_review`，之後只做自動檢查與合併。卡片的 `can_accept` 為 `false` 時回傳 409 |
+| `POST /cards/{id}/cancel` | 取消卡片，以及正在等它的卡。已完成、已取消或正在合併時回傳 409 |
+| `POST /cards/{id}/resolve` | 把請人處理（`human_action`）或申請職位（`role_request`）的卡標為已處理，`queued`、`blocked` → `done`，可附備註。一般工作卡回傳 409，只能由檢查完成 |
 | `POST /settings/concurrency` | 更新本機 `settings.db` 的 `max_concurrency`（1–32），不改寫 `runner/config.yaml`。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
 | `POST /settings/review` | 獨立審查開關，同 `org review on|off` |
 | `POST /dispatch` | 接受 `{enabled}`，暫停或恢復派工，同 `org stop`、`org resume-dispatch` |

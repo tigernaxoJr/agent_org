@@ -20,7 +20,7 @@ import {
   totalTokens,
 } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
-import { cancelTask, cardHref, needsPerson, requestTitle, unfinished, waitReason, workHref } from "../lib/requests.js";
+import { cancelTask, cardHref, needsPerson, passAction, requestTitle, unfinished, waitReason, workHref } from "../lib/requests.js";
 import { figures, keyValues, mono, pageHead, roleCell, section, segmented, stateIcon, statePill, tag } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
@@ -300,7 +300,7 @@ const restart = (card, title, body, okText) => action({
   confirm: { title: "重新開始這個任務？", body, okText, tone: "warn" },
   fields: () => ({ note: noteField("備註（選填，會交給 AI，也記在時間軸）", "例如：已補上測試資料，可以重跑") }),
   run: ({ note }) => post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note }),
-  success: (result) => result.state === "in_review" ? `${card.id} 正在重新驗收成果。` : `${card.id} 已重新排隊。`,
+  success: (result) => result.state === "in_review" ? `${card.id} 正在重新檢查成果。` : `${card.id} 已重新排隊。`,
 });
 
 function cancelledPanel(card, keep) {
@@ -310,6 +310,12 @@ function cancelledPanel(card, keep) {
 }
 
 function unblockPanel(card, keep) {
+  if (card.can_accept) return h("div", { class: "blocked" },
+    h("div", null, h("strong", null, icon("alert", 16), "成果做好了，但審查沒有把握，由你決定"),
+      h("p", { class: "blocked-reason" }, card.blocked_reason ?? "看過成果後，再決定是否通過。"),
+      h("p", null, "不寫備註時會再審查一次，不會重做；寫下備註就照你的意思修改。")),
+    h("div", { class: "blocked-acts" }, keep(`pass:${card.id}`, () => passAction(card)),
+      keep(`unblock:${card.id}`, () => restart(card, "再審查或修改", "不寫備註：保留成果，再審查一次。寫了備註：AI 會照備註修改。", "確定"))));
   const control = keep(`unblock:${card.id}`, () =>
     restart(card, "處理好了，重新開始",
       `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新驗收成果。退回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再停下來等你處理。`, "重新開始"));
@@ -372,7 +378,7 @@ function mountCard(root, route) {
       h("div", { class: "work-title-row" }, h("h1", null, card.title ?? card.id ?? route.param), unfinished(card) ? keep("cancel", () => cancelTask(card, () => others)) : null),
       h("div", { class: "card-facts" }, statePill(card.state), facts)));
     const holds = [
-      card.dispatch_hold ? `暫不派工：${label(HOLD_LABEL, card.dispatch_hold)}。` : null,
+      card.dispatch_hold ? `${card.state === "in_review" ? "還沒審查" : "暫不派工"}：${label(HOLD_LABEL, card.dispatch_hold)}。` : null,
       card.waiting_capacity ? "正在等待額度恢復，恢復後會自動派工。" : null,
     ].filter(Boolean);
     const content = cardContent(card, data.others);

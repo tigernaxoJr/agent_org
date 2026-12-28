@@ -78,6 +78,10 @@ _UNFINISHED = "('queued', 'claimed', 'in_review', 'blocked')"
 _WAITING_FOR = f"""FROM json_each(cards.body, '$.depends_on') AS need
     JOIN cards AS earlier ON earlier.id = need.value
     WHERE cards.state = 'queued' AND earlier.state IN {_UNFINISHED}"""
+# Whether transition t ended the review of run r without a verdict. A rejection has a lesson and
+# needs the executor again, and so does a run that asked for help.
+_UNJUDGED = """(t.from_state = 'in_review' AND t.lesson IS NULL AND r.exit_code = 0 AND r.error_kind IS NULL
+    AND COALESCE(json_extract(r.submission, '$.outcome'), 'done') != 'blocked')"""
 
 
 class Board:
@@ -105,12 +109,9 @@ class Board:
         with self._connect() as db:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            self._add_columns(db, schema)
             self._add_cancelled(db, schema)
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
-            cols = {row[1] for row in db.execute("PRAGMA table_info(chat_messages)").fetchall()}
-            if "attachments" not in cols:
-                with db:
-                    db.execute("ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
             # Work that ended before this moment must not all ask to be reviewed.
             with db:
                 db.execute("INSERT OR IGNORE INTO request_acceptances VALUES ('', ?)", (time(),))
@@ -167,6 +168,29 @@ class Board:
             PRAGMA legacy_alter_table = OFF;
             PRAGMA foreign_keys = ON;
         """)
+
+    @staticmethod
+    def _add_columns(db: sqlite3.Connection, schema: str) -> None:
+        """Give the tables of an older board the columns that were added since."""
+        with closing(sqlite3.connect(":memory:")) as current:
+            current.executescript(schema)
+            tables = [name for (name,) in current.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            wanted = {name: current.execute(f"PRAGMA table_info({name})").fetchall() for name in tables}
+        with db:
+            for table, columns in wanted.items():
+                present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for _, name, kind, required, default, _ in columns if present else ():
+                    if name in present:
+                        continue
+                    if required and default is None:
+                        raise RuntimeError(
+                            "這個執行資料是太舊的版本建立的，無法升級。"
+                            "請在設定頁建立新的執行資料，或先用建立它的版本開啟。"
+                        )
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {kind}"
+                        + (f" NOT NULL DEFAULT {default}" if required else "")
+                    )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -1021,6 +1045,11 @@ class Board:
         review_input: str,
         log: RunLog,
     ) -> tuple[str, int] | None:
+        """Start the review of finished work, or return None if today's tokens are used up.
+
+        The card's own limit does not count here. Its executor may have used all of it, and
+        without a verdict that work would be paid for again and again.
+        """
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "in_review", executor_run, now)
@@ -1030,9 +1059,7 @@ class Board:
                    WHERE review_of = ? AND recorded_at IS NULL""",
                 (now, executor_run),
             )
-            budget = self._apply_budget(
-                db, card_id, limits, self._card_spent(db, card_id), self._day_spent(db, now), now
-            )
+            budget = min(limits.tokens_per_card, limits.tokens_per_day - self._day_spent(db, now))
             if budget <= 0:
                 return None
             run_id = uuid4().hex
@@ -1057,6 +1084,35 @@ class Board:
                 ),
             )
             return run_id, budget
+
+    def hold_review(self, card_id: str, run_id: str, *, limits: Limits, reviewer: bool) -> bool:
+        """Whether a card has to stay in review until there are tokens and an AI to judge it."""
+        with self._write() as db:
+            now = time()
+            row = self._require_run(db, card_id, "in_review", run_id, now)
+            hold = (
+                "daily_token_budget" if self._day_spent(db, now) >= limits.tokens_per_day
+                else None if reviewer else "no_reviewer"
+            )
+            if row["dispatch_hold"] != hold:
+                db.execute("UPDATE cards SET dispatch_hold = ? WHERE id = ?", (hold, card_id))
+            return hold is not None
+
+    @staticmethod
+    def _unjudged(db: sqlite3.Connection, card_id: str) -> sqlite3.Row | None:
+        """The finished run of a card that left the review without a verdict."""
+        return cast(sqlite3.Row | None, db.execute(
+            f"""SELECT r.run_id, r.merge_error FROM transitions AS t JOIN runs AS r USING (run_id)
+                WHERE t.id = (SELECT MAX(id) FROM transitions WHERE card_id = ?) AND {_UNJUDGED}""",
+            (card_id,),
+        ).fetchone())
+
+    def can_accept(self, card_id: str) -> bool:
+        """Whether a person may pass the finished work of a blocked card without another review."""
+        with self._connect() as db:
+            row = db.execute("SELECT state FROM cards WHERE id = ?", (card_id,)).fetchone()
+            found = self._unjudged(db, card_id) if row and row["state"] == "blocked" else None
+            return found is not None and found["merge_error"] is None
 
     def history(self, card_id: str) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:
@@ -1191,7 +1247,7 @@ class Board:
         with self._connect() as db:
             db.execute("BEGIN")
             cards = db.execute(
-                """WITH moves AS (
+                f"""WITH moves AS (
                        SELECT card_id, MIN(occurred_at) AS created_at, MAX(occurred_at) AS updated_at,
                               MAX(CASE WHEN to_state IN ('done', 'cancelled') THEN occurred_at END) AS finished_at,
                               MAX(CASE WHEN to_state = 'blocked' THEN id END) AS blocked_id
@@ -1204,7 +1260,8 @@ class Board:
                           json_extract(c.body, '$.retry_count') AS retry_count,
                           m.created_at, m.updated_at, m.finished_at,
                           t.reason AS blocked_reason, t.from_state AS blocked_from,
-                          r.exit_code, r.error_kind
+                          r.exit_code, r.error_kind,
+                          c.state = 'blocked' AND r.merge_error IS NULL AND {_UNJUDGED} AS can_accept
                    FROM cards AS c LEFT JOIN moves AS m ON m.card_id = c.id
                    LEFT JOIN transitions AS t ON t.id = m.blocked_id
                    LEFT JOIN runs AS r ON r.run_id = t.run_id
@@ -1213,8 +1270,9 @@ class Board:
             ).fetchall()
             return {
                 "cards": [
-                    {**dict(row), "waiting_capacity": bool(row["waiting_capacity"]),
-                     "review_skipped": bool(row["review_skipped"])}
+                    {**dict(row), **{
+                        key: bool(row[key]) for key in ("waiting_capacity", "review_skipped", "can_accept")
+                    }}
                     for row in cards
                 ],
                 "links": [dict(row) for row in db.execute(
@@ -1692,31 +1750,34 @@ class Board:
                 (json.dumps(entries, ensure_ascii=False), run_id),
             )
 
-    def unblock_by_human(self, card_id: str, *, note: str | None = None) -> Card:
-        """Requeue a blocked or cancelled card, keeping retry_count and recording the note.
+    def unblock_by_human(
+        self, card_id: str, *, note: str | None = None, accepted_by: str | None = None,
+    ) -> Card:
+        """Go on with a blocked or cancelled card, keeping retry_count and recording the note.
 
-        The tokens used so far stop counting, so the card gets a full budget again. If only
-        the merge failed, the card returns to review with its finished run instead.
+        The tokens used so far stop counting, so the card gets a full budget again. Finished
+        work that only lacks a verdict or its merge returns to review instead of being done
+        again, unless the note asks for something else. accepted_by names the person who
+        looked at it, which replaces the independent review.
         """
         with self._write() as db:
             now = time()
             row = self._require(db, card_id, "blocked", "cancelled")
+            finished = self._unjudged(db, card_id)
+            if accepted_by is not None:
+                if finished is None or row["state"] != "blocked":
+                    raise InvalidTransition(f"{card_id} has no finished work to accept")
+                db.execute(
+                    "UPDATE runs SET accepted_by = ? WHERE run_id = ?", (accepted_by, finished["run_id"])
+                )
             db.execute(
                 f"""UPDATE cards SET budget_base = COALESCE(
                         (SELECT SUM({_TOKENS}) FROM runs WHERE card_id = cards.id), 0)
                     WHERE id = ?""",
                 (card_id,),
             )
-            # A rejection has a lesson and needs the executor again.
-            unmerged = db.execute(
-                """SELECT runs.run_id FROM transitions JOIN runs USING (run_id)
-                   WHERE transitions.id = (SELECT MAX(id) FROM transitions WHERE card_id = ?)
-                     AND from_state = 'in_review' AND transitions.lesson IS NULL
-                     AND runs.merge_error IS NOT NULL""",
-                (card_id,),
-            ).fetchone()
-            if unmerged:
+            if finished and (accepted_by is not None or finished["merge_error"] is not None or not note):
                 return self._move(
-                    db, row, "in_review", now, reason=note or None, run_id=unmerged["run_id"]
+                    db, row, "in_review", now, reason=note or None, run_id=finished["run_id"]
                 )
             return self._move(db, row, "queued", now, reason=note or None)

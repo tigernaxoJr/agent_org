@@ -72,6 +72,7 @@ export function nowText(request) {
   if (request.status === "accepted") return request.total > 1 ? `${request.total} 個任務` : null;
   if (request.status === "cancelled") return cards.length > 1 ? `${cards.length} 個任務都取消了` : null;
   const active = cards.find((card) => card.state === "claimed") ?? cards.find((card) => card.state === "in_review");
+  if (active?.dispatch_hold) return label(HOLD_LABEL, active.dispatch_hold);
   if (active) return `${active.role_id ? roleName(active.role_id) : "AI 員工"}${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
   const waiting = cards.find((card) => card.state === "queued" && !card.waiting_for?.length) ?? cards.find((card) => card.state === "queued");
   if (waiting) return waitReason(waiting, cards) ?? "排隊中，等 AI 員工接手";
@@ -94,12 +95,12 @@ export function requestRow(request, { showProject = false } = {}) {
 // 同一次卡住只建立一個面板：其他任務有進展而重畫時，打到一半的回覆會留著。
 const keepPanel = keeper();
 const siblings = new Map(); // 面板留著，但取消時要列出的是最新的任務。
-export function askPanel(card, { showTitle = true, cards = [] } = {}) {
+export function askPanel(card, { showTitle = true, cards = [], href = cardHref(card) } = {}) {
   siblings.set(card.id, cards);
-  return keepPanel(`${card.id}|${card.updated_at}|${showTitle}`, () => buildPanel(card, showTitle));
+  return keepPanel(`${card.id}|${card.updated_at}|${showTitle}`, () => buildPanel(card, showTitle, href));
 }
 
-function buildPanel(card, showTitle) {
+function buildPanel(card, showTitle, href) {
   const head = [
     showTitle ? h("a", { class: "ask-title", href: cardHref(card) }, card.title ?? card.id) : null,
   ];
@@ -123,10 +124,12 @@ function buildPanel(card, showTitle) {
   }
   const area = h("textarea", {
     class: "note-input", rows: 2, maxlength: NOTE_LIMIT, "aria-label": `給「${card.title ?? card.id}」的指示`, "data-key": `ask:${card.id}`,
-    placeholder: "接下來怎麼做？例如：改用測試環境的資料（選填）",
+    placeholder: card.can_accept ? "要修改就寫下怎麼改" : "接下來怎麼做？例如：改用測試環境的資料（選填）",
   });
   const error = h("div", { hidden: true });
-  const send = button("重新開始", { tone: "primary", iconName: "undo", onclick: async () => {
+  // 成果做完了、只是審查沒有把握時，不寫指示就再審查一次，不會重做。
+  const [plain, written] = card.can_accept ? ["再審查一次", "照這樣修改"] : ["重新開始", "回覆並重新開始"];
+  const send = button(plain, { tone: card.can_accept ? "quiet" : "primary", iconName: "undo", onclick: async () => {
     send.disabled = area.disabled = true;
     error.hidden = true;
     try {
@@ -142,11 +145,19 @@ function buildPanel(card, showTitle) {
     }
   } });
   const label = send.querySelector("span");
-  area.addEventListener("input", () => (label.textContent = area.value.trim() ? "回覆並重新開始" : "重新開始"));
+  area.addEventListener("input", () => (label.textContent = area.value.trim() ? written : plain));
   return h("div", { class: "ask" }, head,
     h("p", { class: "ask-why" }, card.blocked_reason || "沒有記錄原因，可以打開任務看最後一次執行。"),
     area, error,
-    h("div", { class: "ask-foot" }, cancel, h("a", { class: "link small", href: cardHref(card) }, "看執行經過"), send));
+    h("div", { class: "ask-foot" }, cancel, h("a", { class: "link small", href: card.can_accept ? href : cardHref(card) }, card.can_accept && href !== cardHref(card) ? "看成果" : "看執行經過"), send, card.can_accept ? passAction(card) : null));
+}
+
+export function passAction(card) {
+  return action({
+    text: "成果沒問題，通過", iconName: "check", tone: "primary",
+    run: () => post(`/cards/${encodeURIComponent(card.id)}/accept`),
+    success: () => "已通過，接著做最後的檢查並套用成果。",
+  });
 }
 
 // 取消是停止還沒完成的部分：已完成的成果留著，取消的任務也能再開始。

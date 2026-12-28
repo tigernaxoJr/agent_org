@@ -1,6 +1,7 @@
 """The order of tasks, what one hands to the next, and taking work back."""
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -308,6 +309,9 @@ def test_a_board_from_before_cancelling_is_upgraded(tmp_path, card, monkeypatch)
     schema = (Path(board_module.__file__).with_name("schema.sql")).read_text(encoding="utf-8")
     old = schema.replace(", 'cancelled')", ")")
     assert old != schema
+    # Neither did the first boards have these columns, one of which has an index.
+    old = re.sub(r"^ +(review_of|cli_version) .*\n", "", old, flags=re.MULTILINE)
+    old = re.sub(r"CREATE UNIQUE INDEX IF NOT EXISTS active_review_by_executor.*?;", "", old, flags=re.DOTALL)
     path = tmp_path / "board.db"
     with closing(sqlite3.connect(path)) as db:
         db.executescript(old)
@@ -323,6 +327,7 @@ def test_a_board_from_before_cancelling_is_upgraded(tmp_path, card, monkeypatch)
     assert store.cancel("T-2", by="human-ui") == ["T-2"]
     run_id = store.claim("T-1", lease_seconds=60)["run_id"]
     assert store.get_run(run_id)["card_id"] == "T-1"
+    assert {"review_of", "cli_version"} <= store.get_run(run_id).keys()
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT budget_base FROM cards WHERE id = 'T-1'").fetchone() == (7,)

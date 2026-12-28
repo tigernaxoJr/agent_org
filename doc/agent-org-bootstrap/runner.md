@@ -34,6 +34,19 @@ Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請�
 
 卡片分支是 `org/<卡片 id>`，第一次執行前記在看板的 `cards.branch`。目標 repo 已有同名分支（例如換過 runtime）時加上短碼，不動舊分支。執行者把 commit 放到別的分支或 detached HEAD 時，若是從卡片分支接續就自動接回，否則打回並寫明 commit 在哪裡。
 
+### 前面任務的結果
+
+卡片有 `depends_on` 時，Runner 在執行者啟動前準備前面任務的交接：
+
+- 提示列出每張卡的標題、結果摘要，以及尚未合併的分支名稱。被取消的卡照實註明沒有結果。
+- 前面任務的產出檔案複製到 `.org-inputs/<卡片 id>/`。工作目錄已有內容相同的檔案時直接指向它，不重複複製。
+
+`.org-inputs/` 只供讀取，不算卡片的變更，也不會提交。
+
+### 取消
+
+取消只改看板的狀態。執行這張卡的 Runner 在續租時發現卡片已不屬於這次執行，就停止執行者或審查者的 CLI，用量照常記錄。做到一半的內容存成 `WIP` commit 留在卡片分支；恢復這張卡時從那裡接續。正在跑的專案檢查指令會跑完，但結果不採用。
+
 ### 鎖與派工
 
 Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序取得鎖，離開時反向釋放。只有能確定 glob 不相交的卡片才可平行執行。
@@ -94,8 +107,8 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 
 1. **執行者自評**。依 `verification-gate` 檢查並提交結果與 artifact。
 2. **自動檢查**。Runner 檢查新 commit 與變更範圍，並執行職位的 `verify.checks`。[交回報的卡](providers.md#寫入能力)只檢查有沒有交件，不要求 commit。既有寫入類職位省略 `verify` 時，沿用專案的 `test` 和 `lint`。自動檢查失敗時打回。
-3. **獨立審查**。開關開啟且有 `rubric` 或卡片 `acceptance` 時，自動檢查全數通過才執行。Runner 以 `review_tier` 選擇模型，優先避開執行者用過的 provider 與模型。全新 session 只取得條件、diff 或 artifact，以及自動檢查摘要。每條回傳 `pass`、`fail` 或 `unsure` 與理由。全數通過即通過驗收，有 `fail` 即打回，只有 `unsure` 或無法解析時轉 `blocked`。審查用量計入卡片及每日預算。
-4. **人**。處理 `blocked` 的卡片，檢視與合併分支。
+3. **獨立審查**。開關開啟且有 `rubric` 或卡片 `acceptance` 時，自動檢查全數通過才執行。Runner 以 `review_tier` 選擇模型，優先避開執行者用過的 provider 與模型。全新 session 只取得條件、diff 或 artifact，以及自動檢查摘要。每條回傳 `pass`、`fail` 或 `unsure` 與理由。全數通過即通過驗收，有 `fail` 即打回，只有 `unsure` 或無法解析時轉 `blocked`。選到的帳號登入過期或額度用完時改用其他帳號；都不能用時卡片在 `in_review` 等候，連專案檢查也先不跑。審查用量計入卡片及每日預算，但單卡上限不會擋下審查。
+4. **人**。處理 `blocked` 的卡片（再審查一次、寫下要改的地方或直接通過），檢視與合併分支。
 
 獨立審查的 JSON 回應使用 `results` 陣列，每條包含從 1 起算的 `criterion`、判定 `status` 和理由 `reason`。
 

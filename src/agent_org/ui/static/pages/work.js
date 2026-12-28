@@ -107,12 +107,12 @@ function criteria(card) {
   if (!wanted.length) return null;
   const byIndex = new Map((card.result?.criteria ?? []).map((row) => [row.index, row]));
   const reviewed = card.state === "done" && card.result?.review?.status === "passed";
-  const source = card.state !== "done" ? null : reviewed ? "另一個 AI 審查通過" : byIndex.size ? "由執行的 AI 自己回報" : "沒有逐條回報";
+  const source = card.state !== "done" && !card.can_accept ? null : reviewed ? "另一個 AI 審查通過" : byIndex.size ? "由執行的 AI 自己回報" : "沒有逐條回報";
   return h("section", { class: "result-part" },
     h("h4", null, icon("review", 15), "驗收標準", source ? h("span", { class: reviewed ? "is-ok" : null }, source) : null),
     h("ul", { class: "verdicts" }, wanted.map((text, i) => {
       const row = byIndex.get(i + 1);
-      return verdict(reviewed ? "passed" : row ? (row.status === "unknown" ? "said" : row.status) : "unknown", text, row?.evidence);
+      return verdict(reviewed ? "passed" : row ? (row.status === "failed" ? "failed" : "said") : "unknown", text, row?.evidence);
     })));
 }
 
@@ -155,13 +155,14 @@ function artifacts(result) {
       h("span", { class: "mono" }, path),
       PREVIEW_EXT.test(path) ? h("a", { class: "link small", href: `${href(path)}?inline=1`, target: "_blank", rel: "noopener noreferrer" }, "預覽") : null,
       h("a", { class: "link small", href: href(path), download: name(path) }, "下載"),
-      h("button", { type: "button", class: "button ghost small", onclick: (event) => reuse(path, event.currentTarget) }, "繼續交辦")))));
+      h("button", { type: "button", class: "link small", onclick: (event) => reuse(path, event.currentTarget) }, "繼續交辦")))));
 }
 
+// 系統自己重跑過的才算「通過」，其他是執行的 AI 說的。
 function checks(result) {
   if (!result?.checks?.length) return null;
-  return h("section", { class: "result-part" }, h("h4", null, icon("flask", 15), "執行過的檢查"),
-    h("ul", { class: "verdicts" }, result.checks.map((row) => verdict(row.status, h("span", { class: "mono" }, row.name), row.evidence))));
+  return h("section", { class: "result-part" }, h("h4", null, icon("flask", 15), "執行過的檢查", result.checks.some((row) => row.verified) ? null : h("span", null, "由執行的 AI 自己回報")),
+    h("ul", { class: "verdicts" }, result.checks.map((row) => verdict(row.verified || row.status === "failed" ? row.status : "said", h("span", { class: "mono" }, row.name), row.evidence))));
 }
 
 function delivery(card) {
@@ -170,12 +171,17 @@ function delivery(card) {
   return card.result?.files?.length ? h("p", { class: "applied is-waiting" }, icon("alert", 14), "成果保存在任務的工作分支，還沒有套用到專案") : null;
 }
 
+function outcome(card) {
+  const result = card.result;
+  return h("div", { class: "result" },
+    result?.summary ? h("div", { class: "md" }, renderMarkdown(result.summary, { masked: true })) : h("p", { class: "muted" }, "這個任務沒有留下成果說明。"),
+    delivery(card), criteria(card), checks(result), artifacts(result), files(result));
+}
+
 function taskItem({ card, wait, cancels, cards }, solo, opened) {
-  const result = card.state === "done" ? card.result : null;
-  const detail = needsPerson(card) ? askPanel(card, { showTitle: false, cards })
-    : result || card.state === "done" ? h("div", { class: "result" },
-      result?.summary ? h("div", { class: "md" }, renderMarkdown(result.summary, { masked: true })) : h("p", { class: "muted" }, "這個任務沒有留下成果說明。"),
-      delivery(card), criteria(card), checks(result), artifacts(result), files(result))
+  // 由人決定要不要通過時，成果就列在下方，不必到別頁找。
+  const detail = needsPerson(card) ? [askPanel(card, { showTitle: false, cards }), card.can_accept ? outcome(card) : null]
+    : card.state === "done" ? outcome(card)
     : h("div", { class: "result" },
       card.retry_count ? h("p", { class: "warn-text small" }, `檢查沒有通過，正在第 ${card.retry_count + 1} 次處理。`) : null,
       wait ? h("p", { class: "muted" }, wait) : null,

@@ -77,7 +77,7 @@ body[data-page="board"] .subnav { max-width: 1800px; }
 .ask-title { font-weight: 500; }
 .ask-why { padding: 10px 14px; border-radius: var(--radius); background: var(--bad-bg); white-space: pre-wrap; overflow-wrap: anywhere; }
 .ask .note-input { min-height: 60px; }
-.ask-foot { display: flex; align-items: center; justify-content: flex-end; gap: 16px; }
+.ask-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 16px; }
 .ask-foot .link { color: var(--text-2); }
 .ask-foot > .act-floating { margin: 0 auto 0 -14px; }
 .ask-foot > .act-floating > .act-confirm { left: 14px; right: auto; }
@@ -144,6 +144,7 @@ summary::-webkit-details-marker { display: none; }
 .task-state.st-in_review { color: var(--warn-ink); }
 .task-body { padding: 4px 18px 16px 41px; }
 .task-body > .ask { padding: 0 0 4px; }
+.ask + .result { margin-top: 14px; padding-top: 16px; border-top: 1px solid var(--border); }
 .task-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin-top: 12px; }
 .task-foot:empty { display: none; }
 .task-foot > .link { color: var(--text-3); }

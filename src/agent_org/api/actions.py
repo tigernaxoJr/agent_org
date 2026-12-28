@@ -97,6 +97,7 @@ _ACTIONS = {
     "edit_role",
     "propose_role",
     "unblock_card",
+    "accept_card",
     "set_max_concurrency",
     "set_review",
     "login",
@@ -525,6 +526,8 @@ class Actions:
                 return self.edit_role(parts[1], body)
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "unblock":
                 return self.unblock(parts[1], body.get("note"))
+            if len(parts) == 3 and parts[0] == "cards" and parts[2] == "accept":
+                return self.accept_card(parts[1])
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "resolve":
                 return self.resolve(parts[1], body.get("note"))
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "cancel":
@@ -945,6 +948,19 @@ class Actions:
             note=text,
             retry_count=card.get("retry_count"),
         )
+        return {"ok": True, "card": card_id, "state": card["state"]}
+
+    def accept_card(self, card_id: str) -> dict[str, Any]:
+        """Pass finished work that the independent review could not judge."""
+        if not _CARD_ID.fullmatch(card_id):
+            raise ActionError(400, "任務 ID 格式不正確。")
+        try:
+            card = self.store.unblock_by_human(card_id, accepted_by=self.who)
+        except KeyError as error:
+            raise ActionError(404, "找不到這個任務。") from error
+        except InvalidTransition as error:
+            raise ActionError(409, "只有成果已完成、但審查無法判斷的任務可以直接通過。") from error
+        self._audit("accept_card", f"card:{card_id}")
         return {"ok": True, "card": card_id, "state": card["state"]}
 
     @staticmethod

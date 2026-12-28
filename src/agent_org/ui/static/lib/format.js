@@ -18,6 +18,7 @@ export const HOLD_LABEL = {
   daily_token_budget: "已達每日 token 上限",
   needs_unscoped_writes: "所選 AI 服務不支援寫入沙盒，請在職位設定開啟「允許無沙盒寫入」或改選其他服務",
   no_eligible_cli: "目前沒有符合條件的可用 AI 服務，請檢查帳號登入與職位設定",
+  no_reviewer: "等 AI 帳號恢復後審查成果",
 };
 
 export const ERROR_LABEL = {

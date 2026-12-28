@@ -101,6 +101,7 @@ _BUDGET_HOLDS = frozenset({"card_token_budget", "daily_token_budget"})
 LEASE_SECONDS = 600
 RENEW_SECONDS = 30
 REVIEW_ATTEMPTS = 3
+_REVIEW_FAILED = "獨立審查沒有正常完成。你可以看過成果後直接通過，或重新開始，讓 AI 再審查一次。"
 _ENDED = frozenset({"done", "blocked", "cancelled"})
 _SEARCH_ONLY = (
     "You can search the web in this session but not open a page. Do not present a search "
@@ -173,6 +174,10 @@ def headless_log(
 
 def _summary(text: str) -> str:
     return " ".join(text[-4000:].split())[-1000:]
+
+
+def _unsure(reason: str) -> dict[str, str]:
+    return {"status": "unsure", "reason": reason}
 
 
 def _wip(card: Card) -> str:
@@ -795,8 +800,7 @@ class Runner:
                 self._cleanup(worktree, save=_wip(card))
                 return True
             if card["state"] == "in_review":
-                self._review(card, worktree, role)
-                return True
+                return self._review(card, worktree, role)
             retry_at = card["capacity_reset_at"]
             if card["waiting_capacity"] and retry_at and retry_at > time():
                 history = self.store.history(card_id)
@@ -1324,6 +1328,23 @@ class Runner:
             failures.append(_run_error(error))
         return failures, passed
 
+    def _reviewer(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> Route | None:
+        """Choose an AI that did not do the work. Without one, or tokens for it, the card waits."""
+        executed = [row for row in self.store.runs_for_card(card["id"]) if row["phase"] == "execute"]
+        route, _ = self.router.select(
+            role,
+            {**card, "model_tier": role.get("verify", {}).get("review_tier", "low")},
+            worktree.path,
+            review_avoid=(
+                {row["provider"] for row in executed if row["provider"]},
+                {row["model"] for row in executed if row["model"]},
+            ),
+        )
+        held = self.store.hold_review(
+            card["id"], card["run_id"], limits=self.limits, reviewer=route is not None,
+        )
+        return None if held else route
+
     def _independent_review(
         self,
         card: Card,
@@ -1332,42 +1353,36 @@ class Runner:
         run: dict[str, Any],
         criteria: list[str],
         passed: list[str],
-    ) -> dict[str, str]:
-        def unsure(reason: str) -> dict[str, str]:
-            return {"status": "unsure", "reason": reason}
-
+    ) -> dict[str, str] | None:
+        """Return the verdict, or None if the card has to wait for a reviewer."""
         try:
             evidence = review_evidence(worktree, run)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return unsure("獨立審查讀不到這個任務的成果。請人工檢查這個任務的工作版本。")
+            return _unsure("獨立審查讀不到這個任務的成果。請看過這個任務的工作版本，再決定是否通過。")
         data = review_input(criteria, evidence, passed)
         prompt = f"{REVIEW_INSTRUCTIONS}\n\n{data}"
         input_id = sha256(prompt.encode("utf-8")).hexdigest()
-        runs = self.store.runs_for_card(card["id"])
-        for row in reversed(runs):
+        for row in reversed(self.store.runs_for_card(card["id"])):
             if (
                 row["review_of"] == run["run_id"]
                 and row["review_input"] == input_id
-                and row["review_result"] is not None
+                and (row["review_result"] or {}).get("status") in ("pass", "fail")
             ):
                 return cast(dict[str, str], row["review_result"])
-        used_providers = {
-            row["provider"]
-            for row in runs
-            if row["phase"] == "execute" and row["provider"]
-        }
-        used_models = {
-            row["model"] for row in runs if row["phase"] == "execute" and row["model"]
-        }
-        tier = role.get("verify", {}).get("review_tier", "low")
-        route, _ = self.router.select(
-            role,
-            {**card, "model_tier": tier},
-            worktree.path,
-            review_avoid=(used_providers, used_models),
-        )
-        if route is None:
-            return unsure("獨立審查沒有可用的 AI 服務。請確認登入與額度，再重新開始這個任務。")
+        for _ in range(REVIEW_ATTEMPTS):
+            route = self._reviewer(card, worktree, role)
+            if route is None:
+                return None
+            verdict = self._ask_reviewer(card, role, run, route, prompt, data, input_id, criteria)
+            if verdict is not None:
+                return verdict
+        return _unsure(_REVIEW_FAILED)
+
+    def _ask_reviewer(
+        self, card: Card, role: dict[str, Any], run: dict[str, Any], route: Route,
+        prompt: str, data: str, input_id: str, criteria: list[str],
+    ) -> dict[str, str] | None:
+        """Run one review. None means that this account cannot do it, but another one may."""
         log = RunLog(
             role_version=role["version"],
             skill_commit_sha=self.revision,
@@ -1375,7 +1390,7 @@ class Runner:
             profile=route.profile,
             model=route.model.name if route.model else None,
             effort=route.model.effort if route.model else None,
-            model_tier=tier,
+            model_tier=role.get("verify", {}).get("review_tier", "low"),
             cli_version=route.cli_version,
             read_only=True,
         )
@@ -1387,7 +1402,7 @@ class Runner:
             log=log,
         )
         if started is None:
-            return unsure("獨立審查沒有剩餘的 token 額度。請等額度恢復或調高上限，再重新開始這個任務。")
+            return None  # Today's tokens ran out just now.
         review_id, budget = started
         directory = self.config.runtime_root / "runs" / review_id
         cwd = directory / "review"
@@ -1426,14 +1441,13 @@ class Runner:
             raise _Interrupted  # The next start reviews the same submission again.
         # The verdict on a card that was taken back still counts its tokens.
         usage = result.usage_cumulative or result.usage or Usage()
+        unavailable = result.error in (RunError.AUTH, RunError.QUOTA)
         verdict = (
-            review_result(result.message or result.stdout, len(criteria))
+            review_result(result.message or result.stdout, criteria)
             if result.exit_code == 0
             and result.error is None
             and not (result.resumed or result.forked)
-            else unsure(
-                "獨立審查沒有正常完成。請人工檢視這個任務的工作成果，或重新開始再試一次。"
-            )
+            else None if unavailable else _unsure(_REVIEW_FAILED)
         )
         self.store.record_run(
             review_id,
@@ -1458,9 +1472,10 @@ class Runner:
         _write_log(directory / "stderr.log", result.stderr)
         return verdict
 
-    def _review(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> None:
+    def _review(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> bool:
+        """Check and merge the work of a finished run. Return False if that has to wait."""
         if self._interrupted.is_set():
-            return
+            return False
         card_id, run_id = card["id"], card["run_id"]
         directory = self.config.runtime_root / "runs" / run_id
         run = self.store.get_run(run_id) or {}
@@ -1471,11 +1486,16 @@ class Runner:
             self._block(
                 card, worktree, submission.get("blocked_reason") or submission["summary"]
             )
-            return
+            return True
         if run.get("merge_progress"):
             progress = json.loads(run["merge_progress"])
             self._merge(card, worktree, role, run, directory, progress)
-            return
+            return True
+        enabled = self.store.review_enabled()
+        criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
+        judged = bool(enabled and criteria and not run.get("accepted_by"))
+        if judged and not self._reviewer(card, worktree, role):
+            return False  # Known before the checks, which can take long.
         if run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"]:
             try:
                 # It is gone if a person had to unblock the merge.
@@ -1485,19 +1505,19 @@ class Runner:
                     raise ValueError(failure)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self._block_merge(card, worktree, f"無法重建工作目錄來驗收：{_run_error(error)}")
-                return
+                return True
         failures, passed = self._automatic_checks(card, worktree, role, run, directory)
         if not failures and not run["read_only"]:
             run["base_head"] = worktree.own_base(run["base_head"])
-        enabled = self.store.review_enabled()
-        criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
-        if not failures and enabled and criteria:
+        if not failures and judged:
             verdict = self._independent_review(
                 card, worktree, role, run, criteria, passed
             )
+            if verdict is None:
+                return False
             if verdict["status"] == "unsure":
                 self._block(card, worktree, verdict["reason"])
-                return
+                return True
             if verdict["status"] == "fail":
                 failures.append(verdict["reason"])
         if failures:
@@ -1518,6 +1538,7 @@ class Runner:
             self.store.review(card_id, run_id, review_skipped=not enabled)
             self._index_card(card_id)
             self._cleanup(worktree)
+        return True
 
     def _reject(self, card: Card, worktree: Worktree, failures: list[str]) -> None:
         card_id = card["id"]

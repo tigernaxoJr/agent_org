@@ -119,6 +119,7 @@ def test_results_are_masked_and_never_claim_more_than_was_reported(store, card):
     for secret in ("someone@example.com", "Users", "abc，", "ghp_abcdefgh"):
         assert secret not in json.dumps(detail, ensure_ascii=False)
     assert [row["status"] for row in result["checks"]] == ["passed", "failed", "unknown"]
+    assert not any(row["verified"] for row in result["checks"])  # Only what the Runner ran itself.
     assert [(row["index"], row["status"]) for row in result["criteria"]] == [(2, "unknown")]
     assert result["artifacts"] == ["reports/a.md"]
     assert result["review"] is None and result["files"] is None

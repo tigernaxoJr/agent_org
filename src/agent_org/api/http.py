@@ -94,6 +94,7 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
         "rejection_count": row.get("rejection_count", len(row.get("rejections", []))),
         "has_lesson": row.get("has_lesson", bool(row.get("lesson"))),
         "waiting_for": row.get("waiting_for", []),
+        "can_accept": bool(row.get("can_accept")),
     }
 
 

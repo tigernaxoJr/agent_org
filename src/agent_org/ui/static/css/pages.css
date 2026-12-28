@@ -30,6 +30,7 @@
 .blocked .blocked-reason { margin: 4px 0 6px; font-size: 14.5px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .blocked.is-plain { background: var(--surface-2); border: 1px solid var(--border); }
 .blocked.is-plain strong { color: var(--text); }
+.blocked-acts { display: flex; flex-wrap: wrap; gap: 8px; }
 .blocked .act:has(.act-confirm) { flex-basis: 100%; align-items: stretch; }
 .blocked .act-confirm { width: 100%; border: 0; }
 

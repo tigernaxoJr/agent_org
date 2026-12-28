@@ -32,7 +32,7 @@ from agent_org.adapters.base import (
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
 from agent_org.api.http import _response
-from agent_org.board import Board, RunLog
+from agent_org.board import Board, InvalidTransition, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
 from agent_org.mcp_server import create_server
@@ -1588,7 +1588,7 @@ def test_independent_review_results(org_repo, card, output, state, retries):
 
     request = adapter.requests[1]
     assert request.session_id is None and not request.fork
-    assert request.mcp_cmd == () and request.token_budget == 84
+    assert request.mcp_cmd == () and request.token_budget == 84  # Left for today.
     assert request.cwd != adapter.requests[0].cwd
     assert not request.instructions and "Role soul" not in request.prompt
     assert card["description"] not in request.prompt
@@ -1603,7 +1603,7 @@ def test_independent_review_results(org_repo, card, output, state, retries):
         False,
     )
     assert final["rejections"] == (
-        ["Criterion 1: Evidence for 1: fail"] if retries else []
+        ["「Role criterion」：Evidence for 1: fail"] if retries else []
     )
     runs = runner.store.runs_for_card(card["id"])
     assert [run["phase"] for run in runs] == ["execute", "review"]
@@ -1697,16 +1697,74 @@ def test_review_routes_to_other_provider_with_fresh_session(org_repo, card):
     assert [row[0] for row in rows] == ["executor-session"]
 
 
-def test_review_without_remaining_card_budget_blocks_without_retry(org_repo, card):
-    adapter = CommitAdapter(passing=True)
+def test_finished_work_is_reviewed_even_if_it_used_up_the_card_budget(org_repo, card):
+    adapter = ReviewAdapter(_review_output("pass"))
     runner = _runner(org_repo, adapter, tokens_per_card=16)
     runner.store.set_review_enabled(True)
     runner.store.create_card(card)
     runner.run_once()
-    final = runner.store.get(card["id"])
-    assert final["state"] == "blocked" and final["retry_count"] == 0
-    assert len(adapter.requests) == len(runner.store.runs_for_card(card["id"])) == 1
-    assert "token 額度" in runner.store.history(card["id"])[-1]["reason"]
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert len(adapter.requests) == 2
+
+
+def test_review_waits_for_tokens_and_an_account_without_doing_the_work_again(org_repo, card, monkeypatch):
+    adapter = ReviewAdapter(_review_output("pass"))
+    runner = _runner(org_repo, adapter)
+    runner.store.set_review_enabled(True)
+    runner.store.create_card(card)
+    select = runner.router.select
+    away = True
+    monkeypatch.setattr(runner.router, "select", lambda *args, **kwargs: (
+        (None, None) if away and "review_avoid" in kwargs else select(*args, **kwargs)
+    ))
+    checks = []
+    monkeypatch.setattr(runner, "_automatic_checks", lambda *args, real=runner._automatic_checks: (
+        checks.append(1), real(*args))[1])
+    runner.run_once()
+    held = runner.store.get(card["id"])
+    assert (held["state"], held["dispatch_hold"]) == ("in_review", "no_reviewer")
+    runner.run_once()
+    runner.limits = replace(runner.limits, tokens_per_day=16)
+    runner.run_once()
+    assert runner.store.get(card["id"])["dispatch_hold"] == "daily_token_budget"
+    assert not checks  # The project's checks may take long, so they wait as well.
+    away, runner.limits = False, replace(runner.limits, tokens_per_day=100)
+    runner.run_once()
+    assert runner.store.get(card["id"])["state"] == "done"
+    assert [run["phase"] for run in runner.store.runs_for_card(card["id"])] == ["execute", "review"]
+
+
+def test_a_person_decides_what_the_review_cannot(org_repo, card):
+    def undecided():
+        adapter = ReviewAdapter(_review_output("unsure"))
+        runner = _runner(org_repo, adapter)
+        runner.store.set_review_enabled(True)
+        created = runner.store.create_card({key: value for key, value in card.items() if key != "id"})
+        runner.run_once()
+        assert runner.store.get(created["id"])["state"] == "blocked"
+        assert runner.store.can_accept(created["id"])
+        return runner, adapter, created["id"]
+
+    # Restarting asks for another review of the same work, not for the work again.
+    runner, adapter, card_id = undecided()
+    adapter._recordings.append(RunResult(0, _review_output("pass"), usage=Usage(2, 3, 4)))
+    assert runner.store.unblock_by_human(card_id)["state"] == "in_review"
+    runner.run_once()
+    assert runner.store.get(card_id)["state"] == "done"
+    assert [run["phase"] for run in runner.store.runs_for_card(card_id)] == ["execute", "review", "review"]
+
+    # The person passes it: checked and merged, but not reviewed again.
+    runner, adapter, card_id = undecided()
+    asked = len(adapter.requests)
+    assert runner.store.unblock_by_human(card_id, accepted_by="human-ui")["state"] == "in_review"
+    runner.run_once()
+    assert runner.store.get(card_id)["state"] == "done" and len(adapter.requests) == asked
+    with pytest.raises(InvalidTransition):
+        runner.store.unblock_by_human(card_id, accepted_by="human-ui")
+
+    # A note is a new instruction for the executor.
+    runner, adapter, card_id = undecided()
+    assert runner.store.unblock_by_human(card_id, note="改用英文")["state"] == "queued"
 
 
 @pytest.mark.parametrize("report", [{"count": 1}, {"count": 0}, {"count": "invalid"}])
@@ -2500,8 +2558,8 @@ def test_maintenance_does_not_start_git_for_every_finished_card(org_repo, card, 
 
 def test_review_result_may_be_in_a_code_fence():
     answer = json.dumps({"results": [{"criterion": 1, "status": "pass", "reason": "Done."}]})
-    assert review_result(f"```json\n{answer}\n```\n", 1)["status"] == "pass"
-    assert review_result(f"Here it is:\n```json\n{answer}\n```", 1)["status"] == "unsure"
+    assert review_result(f"```json\n{answer}\n```\n", ["One"])["status"] == "pass"
+    assert review_result(f"Here it is:\n```json\n{answer}\n```", ["One"])["status"] == "unsure"
 
 
 class _Killed(BaseException):
