@@ -65,6 +65,9 @@ def git(
     """Run git. ``paths`` go through stdin, so their number and characters do not matter."""
     if paths:
         args = ("--literal-pathspecs", *args, "--pathspec-from-file=-", "--pathspec-file-nul")
+    env = _process.child_env()  # A hook is a program of the project.
+    if index:
+        env["GIT_INDEX_FILE"] = str(index)
     return subprocess.run(
         ("git", "-C", str(repo), *args),
         input="\0".join(paths),
@@ -73,7 +76,7 @@ def git(
         errors="replace",
         check=check,
         timeout=timeout,
-        env={**os.environ, "GIT_INDEX_FILE": str(index)} if index else None,
+        env=env,
     )
 
 

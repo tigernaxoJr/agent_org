@@ -32,6 +32,8 @@ type Card = dict[str, Any]
 type TemporaryFailure = Literal["auth", "quota", "session_busy"]
 
 _BUSY_TIMEOUT_MS = 5000
+# How often in a row a refused login or a used-up quota sends a card back without counting.
+MAX_FREE_REQUEUES = 4
 
 
 class InvalidTransition(ValueError):
@@ -802,20 +804,23 @@ class Board:
             return self._move(db, row, "blocked", now, reason=reason)
 
     def reject(
-        self, card_id: str, run_id: str, *, reason: str, lesson: dict[str, Any]
+        self, card_id: str, run_id: str, *, reason: str, lesson: dict[str, Any] | None
     ) -> Card:
+        """Send a card back. A run that never got to the work teaches nothing, so it has no lesson."""
         if not reason.strip():
             raise ValueError("A rejection requires a reason")
-        validate_lesson(lesson)
-        if lesson["source_card"] != card_id:
-            raise ValueError("lesson.source_card must identify the rejected card")
+        if lesson is not None:
+            validate_lesson(lesson)
+            if lesson["source_card"] != card_id:
+                raise ValueError("lesson.source_card must identify the rejected card")
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "in_review", run_id, now)
             body = json.loads(row["body"])
             body["retry_count"] += 1
             body["rejections"].append(reason)
-            body["lesson"] = lesson
+            if lesson is not None:
+                body["lesson"] = lesson
             state: State = (
                 "blocked" if body["retry_count"] > self.max_retries else "queued"
             )
@@ -825,7 +830,7 @@ class Board:
                 state,
                 now,
                 reason=reason,
-                lesson=json.dumps(lesson, ensure_ascii=False),
+                lesson=json.dumps(lesson, ensure_ascii=False) if lesson is not None else None,
                 body=json.dumps(body, ensure_ascii=False),
             )
 
@@ -836,12 +841,26 @@ class Board:
         *,
         reason: TemporaryFailure,
         retry_at: float | None = None,
+        give_up: str | None = None,
     ) -> Card:
+        """Queue a card that its CLI could not work on.
+
+        Too many times in a row for the same reason, it is blocked with ``give_up`` instead.
+        """
         if reason not in ("auth", "quota", "session_busy"):
             raise ValueError(f"Invalid temporary failure: {reason}")
         with self._write() as db:
             now = time()
             row = self._require_run(db, card_id, "claimed", run_id, now)
+            # A busy session has a wait of its own. Dispatches that never started a run do not count.
+            earlier = [] if reason == "session_busy" else db.execute(
+                """SELECT reason FROM transitions WHERE card_id = ? AND from_state = 'claimed'
+                   AND (to_state != 'queued' OR reason IN ('auth', 'quota'))
+                   ORDER BY id DESC LIMIT ?""",
+                (card_id, MAX_FREE_REQUEUES),
+            ).fetchall()
+            if [item["reason"] for item in earlier] == [reason] * MAX_FREE_REQUEUES:
+                return self._move(db, row, "blocked", now, reason=give_up or reason)
             return self._move(
                 db,
                 row,
@@ -1653,6 +1672,16 @@ class Board:
                 (card_id,),
             )
             return [self._run(row) for row in rows]
+
+    def latest_errors(self, provider: str, profile: str, limit: int) -> builtins.list[str | None]:
+        """How the last finished runs of an account ended, the newest first."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT error_kind FROM runs WHERE provider = ? AND profile = ?
+                   AND recorded_at IS NOT NULL ORDER BY recorded_at DESC LIMIT ?""",
+                (provider, profile, limit),
+            )
+            return [row["error_kind"] for row in rows]
 
     def active_runs(self) -> builtins.list[dict[str, Any]]:
         with self._connect() as db:

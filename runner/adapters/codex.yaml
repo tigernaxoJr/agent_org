@@ -32,6 +32,7 @@ capabilities:
     usage_event: turn.completed
     failure_events: [error, turn.failed]
     success_event: turn.completed # an earlier error event was a retry
+    error_text_keys: [error.message, message]
     input: input_tokens
     cache_read: cached_input_tokens
     cache_write: cache_write_input_tokens
@@ -78,12 +79,12 @@ capabilities:
   isolate_user_config: false
   error_signatures:
     board_unavailable: ['required MCP servers failed to initialize: org:']
-    auth: ['not logged in', 'authentication required', 'invalid api key']
-    quota: ['usage limit (?:reached|exceeded)', 'insufficient.quota', 'out of credits', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    auth: ['not logged in', 'authentication required', 'invalid api key', 'access token could not be refreshed', 'sign in again', 'status:? 401']
+    quota: ['usage limit (?:reached|exceeded)', 'insufficient.quota', 'out of credits', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)', 'hit your [^.\n]{0,60}(?:limit|spend cap)', 'reached its spend limit', 'status:? 429']
     session_busy: ['already has an active writer']
 notes:
   - Workspace write includes the system temporary directory.
   - Preserve Windows sandbox configuration. A dedicated profile controls inherited hooks, MCP and plugins.
   - Codex 0.180.0 on Linux verified required board startup and disabled app tools for headless runs.
-  - Quota error signatures and interactive delivery still need live verification.
+  - The auth and quota wordings come from the 0.180.0 source. They and interactive delivery still need live verification.
   - A resumed thread with no known usage baseline reports unknown usage.

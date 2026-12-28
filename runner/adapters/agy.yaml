@@ -43,8 +43,8 @@ capabilities:
   mcp_inline: false
   isolate_user_config: {source: profile_env}
   error_signatures:
-    auth: ['not logged in', 'authentication required', 'invalid api key']
-    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    auth: ['not logged in', 'authentication required', 'invalid api key', 'unauthenticated', '(?:log|sign) in again']
+    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)', 'hit your [^.\n]{0,60}limit', 'resource.exhausted']
     session_busy: ['(?:session|conversation) (?:is )?(?:busy|locked|already in use)']
 notes:
   - USERPROFILE is the profile root. The CLI config lives under .gemini/antigravity-cli.

@@ -108,6 +108,23 @@ def test_temporary_failure_does_not_count_as_rejection(board, card, reason):
     assert board.history(card_id)[-1]["reason"] == reason
 
 
+def test_same_refusal_in_a_row_blocks_with_the_reason(board, card):
+    card_id = card["id"]
+
+    def refuse(reason):
+        run_id = board.claim(card_id, lease_seconds=60)["run_id"]
+        return board.requeue_no_penalty(card_id, run_id, reason=reason, give_up="請重新登入。")["state"]
+
+    states = [refuse(reason) for reason in ("auth", "quota", "auth", "auth", "auth")]
+    # A dispatch that never started a run neither counts nor starts the count again.
+    board.release_dispatch(card_id, board.claim(card_id, lease_seconds=60)["run_id"], reason="path_busy")
+    states += [refuse("auth"), refuse("auth")]
+    assert states == ["queued"] * 6 + ["blocked"]
+    assert board.history(card_id)[-1]["reason"] == "請重新登入。" and board.get(card_id)["retry_count"] == 0
+    board.unblock(card_id)
+    assert [refuse("auth"), refuse("session_busy")] == ["queued"] * 2
+
+
 def test_waiting_capacity(board, card, monkeypatch):
     card_id = card["id"]
     monkeypatch.setattr("agent_org.board.time", lambda: 100.0)

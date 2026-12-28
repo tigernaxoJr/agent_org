@@ -33,7 +33,7 @@ from agent_org.dev import RELOAD, supervise
 from agent_org.index import Filters, KnowledgeIndex
 from agent_org.mcp_server import create_server
 from agent_org.roles_admin import append_audit
-from agent_org.runner.chat import Chat
+from agent_org.runner.chat import Chat, ChatRefused
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.providers import login
 from agent_org.runtime_admin import (
@@ -531,21 +531,27 @@ def _chat(
     store: Board, root: Path, config_path: Path, provider: str | None, profile: str | None,
 ) -> int:
     chat = Chat(store, root, config_path, default_registry())
+    failed = False
     for line in sys.stdin:
         if not line.strip():
             continue
-        turn = chat.submit(line.rstrip("\r\n"), provider, profile=profile)
+        try:
+            turn = chat.submit(line.rstrip("\r\n"), provider, profile=profile)
+        except ChatRefused as error:
+            print(error, file=sys.stderr)
+            failed = True
+            continue
         try:
             for event, data in chat.events(turn):
                 if event == "delta":
                     print(data["text"], end="", flush=True)
                 elif event == "error":
                     print(data["message"], file=sys.stderr)
-                    return 1
+                    failed = True
             print()
         except KeyboardInterrupt:
             store.stop_chat(chat.lane)
             for _ in chat.events(turn):
                 pass
             raise
-    return 0
+    return int(failed)

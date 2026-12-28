@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
+from io import StringIO
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
@@ -18,7 +19,7 @@ from typing import ClassVar
 import pytest
 import yaml
 
-from agent_org import api, attachments, roles_admin
+from agent_org import api, attachments, cli, roles_admin
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
@@ -1202,8 +1203,7 @@ class ChatAgent(FakeAdapter):
         return self.answer(request)
 
 
-@contextmanager
-def chatting(org, agent):
+def chat_registry(org, agent):
     root = org.root
     (root / "roles" / "orchestrator" / "soul.md").write_text("Plan tasks.", encoding="utf-8")
     (root / "runner" / "providers.yaml").write_text(
@@ -1215,7 +1215,12 @@ def chatting(org, agent):
     for provider in PROVIDERS:
         registry.register(provider, lambda: FakeAdapter([]))
     registry.register("codex", lambda: agent)
-    with running(org, registry) as client:
+    return registry
+
+
+@contextmanager
+def chatting(org, agent):
+    with running(org, chat_registry(org, agent)) as client:
         yield client
 
 
@@ -1286,6 +1291,18 @@ def test_waiting_messages_start_with_the_next_server_and_failed_ones_can_be_sent
         assert client.post("/chat/retry", {"turn": 999})[0] == 404
 
 
+def test_terminal_chat_goes_on_after_a_failed_message(org, monkeypatch, capsys):
+    agent = ChatAgent(lambda request: RunResult(0, message="second answer") if len(agent.seen) == 2 else (
+        RunResult(1, error=RunError.OTHER, failure="no such model")
+    ))
+    monkeypatch.setattr(cli, "default_registry", lambda: chat_registry(org, agent))
+    monkeypatch.setattr("sys.stdin", StringIO(f"first\n{'x' * 12001}\nsecond\n"))
+    assert cli._chat(org.store, org.root, org.root / "runner" / "config.yaml", "codex", None) == 1
+    output = capsys.readouterr()
+    assert "second answer" in output.out
+    assert "no such model" in output.err and "12000" in output.err
+
+
 def test_chat_continues_after_its_server_was_killed(org):
     agent = ChatAgent(lambda request: RunResult(0, message="reply", session_id="s1"))
     with chatting(org, agent) as client:
@@ -1313,8 +1330,8 @@ def test_unfinished_replies_keep_their_text_and_reason(org):
             return RunResult(130)
         if len(agent.seen) == 2:
             request.on_text("Before the ")
-            return RunResult(1, error=RunError.QUOTA)
-        return RunResult(0)
+            return RunResult(1, error=RunError.QUOTA, failure="Try again at 3:05 PM.")
+        return RunResult(0) if len(agent.seen) == 3 else RunResult(124, error=RunError.TIMEOUT)
 
     entered = Event()
     agent = ChatAgent(answer)
@@ -1331,10 +1348,13 @@ def test_unfinished_replies_keep_their_text_and_reason(org):
         RuntimeState(org.store.path.parent).quota("codex", "default", (Quota("run-limit", 1),), source="t", low_at=0.2)
         empty = client.post("/chat", {"text": "say nothing"})[1]["turn"]
         assert "沒有回覆任何內容" in dict(client.events(empty))["error"]["message"]
+        slow = client.post("/chat", {"text": "take too long"})[1]["turn"]
+        assert "超過時間上限" in dict(client.events(slow))["error"]["message"]
     assert [(row["text"], row.get("partial")) for row in messages] == [
         ("stop me", None), ("Half an ans", True), ("fail", None), ("Before the ", True),
     ]
-    assert "error" not in messages[0] and "額度用完" in messages[2]["error"]
+    assert "error" not in messages[0]
+    assert "額度用完" in messages[2]["error"] and "Try again at 3:05 PM." in messages[2]["error"]
     # Unfinished rounds do not become context for the next session.
     assert "Half an ans" not in agent.seen[2].prompt
 

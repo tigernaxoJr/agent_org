@@ -123,6 +123,7 @@ def _public_text(value: str | None, limit: int | None = None) -> str | None:
 
 
 _SAFE_FAILURE_PREFIXES = (
+    "執行失敗：",
     "這個 repo ",
     ".org-",
     "執行結束後，Runner ",

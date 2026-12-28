@@ -3,6 +3,7 @@
 回到主文件：[agent-org-bootstrap.md](agent-org-bootstrap.md)
 
 - **憑證隔離**：不同 CLI provider（codex / claude / agy）使用獨立設定目錄或環境變數分桶，避免平行執行互蓋 token 或鎖檔。同一 provider 的多個實例**共用一個**設定目錄：session 存放在設定目錄中，若每個實例各用一個目錄，session 就只能回到原目錄 resume（實測 3 個實例平行共用無衝突）。
+- **伺服器的密碼不外流**：Runner 與網頁啟動的程式（AI CLI、專案指令、git、登入與安裝指令）拿不到伺服器自己的密碼，也就是名稱以 `ORG_` 開頭並含有 `PASSWORD`、`SECRET`、`TOKEN` 或 `KEY` 的環境變數。同一個系統使用者仍讀得到 `.env` 檔，所以多人共用時請用[多租戶模式](tenants.md)。
 - **純非互動模式**：啟動參數必須停用互動確認、設定明確 timeout。CLI 標準輸入只用來送提示詞，送完即關閉。Windows 上 CLI 隨 Runner 結束，也收不到終端機的 Ctrl+C，只由 Runner 中止。卡片執行保存 stdout/stderr，對話只將訊息與卡片關聯寫入看板資料庫。
 - **併發守門**：依 provider 設定同時執行上限，超限任務留在 `queued`。
 - **Workspace 隔離**：執行寫入類任務時，一律在獨立 Git worktree 或工作目錄進行，禁止多個 Agent 同時寫入同一個 working tree。

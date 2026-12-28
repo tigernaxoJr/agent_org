@@ -364,20 +364,24 @@ class RuntimeState:
             ]
 
     def auth(
-        self, provider: str, profile: str, config_dir: Path | None, status: bool | None
+        self, provider: str, profile: str, config_dir: Path | None, status: bool | None,
+        *, refused_at: float | None = None,
     ) -> None:
+        """Save a login state. ``refused_at`` is when the service turned down a stored login."""
         with self._connect() as db:
             db.execute(
-                """INSERT INTO profiles (provider, profile, config_dir, auth_status, checked_at)
-                   VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, profile) DO UPDATE SET
+                """INSERT INTO profiles
+                   (provider, profile, config_dir, auth_status, checked_at, login_expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (provider, profile) DO UPDATE SET
                    config_dir = excluded.config_dir, auth_status = excluded.auth_status,
-                   checked_at = excluded.checked_at""",
+                   checked_at = excluded.checked_at, login_expires_at = excluded.login_expires_at""",
                 (
                     provider,
                     profile,
                     str(config_dir) if config_dir else None,
                     {True: "ok", False: "expired", None: "unknown"}[status],
                     time(),
+                    refused_at,
                 ),
             )
 
@@ -396,13 +400,11 @@ class RuntimeState:
         with self._connect() as db:
             for observation in observations:
                 remaining, resets_at = observation.remaining, observation.resets_at
-                if remaining is not None and not 0 <= remaining <= 1:
-                    remaining = None
                 if resets_at is not None and (
                     not math.isfinite(resets_at) or not 0 <= resets_at <= 253402300799
                 ):
                     resets_at = None
-                if observation.exhausted or remaining == 0:
+                if observation.used_up:
                     state = "exhausted"
                 elif remaining is None:
                     state = "unknown"
@@ -442,6 +444,21 @@ class RuntimeState:
                 [
                     (provider, name, status, version, verified, time())
                     for name, status in statuses.items()
+                ],
+            )
+
+
+    def model_report(self, provider: str, version: str | None, listed: dict[str, bool]) -> None:
+        """Replace the rows that say which models of the catalogue the CLI still lists."""
+        with self._connect() as db:
+            db.execute(
+                "DELETE FROM adapter_status WHERE provider = ? AND capability LIKE 'model:%'", (provider,)
+            )
+            db.executemany(
+                "INSERT INTO adapter_status VALUES (?, ?, ?, ?, NULL, ?)",
+                [
+                    (provider, f"model:{name}", "ok" if found else "unknown", version, time())
+                    for name, found in listed.items()
                 ],
             )
 

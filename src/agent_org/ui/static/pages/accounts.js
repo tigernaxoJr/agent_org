@@ -362,11 +362,14 @@ function adapterSummary(adapters, provider, keep) {
 
 function adapterWarning(adapters) {
   const version = adapters.find((a) => a.capability === "version");
-  const failing = adapters.filter((a) => a.capability !== "version" && a.state !== "ok");
+  const off = adapters.filter((a) => a.capability !== "version" && a.state !== "ok");
+  const retired = off.filter((a) => a.capability?.startsWith("model:"));
+  const failing = off.filter((a) => !retired.includes(a));
   const lines = [];
   if (version?.state === "changed") lines.push(`目前的版本是 ${version.cli_version ?? "未知"}，已驗證的版本是 ${version.verified_with ?? "未知"}。這個服務的功能可能受限。`);
   else if (version?.state === "unknown") lines.push("無法確認服務工具的版本。系統暫時不會將任務交給這個服務。");
   if (failing.length) lines.push(`未啟用的能力：${failing.map((a) => label(CAPABILITY_LABEL, a.capability)).join("、")}`);
+  if (retired.length) lines.push(`這個服務的模型清單裡已經沒有：${retired.map((a) => a.capability.slice(6)).join("、")}。請到職位頁改選其他模型，或更新 runner/providers.yaml。`);
   if (!lines.length) return null;
   return h("div", { class: "banner tone-warn" }, icon("alert", 16), h("div", null, ...lines.map((line) => h("div", null, line))));
 }

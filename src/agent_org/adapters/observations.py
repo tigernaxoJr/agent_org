@@ -1,10 +1,23 @@
 """Normalize the CLI quota observations without retaining raw account metadata."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from agent_org.adapters.base import Quota
+
+# A bucket with a prefix counts only for the models of that quota group in providers.yaml.
+_BUCKETS = {
+    "primary": "5h",
+    "secondary": "7d",
+    "five_hour": "5h",
+    "seven_day": "7d",
+    "seven_day_overage_included": "7d",
+    "seven_day_opus": "opus-7d",
+    "seven_day_sonnet": "sonnet-7d",
+}
+_MINUTES = {300: "5h", 10080: "7d"}
 
 
 def _epoch(value: object) -> float | None:
@@ -54,20 +67,25 @@ def rate_windows(records: list[dict[str, Any]]) -> tuple[Quota, ...]:
             continue
         if not isinstance(payload, dict):
             continue
-        reported = payload.get("unifiedWindows", payload)
+        reported = payload.get("unifiedWindows") or payload
         if not isinstance(reported, dict):
             continue
-        for key, name in (
-            ("primary", "5h"),
-            ("secondary", "7d"),
-            ("five_hour", "5h"),
-            ("seven_day", "7d"),
-        ):
+        found = {}
+        for key, name in _BUCKETS.items():
             value = reported.get(key)
-            if isinstance(value, dict) and (quota := _window(name, value)):
-                windows[name] = quota
-        if not windows and (quota := _window("all", payload)):
-            windows["all"] = quota
+            if not isinstance(value, dict):
+                continue
+            minutes = value.get("window_minutes")
+            if quota := _window(_MINUTES.get(minutes, name) if isinstance(minutes, int) else name, value):
+                found[quota.bucket] = quota
+        # The fields beside the windows say how the service answered this request, and because of
+        # which window. One without a bucket of its own counts for the whole account.
+        quota = _window(_BUCKETS.get(str(payload.get("rateLimitType")), "all"), payload)
+        if quota and (quota.exhausted or not found):
+            if quota.resets_at is None and quota.bucket in found:
+                quota = replace(quota, resets_at=found[quota.bucket].resets_at)
+            found[quota.bucket] = quota
+        windows |= found
     return tuple(windows.values())
 
 

@@ -1,11 +1,15 @@
 """Tests for optional admin login, public origin, subpath, and .env loading."""
 
 import json
+import os
 import re
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Thread
+from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -404,6 +408,45 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
             manager.send_input(session_id, callback)
     finally:
         manager.close()
+
+
+def test_silent_login_without_a_terminal_ends_at_its_limit(tmp_path, monkeypatch):
+    """Windows relays a login through pipes, and reading a pipe blocks while the CLI is silent."""
+    from agent_org.adapters.fake import FakeAdapter
+    from agent_org.runner import web_login
+
+    monkeypatch.setattr(web_login, "sys", SimpleNamespace(platform="win32"))
+    (taskkill := tmp_path / "taskkill").write_text('#!/bin/sh\nkill "$4"\n', encoding="utf-8")
+    taskkill.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    manager = web_login.WebLoginManager(timeout_seconds=0.2)
+    session = manager.start(
+        tmp_path / "runtime", FakeAdapter([]), "default",
+        command=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    try:
+        deadline = monotonic() + 5
+        while (last := manager.status(session["id"]))["status"] == "running" and monotonic() < deadline:
+            sleep(0.05)
+        assert last["status"] == "error" and "登入逾時" in last["error"]
+    finally:
+        manager.close()
+
+
+def test_install_runs_the_command_file_of_npm_without_our_secrets(tmp_path, monkeypatch):
+    """Windows has npm.cmd, which cannot be started as ``npm``."""
+    from agent_org.runner import web_login
+
+    npm = tmp_path / "npm.cmd"
+    npm.write_text(
+        "@echo %* %ORG_ADMIN_PASSWORD%\n" if os.name == "nt" else '#!/bin/sh\necho "$@" $ORG_ADMIN_PASSWORD\n',
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+    monkeypatch.setattr(web_login.shutil, "which", lambda name, path: str(npm) if name == "npm" else None)
+    monkeypatch.setenv("ORG_ADMIN_PASSWORD", "server-secret")
+    assert web_login.install_cli("codex").split()[:3] == ["install", "-g", "@openai/codex"]
+    assert "server-secret" not in web_login.install_cli("codex")
 
 
 def test_install_cli_endpoint_validates_provider_and_refreshes(tmp_path, monkeypatch):

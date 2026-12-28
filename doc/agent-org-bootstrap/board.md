@@ -56,7 +56,7 @@ outcome: done                     # done | blocked；完成或轉 blocked 時補
 review_skipped: true              # 關閉獨立審查時，通過自動檢查並完成的卡片
 ```
 
-卡片被打回時必須附上 `lesson`（一兩句「下次要注意什麼」，見 [retrieval.md](retrieval.md)）：
+卡片被打回時必須附上 `lesson`（一兩句「下次要注意什麼」，見 [retrieval.md](retrieval.md)）。執行本身失敗（例如逾時）時沒有：
 
 ```yaml
 lesson:

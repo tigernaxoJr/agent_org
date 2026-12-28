@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from agent_org.adapters._process import child_env
 from agent_org.board import Board
 from agent_org.config import PROJECT_ID, Project, load_effective_projects
 from agent_org.roles_admin import append_audit
@@ -52,7 +53,7 @@ def _clone_repo(url: str, destination: Path) -> Path:
             raise ValueError(f"工作區資料夾 {destination.name} 已存在，請換一個專案代號或選擇本機資料夾。")
     destination.parent.mkdir(parents=True, exist_ok=True)
     existed = destination.exists()
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = child_env(GIT_TERMINAL_PROMPT="0")
     try:
         result = subprocess.run(
             ["git", "clone", "--", url, str(destination)],

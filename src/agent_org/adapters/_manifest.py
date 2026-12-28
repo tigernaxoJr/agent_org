@@ -33,6 +33,9 @@ _CAPABILITIES = {member.value: member for member in Capability} | {
     "mcp_inline": Capability.MCP_STDIO,
 }
 _HELP_FLAG = re.compile(r"(?<![\w-])--?[a-zA-Z][\w-]*")
+# A reminder on standard error, which is not the reason why a run ended.
+_NOTICE = re.compile(r"(?!\s*error\b).*(?:\bwarning\b|\bdeprecated\b|--effort)", re.IGNORECASE)
+_FAILURE_LENGTH = 500
 # Broken input for a JSON parser. Deep nesting raises RecursionError.
 _JSON_ERRORS = (ValueError, RecursionError)
 
@@ -160,6 +163,31 @@ def _pick(record: object, path: str) -> object:
     return record
 
 
+def _said(record: dict[str, Any], paths: Sequence[str]) -> list[str]:
+    """What an event says about a failure, with the most telling text first."""
+    values = [_pick(record, path) for path in paths]
+    return [
+        "; ".join(map(str, value)) if isinstance(value, list)
+        else value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        for value in values if value
+    ]
+
+
+def _explanation(text: str) -> str:
+    """The words of a CLI for a person: one short paragraph without secrets and reminders."""
+    from agent_org.api.http import _public_text  # That module imports the adapters.
+
+    if len(text) > 4000:
+        # Without the first word, which may be the rest of a secret that is no longer recognizable.
+        text = re.sub(r"^\S*", "", text[-4000:])
+    lines = "\n".join(line for line in text.splitlines() if not _NOTICE.match(line))
+    words = " ".join((_public_text(lines) or "").split())
+    if len(words) <= _FAILURE_LENGTH:
+        return words
+    half = _FAILURE_LENGTH // 2
+    return f"{words[:half]} … {words[-half:]}"
+
+
 def parse_model_list(text: str, spec: Mapping[str, Any]) -> tuple[ModelOption, ...]:
     """Parse ``list_models`` output: ``tsv`` (name, label per line) or ``json``."""
     options: dict[str, ModelOption] = {}
@@ -234,7 +262,7 @@ class ManifestAdapter:
     def _env(
         self, config_dir: Path | None, git_safe_dirs: Sequence[Path] = (),
     ) -> dict[str, str]:
-        env = os.environ.copy()
+        env = _process.child_env()
         if git_safe_dirs:
             # A sandboxed process may run git as another Windows user, which git rejects
             # as dubious ownership. Trust only the named worktrees through the environment.
@@ -527,7 +555,7 @@ class ManifestAdapter:
         failure = not records and completed.returncode == 0
         compactions = 0
         message = None
-        errors = [completed.stderr]
+        ended: list[str] = []  # What the event that ended the run says.
         for record in records:
             event = record.get("type")
             item = record.get("item")
@@ -558,25 +586,20 @@ class ManifestAdapter:
                 status is not None and status != rules.get("success_value", False)
             )
             if failed:
-                failure = True
-                if keys := rules.get("error_text_keys"):
-                    errors.extend(str(record[key]) for key in keys if key in record)
-                else:
-                    errors.append(json.dumps(record))
-            elif event is not None and event == rules.get("success_event"):
-                failure = False
-                errors = [completed.stderr]
-        error = None
-        if failure or completed.returncode:
-            if not records:
-                errors.append(completed.stdout)
-            error = self._classify("\n".join(errors))
+                failure, ended = True, _said(record, rules["error_text_keys"]) or ended
+            elif status is not None or (event is not None and event == rules.get("success_event")):
+                failure, ended = False, []
+            elif isinstance(item, dict):
+                ended = []  # The turn went on, so the error before this was only a retry.
         cumulative = bool(rules["cumulative"])
         usage = (
             None if cumulative else total
         ) if request.persistent_accounting else self._per_call_usage(request, session, total)
         rollout = self._rollout_records(request, session)
         quota = rate_windows(records) or rate_windows(rollout)
+        error = explanation = None
+        if failure or completed.returncode:
+            error, explanation = self._failure(request, completed, ended, bool(records), quota)
         unknown = () if failure or completed.returncode or total is not None else (Capability.USAGE_PER_CALL,)
         observed_at = time()
 
@@ -603,7 +626,7 @@ class ManifestAdapter:
             model=request.model, cli_version=self._cli_version,
             usage_cumulative=total if cumulative else None,
             compactions=compactions, quota=quota, unknown_capabilities=unknown,
-            message=message,
+            message=message, failure=explanation,
             phase_split=split,
         )
         measured = total if cumulative and request.session_id is None else usage
@@ -628,6 +651,27 @@ class ManifestAdapter:
                 continue
             return _objects(raw, "jsonl")
         return []
+
+    def _failure(
+        self, request: RunRequest, completed: subprocess.CompletedProcess[str], ended: list[str],
+        readable: bool, quota: Sequence[Quota],
+    ) -> tuple[RunError, str]:
+        """Why a run failed. Only what ended it counts, not a problem that it got over before."""
+        if completed.returncode == _process.TIMED_OUT:
+            return RunError.TIMEOUT, f"超過時間上限（{request.timeout_seconds:g} 秒），所以停止了。"
+        if completed.returncode == _process.STOPPED:
+            return RunError.OTHER, "執行中途被停止了。"
+        # An MCP server writes to standard error as well, so this is only the second choice.
+        texts = ended or [completed.stderr if readable else f"{completed.stdout}\n{completed.stderr}"]
+        error = self._classify("\n".join(texts))
+        now = time()
+        if error is RunError.OTHER and any(
+            window.used_up and (window.resets_at is None or window.resets_at > now)
+            and ("-" not in window.bucket or window.bucket.partition("-")[0] in (request.model or ""))
+            for window in quota
+        ):
+            error = RunError.QUOTA
+        return error, _explanation(texts[0]) or f"{self.provider} 沒有說明原因（結束代碼 {completed.returncode}）。"
 
     def _classify(self, text: str) -> RunError:
         for category, patterns in self._spec["error_signatures"].items():
@@ -676,7 +720,7 @@ class ManifestAdapter:
         except (OSError, ValueError) as error:
             return RunResult(
                 exit_code=1, stderr=str(error), error=RunError.OTHER, model=request.model,
-                cli_version=self._cli_version,
+                cli_version=self._cli_version, failure=_explanation(str(error)),
             )
         return self._result(request, completed, started_at)
 

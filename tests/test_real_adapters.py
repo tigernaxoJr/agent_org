@@ -19,6 +19,8 @@ from agent_org.adapters.claude import create_adapter as claude
 from agent_org.adapters.codex import create_adapter as codex
 from agent_org.adapters.outbox import read_outbox, save_reply_messages
 from agent_org.adapters.registry import default_registry
+from agent_org.runner.web_login import _profile_env
+from agent_org.runner.worktree import git
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -41,6 +43,30 @@ def test_capture_streams_before_the_process_exits_and_can_cancel(tmp_path):
     )
     assert result.returncode == 130
     assert lines == ["ready"] and result.stdout.strip() == "ready"
+
+
+def test_helper_that_keeps_the_output_open_does_not_hold_the_caller(tmp_path, monkeypatch):
+    monkeypatch.setattr(_process, "_DRAIN_SECONDS", 0.5)
+    helper = "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'], start_new_session=True)"
+    began = time.monotonic()
+    result = _process.capture(
+        [sys.executable, "-c", f"import subprocess, sys; print('answer', flush=True); {helper}"],
+        tmp_path, dict(os.environ), 30, on_stdout=lambda line: None,
+    )
+    assert (result.returncode, result.stdout.strip()) == (0, "answer")
+    assert time.monotonic() - began < 7
+
+
+def test_no_started_program_gets_the_secrets_of_the_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORG_ADMIN_PASSWORD", "server-secret")
+    monkeypatch.setenv("ORG_OIDC_CLIENT_SECRET", "server-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "for-the-cli")
+    # Git runs a shell alias the way it runs the hooks of a project.
+    environments = [
+        git(tmp_path, "-c", "alias.environment=!env", "environment").stdout,
+        str(claude()._env(None)), str(_profile_env(codex(), None)),
+    ]
+    assert all("for-the-cli" in text and "server-secret" not in text for text in environments)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows job object")
@@ -552,9 +578,39 @@ def test_agy_outbox_and_unsupported_write_scope(process, tmp_path):
     assert len(calls) == 1
 
 
+def ended(provider, text):
+    """The last event of a run that this CLI gave up with these words."""
+    return json.dumps(
+        {"type": "turn.failed", "error": {"message": text}} if provider is codex
+        else {"type": "result", "is_error": True, "result": text}
+    )
+
+
 @pytest.mark.parametrize(
     ("factory", "code", "stdout", "stderr", "expected"),
     [
+        (codex, 1, ended(codex, (
+            "Your access token could not be refreshed because your refresh token was revoked. "
+            "Please log out and sign in again."
+        )), "", RunError.AUTH),
+        (codex, 1, ended(codex, "unexpected status 401 Unauthorized: Unknown error"), "", RunError.AUTH),
+        (claude, 1, ended(claude, "Failed to authenticate: OAuth session expired and could not be refreshed"),
+         "", RunError.AUTH),
+        (claude, 1, ended(claude, 'API Error: 401 {"error":{"type":"authentication_error"}} · Please run /login'),
+         "", RunError.AUTH),
+        (codex, 1, ended(codex, "You\u2019ve hit your usage limit. Upgrade to Pro or try again at 3:05 PM."),
+         "", RunError.QUOTA),
+        (claude, 1, ended(claude, "You've hit your limit · resets 3pm (Asia/Taipei)"), "", RunError.QUOTA),
+        # The service may report the limit as data only.
+        (claude, 1, json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "five_hour", "resetsAt": time.time() + 900,
+        }}) + "\n" + ended(claude, "API Error"), "", RunError.QUOTA),
+        # Another program on standard error, or an error the CLI got over, did not end the run.
+        (codex, 1, ended(codex, "stream disconnected before completion"),
+         "The github MCP server is not logged in", RunError.OTHER),
+        (codex, 1, ('{"type":"error","message":"Reconnecting... 1/5 (Rate limit reached)"}\n'
+         '{"type":"item.completed","item":{"type":"agent_message","text":"Working."}}'), "panicked", RunError.OTHER),
+        (codex, 124, '{"type":"error","message":"Reconnecting... 1/5 (Rate limit reached)"}', "", RunError.TIMEOUT),
         (codex, 1, "", recorded("codex", "busy.stderr"), RunError.SESSION_BUSY),
         (codex, 1, "", "Error: Not logged in", RunError.AUTH),
         (claude, 1, '{"type":"result","is_error":true,"result":"Not logged in"}', "", RunError.AUTH),
@@ -575,6 +631,20 @@ def test_error_classification(process, tmp_path, factory, code, stdout, stderr, 
     assert result.error == expected
     assert result.usage is None
     assert bool(result.exit_code) == bool(expected)
+
+
+def test_failure_says_what_the_cli_said_without_secrets_and_reminders(process, tmp_path):
+    _, outputs = process
+    request = RunRequest("task", tmp_path, 60)
+    reminder = "warning: model_reasoning_effort is deprecated, use --effort\n"
+    outputs.append((1, ended(codex, "Incorrect API key provided: sk-abc123def456"), reminder))
+    assert codex().run_headless(request).failure == "Incorrect API key provided: [redacted]"
+    outputs.append((1, "", f"{reminder}Error: no such model\n"))
+    assert codex().run_headless(request).failure == "Error: no such model"
+    outputs.append((1, "", reminder))
+    assert "結束代碼 1" in codex().run_headless(request).failure
+    outputs.append((124, ended(claude, "x"), ""))
+    assert "超過時間上限（60 秒）" in claude().run_headless(request).failure
 
 
 def test_interactive_inherits_terminal(monkeypatch, tmp_path):

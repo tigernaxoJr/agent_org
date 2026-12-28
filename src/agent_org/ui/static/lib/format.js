@@ -26,6 +26,7 @@ export const ERROR_LABEL = {
   quota: "額度不足",
   session_busy: "同一段工作仍在進行",
   too_long: "內容太長",
+  timeout: "超過時間上限",
   other: "執行失敗",
 };
 

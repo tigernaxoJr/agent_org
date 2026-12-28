@@ -1,5 +1,6 @@
 """Provider-neutral Headless Runner interface and capability names."""
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -35,6 +36,7 @@ class RunError(StrEnum):
     SESSION_BUSY = "session_busy"
     BOARD_UNAVAILABLE = "board_unavailable"
     TOO_LONG = "too_long"
+    TIMEOUT = "timeout"
     OTHER = "other"
 
 
@@ -92,6 +94,16 @@ class Quota:
     resets_at: float | None = None  # UTC Unix seconds
     exhausted: bool = False
 
+    def __post_init__(self) -> None:
+        # A CLI may report more than all of a window as used, and a damaged number says nothing.
+        if self.remaining is not None:
+            value = min(1.0, max(0.0, self.remaining)) if math.isfinite(self.remaining) else None
+            object.__setattr__(self, "remaining", value)
+
+    @property
+    def used_up(self) -> bool:
+        return self.exhausted or self.remaining == 0
+
 
 @dataclass(frozen=True)
 class ModelOption:
@@ -128,6 +140,8 @@ class RunResult:
     unknown_capabilities: tuple[Capability, ...] = ()
     retrieval: tuple[dict[str, Any], ...] = ()
     message: str | None = None
+    # Why a failed run ended, for a person: what the CLI said, shortened and without secrets.
+    failure: str | None = None
     phase_split: PhaseSplit = PhaseSplit()
 
 

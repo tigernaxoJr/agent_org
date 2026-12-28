@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, replace
 from functools import partial
 from hashlib import sha256
@@ -38,7 +38,14 @@ from agent_org.attachments import (
     format_inputs_prompt,
     stage_inputs,
 )
-from agent_org.board import Board, Card, InvalidTransition, RunLog, TemporaryFailure
+from agent_org.board import (
+    MAX_FREE_REQUEUES,
+    Board,
+    Card,
+    InvalidTransition,
+    RunLog,
+    TemporaryFailure,
+)
 from agent_org.config import (
     Project,
     RunnerConfig,
@@ -178,6 +185,24 @@ def _summary(text: str) -> str:
 
 def _unsure(reason: str) -> dict[str, str]:
     return {"status": "unsure", "reason": reason}
+
+
+def _ended(directory: Path) -> str:
+    """Why the CLI of a run ended, or an empty text if it left no word."""
+    for name in ("failure.txt", "stderr.log"):
+        with suppress(OSError):
+            return _summary((directory / name).read_text(encoding="utf-8"))
+    return ""
+
+
+def _give_up(reason: Literal["auth", "quota"], route: Route, directory: Path) -> str:
+    """What a person has to do when a CLI turns the same card down again and again."""
+    account = f"{route.adapter.provider}/{route.profile}"
+    advice = (
+        f"{account} 的登入已失效。請到帳號頁重新登入" if reason == "auth"
+        else f"{account} 的額度用完了。請等額度恢復，或到職位頁改用其他服務"
+    )
+    return f"{advice}，再重新開始這個任務（已經連續 {MAX_FREE_REQUEUES + 1} 次不能執行）。\n{_ended(directory)}"
 
 
 def _wip(card: Card) -> str:
@@ -905,7 +930,14 @@ class Runner:
                 run_id,
                 reason=temporary,
                 retry_at=time() + POLL_SECONDS if temporary == "session_busy" else None,
+                give_up=None if temporary == "session_busy" else _give_up(
+                    temporary, route, self.config.runtime_root / "runs" / run_id
+                ),
             )
+            if queued["state"] == "blocked":
+                self._index_card(card_id)
+                self._cleanup(worktree, save=_wip(card))
+                return True
             if temporary in ("auth", "quota"):
                 alternative, reset_at = self.router.select(role, queued, worktree.path)
                 if alternative is None:
@@ -1164,6 +1196,9 @@ class Runner:
         _persist(lambda: self.store.record_run(run_id, log))
         _write_log(directory / "stdout.log", result.stdout)
         _write_log(directory / "stderr.log", result.stderr)
+        if result.failure:
+            LOG.warning("Run %s of card %s failed (%s): %s", run_id, card_id, result.error, result.failure)
+            _write_log(directory / "failure.txt", f"執行失敗：{result.failure}")
         if not interrupted:
             self._observe(route, run_id, result)
         if withdrawn:
@@ -1211,7 +1246,7 @@ class Runner:
             # Ends the whole process tree, so a server that a test left behind cannot
             # keep the output open or the worktree in use.
             result = _process.capture(
-                command, worktree.path, dict(os.environ), CHECK_TIMEOUT,
+                command, worktree.path, _process.child_env(), CHECK_TIMEOUT,
                 cancelled=self._interrupted.is_set,
             )
         except OSError as error:
@@ -1247,13 +1282,7 @@ class Runner:
                 or run["error_kind"]
                 or not run["base_head"]
             ):
-                stderr = directory / "stderr.log"
-                summary = (
-                    _summary(stderr.read_text(encoding="utf-8"))
-                    if stderr.is_file()
-                    else ""
-                )
-                raise ValueError(summary or "執行者沒有正常結束，也沒有留下錯誤訊息。")
+                raise ValueError(_ended(directory) or "執行者沒有正常結束，也沒有留下錯誤訊息。")
             baseline = run["base_head"]
             if run["read_only"]:
                 if not run["submission"]:
@@ -1447,7 +1476,9 @@ class Runner:
             if result.exit_code == 0
             and result.error is None
             and not (result.resumed or result.forked)
-            else None if unavailable else _unsure(_REVIEW_FAILED)
+            else None if unavailable else _unsure(
+                _REVIEW_FAILED + (f"\n執行失敗：{result.failure}" if result.failure else "")
+            )
         )
         self.store.record_run(
             review_id,
@@ -1542,11 +1573,13 @@ class Runner:
 
     def _reject(self, card: Card, worktree: Worktree, failures: list[str]) -> None:
         card_id = card["id"]
+        failed = (self.store.get_run(card["run_id"]) or {}).get("error_kind")
         final = self.store.reject(
             card_id,
             card["run_id"],
             reason="\n".join(failures),
-            lesson={
+            # A login or a time limit says nothing about the work.
+            lesson=None if failed else {
                 "summary": f"Resolve the verification failure before resubmitting: {failures[0]}",
                 "applies_to": {
                     "paths": card["scope"]["paths"],

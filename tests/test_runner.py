@@ -35,7 +35,9 @@ from agent_org.api.http import _response
 from agent_org.board import Board, InvalidTransition, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
+from agent_org.index import KnowledgeIndex
 from agent_org.mcp_server import create_server
+from agent_org.runner import providers
 from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.outbox import ingest
@@ -269,23 +271,25 @@ def test_chat_outbox_can_create_a_schedule(org_repo, card):
     assert not runner.store.list()
 
 
-def test_setup_runs_in_worktree_before_agent(org_repo, card):
+def test_setup_runs_in_worktree_before_agent(org_repo, card, monkeypatch):
     class SetupAdapter(CommitAdapter):
         def run_headless(self, request, *, tools=None):
             assert (request.cwd / "setup-marker").read_text() == "ready"
             (request.cwd / "setup-marker").unlink()
             return super().run_headless(request, tools=tools)
 
+    monkeypatch.setenv("ORG_ADMIN_PASSWORD", "server-secret")
     runner = _runner(org_repo, SetupAdapter(passing=True))
     project = runner.projects[card["project"]]
     runner.projects[project.id] = replace(project, setup=_python_command(
-        "from pathlib import Path; Path('setup-marker').write_text('ready'); print('installed')"
+        "import os; from pathlib import Path; Path('setup-marker').write_text('ready'); "
+        "print('installed', os.environ.get('ORG_ADMIN_PASSWORD'))"
     ))
     runner.store.create_card(card)
     runner.run_once()
     assert runner.store.get(card["id"])["state"] == "done"
     run = runner.store.runs_for_card(card["id"])[0]
-    assert "installed" in (Path(run["artifact_path"]) / "setup.log").read_text()
+    assert "installed None" in (Path(run["artifact_path"]) / "setup.log").read_text()
     assert not (org_repo[1] / "setup-marker").exists()
 
 
@@ -1206,6 +1210,46 @@ def test_quota_denial_goes_to_waiting_capacity_without_rejection(org_repo, card)
         row["source"] == f"run:{run['run_id']}"
         for row in api.providers(runner.store.path.parent)["buckets"]
     )
+
+
+def test_refused_login_asks_a_person_and_spends_no_retry(org_repo, card, monkeypatch):
+    class Refused(SessionProvider):
+        run_headless = FakeAdapter.run_headless
+
+    adapter = Refused(*[RunResult(1, error=RunError.AUTH, failure="Your refresh token was revoked.")] * 5)
+    runner = _provider_runner(org_repo, adapter)
+    runner.store.create_card(card)
+    runner.run_once()
+    runner.run_once()  # The status command still says yes, but nobody has signed in.
+    waiting = runner.store.get(card["id"])
+    assert (waiting["state"], waiting["waiting_capacity"], len(adapter.requests)) == ("queued", True, 1)
+    assert runner.store.get("provider-login-codex-default")["state"] == "queued"
+    monkeypatch.setattr(providers, "LOGIN_RETRY_SECONDS", 0)
+    for _ in range(4):
+        runner.run_once()
+    # Trying again by itself did not help, so the card waits for a person.
+    assert (runner.store.get(card["id"])["state"], len(adapter.requests)) == ("queued", 3)
+    for _ in range(2):
+        runner.store.resolve_card("provider-login-codex-default", by="person")
+        runner.run_once()
+    blocked = runner.store.get(card["id"])
+    assert (blocked["state"], blocked["retry_count"], len(adapter.requests)) == ("blocked", 0, 5)
+    reason = runner.store.history(card["id"])[-1]["reason"]
+    assert "重新登入" in reason and "refresh token was revoked" in reason
+
+
+def test_run_that_never_got_to_the_work_gives_its_reason_but_no_lesson(org_repo, card):
+    class Slow(SessionProvider):
+        run_headless = FakeAdapter.run_headless
+
+    runner = _provider_runner(org_repo, Slow(
+        RunResult(124, stderr="use --effort", error=RunError.TIMEOUT, failure="超過時間上限。")
+    ))
+    runner.store.create_card(card)
+    runner.run_once()
+    rejected = runner.store.get(card["id"])
+    assert rejected["rejections"] == ["執行失敗：超過時間上限。"]
+    assert "lesson" not in rejected and not KnowledgeIndex(runner.config.runtime_root).search("時間", kind="lesson")[1]
 
 
 def _stdio(runner, role, card=None):

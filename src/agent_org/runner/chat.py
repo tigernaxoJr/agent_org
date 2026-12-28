@@ -43,6 +43,7 @@ _RUN_ERRORS = {
     RunError.QUOTA: "{account} 的額度用完了。請改用其他服務，或等額度恢復後再送一次。",
     RunError.SESSION_BUSY: "{account} 的對話正被另一個程式使用。請稍後再送一次，或開新對話。",
     RunError.BOARD_UNAVAILABLE: "{account} 連不上 Agent Org 看板。這輪無法開卡或提出職位草稿，請再試一次。",
+    RunError.TIMEOUT: "這次對話超過時間上限，所以停止了。請把要做的事拆小一點，再送一次。",
 }
 # A probe this recent is reused, so most messages start the CLI at once.
 _PROBE_SECONDS = 60
@@ -313,7 +314,7 @@ class Chat:
                     )
                 except _TurnFailed as error:
                     reason, log = str(error), error.log or log
-                except Exception:  # Only written explanations cross HTTP.
+                except Exception:  # Only written explanations and the masked words of a CLI cross HTTP.
                     LOG.exception("Conversation turn %s failed", turn)
                 finally:
                     if status != "ok":
@@ -532,6 +533,9 @@ class Chat:
                 reason = result.stderr if result.error is RunError.TOO_LONG else (
                     _RUN_ERRORS.get(result.error or RunError.OTHER, _ERROR).format(account=account)
                 )
+                if result.failure:
+                    LOG.warning("Conversation turn %s failed (%s): %s", turn, result.error, result.failure)
+                    reason += f"\n{account} 回報：{result.failure}" if result.error is not RunError.TIMEOUT else ""
                 raise _TurnFailed(reason, log)
             notes: list[str] = []
             if not use_mcp:

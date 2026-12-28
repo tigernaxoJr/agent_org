@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 
 import pytest
 import yaml
@@ -14,6 +14,7 @@ import yaml
 from agent_org import api
 from agent_org.adapters.base import (
     Capability,
+    ModelOption,
     Quota,
     RunError,
     RunRequest,
@@ -27,7 +28,7 @@ from agent_org.api.http import _response, server
 from agent_org.board import Board, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
-from agent_org.runner.providers import ProviderRouter, Route, login
+from agent_org.runner.providers import LOGIN_RETRY_SECONDS, ProviderRouter, Route, login
 from agent_org.runner.sessions import execute_session
 from agent_org.state import RuntimeState, Session, SessionKey, provider_records
 
@@ -406,6 +407,89 @@ def test_login_card_closes_and_reopens_with_the_login(tmp_path):
         ]
 
 
+def test_refused_login_stays_expired_until_somebody_signs_in(tmp_path, monkeypatch):
+    """`auth status` only sees that a login is stored, so it still says yes after a refused run."""
+    adapter = Probed()
+    store = Board(tmp_path / "runtime" / "board.db")
+    router = _router(tmp_path, {"codex": adapter}, store)
+    router.refresh()
+    route = Route(adapter, adapter.capabilities, "default", None, None, None, None, False, False)
+
+    def status():
+        router.refresh()
+        return router.state.accounts("codex")[0]["auth_status"]
+
+    def refuse():
+        router.observe(route, "run", RunResult(1, error=RunError.AUTH), retry_at=time() + 60)
+        return status()
+
+    assert refuse() == "expired"
+    assert store.get("provider-login-codex-default")["state"] == "queued"
+    assert login(tmp_path / "runtime", router.registry, "codex", "default") and status() == "ok"
+    # A person closes the request, for example after signing in from their own terminal.
+    assert refuse() == "expired"
+    store.resolve_card("provider-login-codex-default", by="person")
+    assert status() == "ok"
+    # Nobody told us, but the login may work again.
+    assert refuse() == "expired"
+    later = time() + LOGIN_RETRY_SECONDS
+    monkeypatch.setattr("agent_org.runner.providers.time", lambda: later)
+    assert status() == "ok"
+
+
+def test_one_broken_cli_or_model_entry_does_not_stop_the_others(tmp_path, card):
+    def broken():
+        raise RuntimeError("no such setting")
+
+    (tmp_path / "runner").mkdir()
+    (tmp_path / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex: {tiers: {low: {model: a}, medium: {model: a}}}\n"
+        "  claude: {tiers: {medium: {}}}\n", encoding="utf-8",
+    )
+    router = _router(tmp_path, {"codex": Probed(), "claude": Probed("claude")})
+    router.registry.register("agy", broken)
+    router.refresh()
+    router.refresh()  # A good probe of claude does not hide its invalid entry.
+    assert "providers.yaml" in router.problems["claude"] and "agy" in router.problems["agy"]
+    router.enabled["agy"] = "1.2.3", Probed.capabilities
+    role = {
+        "id": "worker", "version": "1", "tools": {"allow": [], "deny": []}, "session": {"reuse": "none"},
+        "routing": {"allowed_cli": list(PROVIDERS), "preferred_cli": "agy", "fallback_cli": "claude",
+                    "model_tier": "medium"},
+    }
+    route, _ = router.select(role, {**card, "scope": {"paths": []}}, tmp_path)
+    assert route.adapter.provider == "codex"
+    assert "no such setting" in router.problems["agy"]
+
+
+def test_probe_notes_models_that_the_cli_no_longer_lists(tmp_path):
+    class Listing(Probed):
+        def list_models(self):
+            self.calls.append("models")
+            return (ModelOption("new"), ModelOption("default", resolved="claude-opus-9"))
+
+    (tmp_path / "runner").mkdir()
+    (tmp_path / "runner" / "providers.yaml").write_text(
+        "tiers: [low, medium, high]\nproviders:\n  codex:\n    tiers:\n"
+        "      {low: {model: new}, medium: {model: opus}, high: {model: retired}}\n", encoding="utf-8",
+    )
+    adapter = Listing()
+    router = _router(tmp_path, {"codex": adapter})
+
+    def models():
+        rows = provider_records(tmp_path / "runtime")["adapter_status"]
+        return {row["capability"]: row["state"] for row in rows if row["capability"].startswith("model:")}
+
+    router.refresh(["codex"])
+    deadline = time() + 5
+    while not models() and time() < deadline:
+        sleep(0.02)
+    assert models() == {"model:new": "ok", "model:opus": "ok", "model:retired": "unknown"}
+    router._check_models(adapter)
+    assert adapter.calls.count("models") == 1  # Once in several hours is enough.
+    assert Capability.RUN_HEADLESS in router.enabled["codex"][1] and "codex" not in router.problems
+
+
 def test_failed_rotation_uses_the_fallback_handoff(tmp_path):
     class Agent(ProfileAdapter):
         def run_headless(self, request, *, tools=None):
@@ -499,6 +583,25 @@ def test_observed_quota_formats():
             }
         ]
     ) == (Quota("gemini-weekly", 0, cutoff),)
+
+
+def test_every_quota_window_has_its_bucket_and_the_last_reading_wins():
+    reset = datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+
+    def claude(**info):
+        return {"type": "rate_limit_event", "rate_limit_info": info}
+
+    assert rate_windows([
+        claude(status="allowed", resetsAt=reset, rateLimitType="five_hour"),
+        claude(status="rejected", resetsAt=reset, rateLimitType="five_hour"),
+        claude(status="rejected", rateLimitType="seven_day_opus", unifiedWindows={
+            "seven_day": {"utilization": 1.02, "resetsAt": reset},
+            "seven_day_opus": {"utilization": 0.9, "resetsAt": reset},
+        }),
+    ]) == (Quota("5h", None, reset, True), Quota("7d", 0, reset), Quota("opus-7d", None, reset, True))
+    assert rate_windows([{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        "primary": {"used_percent": 101, "window_minutes": 10080},
+    }}}]) == (Quota("7d", 0),)
 
 
 def test_usage_groups_measured_phases_and_keeps_legacy_usage(tmp_path, card):

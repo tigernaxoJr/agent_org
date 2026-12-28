@@ -7,6 +7,7 @@ command, and checks ``auth_status`` when it exits. The CLI handles credential st
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -14,12 +15,13 @@ import sys
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, Timer
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 from uuid import uuid4
 
+from agent_org.adapters import _process
 from agent_org.adapters.base import Adapter, Capability
 from agent_org.runner.providers import profile_directory
 from agent_org.state import RuntimeState
@@ -41,7 +43,7 @@ def install_cli(provider: str) -> str:
         raise ValueError(f"不支援安裝 {provider} CLI。")
     if os.name == "nt" and provider == "agy":
         raise ValueError("Windows 請直接依照官方安裝說明安裝 agy CLI。")
-    env = dict(os.environ)
+    env = _process.child_env()
     if os.name != "nt":
         home = env.get("HOME", "")
         if home:
@@ -50,7 +52,8 @@ def install_cli(provider: str) -> str:
             env.setdefault("npm_config_prefix", f"{home}/.local/npm")
     try:
         result = subprocess.run(
-            argv,
+            # Windows starts only .exe files by their bare name, and npm is npm.cmd.
+            [shutil.which(argv[0], path=env.get("PATH")) or argv[0], *argv[1:]],
             env=env,
             capture_output=True,
             text=True,
@@ -210,11 +213,7 @@ def _forward_browser_callback(authorization: _BrowserAuthorization, query: str) 
 
 
 def _profile_env(adapter: Adapter, config_dir: Path | None) -> dict[str, str]:
-    env = dict(os.environ)
-    env["NO_BROWSER"] = "1"
-    env["BROWSER"] = "true"
-    env["TERM"] = "dumb"
-    env["FORCE_COLOR"] = "0"
+    env = _process.child_env(NO_BROWSER="1", BROWSER="true", TERM="dumb", FORCE_COLOR="0")
     if config_dir is not None:
         manifest = getattr(adapter, "manifest", {})
         spec = manifest.get("capabilities", {}).get("config_dir") if isinstance(manifest, dict) else None
@@ -334,7 +333,10 @@ class _LoginSession:
             if sys.platform != "win32":
                 os.killpg(proc.pid, signal.SIGTERM)
             else:
-                proc.terminate()
+                # An npm package runs the real CLI as a child, which would keep the login port.
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False,
+                )
         except OSError:
             pass
         try:
@@ -470,7 +472,7 @@ class WebLoginManager:
             return
 
         proc = subprocess.Popen(
-            argv,
+            _process.program(argv, env),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -514,11 +516,13 @@ class WebLoginManager:
                             session.append(chunk.decode("utf-8", errors="replace"))
                         break
             elif proc.stdout is not None:
+                # Reading a pipe blocks while the CLI is silent, so the limit runs beside it.
+                limit = Timer(deadline - monotonic(), session.terminate, kwargs={"reason": "登入逾時，請重新再試。"})
+                limit.daemon = True
+                limit.start()
                 for chunk in iter(lambda: proc.stdout.read(1024) if proc.stdout else b"", b""):
                     session.append(chunk.decode("utf-8", errors="replace"))
-                    if monotonic() > deadline:
-                        session.terminate(reason="登入逾時，請重新再試。")
-                        break
+                limit.cancel()
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             session.terminate(reason="登入逾時，請重新再試。")
@@ -539,9 +543,11 @@ class WebLoginManager:
         auth_ok: bool | None = None
         try:
             auth_ok = session.adapter.auth_status(config_dir=session.config_dir)
-            RuntimeState(session.runtime).auth(
-                session.provider, session.profile, session.config_dir, auth_ok
-            )
+            # After a failed login the command may still see the old one, which a run may have found refused.
+            if code == 0 or auth_ok is False:
+                RuntimeState(session.runtime).auth(
+                    session.provider, session.profile, session.config_dir, auth_ok
+                )
         except (OSError, ValueError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
             LOG.warning("Could not check auth_status after web login: %s", error)
         with session.lock:

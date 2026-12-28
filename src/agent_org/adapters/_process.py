@@ -11,7 +11,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryFile
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 from typing import Any
 
@@ -26,9 +26,15 @@ _JOB_KILL_ON_CLOSE = 0x00002000
 ENDS_WITH_PARENT = os.name == "nt"
 # POSIX only: descriptors of the locks that a command keeps held if it outlives this process.
 HELD_LOCKS: ContextVar[tuple[int, ...]] = ContextVar("HELD_LOCKS", default=())
+# Exit codes of a command that did not end by itself.
+TIMED_OUT, STOPPED = 124, 130
+# To read what an ended command left in its output, which is no more than a pipe can hold.
+_DRAIN_SECONDS = 5
 _COMMAND_LINE_MAX = 32767
 _POSIX_ARGUMENT_MAX = 131072
 _NPM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:js|cjs|mjs|exe))"', re.IGNORECASE)
+# Matched by name, so that a secret we add later is covered without a change here.
+_OWN_SECRET = re.compile(r"ORG_\w*(?:PASSWORD|SECRET|TOKEN|KEY)\w*")
 
 
 class _BasicLimits(ctypes.Structure):
@@ -111,6 +117,11 @@ class _WindowsJob:
         self.kernel.CloseHandle(self.handle)
 
 
+def child_env(**changes: str) -> dict[str, str]:
+    """The environment for a command that is not our own program: ours, without the server's secrets."""
+    return {name: value for name, value in os.environ.items() if not _OWN_SECRET.fullmatch(name)} | changes
+
+
 def program(argv: list[str], env: dict[str, str]) -> list[str]:
     """Replace a CLI installed by npm with the program its .cmd shim starts.
 
@@ -165,16 +176,19 @@ def capture(
                 pass_fds=() if job else HELD_LOCKS.get(),
             )
             lines: list[bytes] = []
+            returned = Event()
             reader = None
             if on_stdout and process.stdout:
                 def read_lines() -> None:
                     assert process.stdout is not None
                     with process.stdout as pipe:
                         for line in pipe:
+                            if returned.is_set():
+                                break
                             lines.append(line)
                             on_stdout(line.decode("utf-8", errors="replace"))
 
-                reader = Thread(target=read_lines)
+                reader = Thread(target=read_lines, daemon=True)
                 reader.start()
             timed_out = stopped = False
             try:
@@ -211,14 +225,16 @@ def capture(
                         process.kill()
                     process.wait()
                     if reader:
-                        reader.join()
+                        # A helper that left the process group can hold the output open for hours.
+                        reader.join(_DRAIN_SECONDS)
+                        returned.set()
             stdout.seek(0)
             stderr.seek(0)
             error = stderr.read().decode("utf-8", errors="replace")
             if timed_out:
                 error += f"\nCommand timed out after {timeout:g} seconds.\n"
             return subprocess.CompletedProcess(
-                argv, 130 if stopped else 124 if timed_out else process.returncode,
+                argv, STOPPED if stopped else TIMED_OUT if timed_out else process.returncode,
                 (b"".join(lines) if reader else stdout.read()).decode("utf-8", errors="replace"),
                 error,
             )

@@ -22,7 +22,7 @@
 | `config_dir` | `default` 表示使用 CLI 的預設目錄（沿用使用者既有的登入）；其他值為 `<runtime_root>/profiles/<provider>/<profile>/` |
 | `auth_status` | `ok` / `expired` / `unknown` |
 | `auth_method`、`plan` | 例如訂閱登入 / 方案名稱；**不記錄 email、組織名稱** |
-| `login_expires_at`、`checked_at` | 有提供才記錄 |
+| `login_expires_at`、`checked_at` | 執行中被服務拒絕登入的時間（沒有就空白）、上次檢查的時間 |
 
 - 設定目錄不可放在系統暫存目錄下（實測有 CLI 會因此警告）。
 - CLI 不支援 `config_dir` 能力時，該 provider 只能有 `default` 一個 profile。
@@ -42,6 +42,8 @@
 2. 卡片放回 `queued`，**不算打回**。
 3. 開一張「重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
 
+登入狀態指令只看本機有沒有存登入，不知道服務已經不接受。所以執行中被拒絕後，指令就算回報已登入，profile 仍是 `expired`，直到有人從帳號頁或用 `org login` 登入成功，或把那張卡標為已處理。都沒有的話，10 分鐘後再試一次，因為使用者也可能在別處登入了。同一個 profile 連續 3 次執行都被拒絕，就不再自己試，卡片留在 `queued` 等人登入。
+
 主動探測確認登入失效時也會開卡。同一 provider/profile 共用一張 `human_action` 卡：探測到登入恢復就自動完成，再次失效時重新開啟同一張。探測沒有明確結果時沿用上次的登入狀態。
 
 ## 模型目錄：`runner/providers.yaml`
@@ -58,6 +60,9 @@ providers:
       medium: {model: gpt-6.2-sol,   effort: medium}
       low:    {model: gpt-6.1-terra, effort: low}
   claude:
+    quota_groups:                    # 有些額度只限制某一種模型
+      opus: ['*opus*']
+      sonnet: ['*sonnet*']
     tiers:
       high:   {model: opus}
       medium: {model: sonnet}
@@ -73,7 +78,8 @@ providers:
 ```
 
 - 模型對應只是範例，實際以使用者的政策為準。
-- 有 `list_models` 能力的 CLI，Runner 定期檢查目錄裡的模型是否仍存在；不存在就標記該等級不可用，並提醒人更新目錄。
+- 有 `list_models` 能力而且已登入的 CLI，檢查服務時順便比對目錄裡的模型是否還在它的清單上，最多每 6 小時一次。不在清單上就在帳號頁提醒人改選，但不會因此停止派工。CLI 列不出清單時不下結論。職位自己指定的模型不在比對範圍。
+- `providers.yaml` 的某個項目有錯，或某個 CLI 的 adapter 出錯時，只停用那一個服務，其他照常。原因寫在伺服器紀錄，沒有其他服務可用時也會寫在對話裡。
 
 ## 額度：`provider_status` 表（runtime `state.db`）
 
@@ -87,7 +93,7 @@ providers:
 | `state` | `ok` / `low` / `exhausted` / `unknown`；門檻寫在 `runner/config.yaml` |
 | `source`、`observed_at` | `run:<run_id>` 或 `probe`，以及觀察時間 |
 
-一個模型可用，必須它所屬的**每一個**桶（例如 5 小時與每週）都不是 `exhausted`。
+一個模型可用，必須它所屬的**每一個**桶（例如 5 小時與每週）都不是 `exhausted`。名稱帶前綴的桶（例如 `gemini-weekly`、`opus-7d`）只限制 `quota_groups` 裡同名的那組模型，其他桶限制整個帳號。同一個桶以最後一次的讀數為準。
 
 ## 路由：等級到實際模型
 
@@ -118,12 +124,18 @@ providers:
 
 | 狀況（由 adapter 的 `error_signatures` 辨識） | Runner 的處理 | 打回次數 |
 |---|---|---|
-| 未登入 | profile 標 `expired`，開卡請人登入 | 不計 |
-| 額度用完 | 桶標 `exhausted` 到 `resets_at`，卡片回 `queued` 改派 | 不計 |
+| 未登入、登入過期或被撤銷 | profile 標 `expired`，開卡請人登入 | 不計 |
+| 額度用完 | 桶標 `exhausted` 到 `resets_at`（不知道時間就一分鐘後再試），卡片回 `queued` 改派 | 不計 |
 | session 忙碌（另一個寫入者） | 卡片回 `queued`（見 [session.md](session.md#lease-與併發)） | 不計 |
 | 提示詞超過命令列上限，截短後仍放不下 | 不啟動 CLI，卡片轉 `blocked` 並說明原因 | 不計 |
+| 超過職位的時間上限 | 一般失敗，原因寫明是逾時 | 計入 |
 | 正常結束但輸出讀不出任何紀錄 | 一般失敗 | 計入 |
 | 無法辨識的失敗 | 一般失敗 | 計入 |
+
+- 只看結束這次執行的那個事件。CLI 自己重試成功的錯誤，以及其他程式（例如使用者掛的 MCP server）印在 stderr 的訊息都不算。沒有這種事件時才看 stderr。
+- 文字看不出原因，但 CLI 回報的額度已經用盡時，算額度用完。
+- 同一張卡連續 5 次因為同一個原因（未登入，或額度用完）沒做成，就轉 `blocked` 並寫明原因，等人處理後再重新開始。
+- CLI 說的失敗原因會遮蔽敏感資訊並縮短，寫進 `runs/<run_id>/failure.txt`、打回原因、對話的錯誤說明與伺服器紀錄。執行本身失敗的卡沒有做出可以檢討的東西，所以不寫 `lesson`。
 
 ## 寫入能力
 

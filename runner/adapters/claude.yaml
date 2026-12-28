@@ -82,10 +82,10 @@ capabilities:
   isolate_user_config:
     args: [--setting-sources, '', --strict-mcp-config]
   error_signatures:
-    auth: ['not logged in', 'authentication required', 'invalid api key']
-    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed| exceeded| reached)']
+    auth: ['not logged in', 'authentication required', 'invalid api key', 'failed to authenticate', 'authentication_error', 'api error: 401', 'login (?:has )?expired', 'session has expired', 'token (?:has (?:been )?|is )?(?:expired|revoked|no longer valid)', 'run /login', 'claude auth login', 'sign in again']
+    quota: ['usage limit (?:reached|exceeded)', 'quota (?:exceeded|exhausted)', 'rate.limit(?:ed|_error| exceeded| reached)', 'hit your [^.\n]{0,60}limit', 'spend limit reached', 'monthly usage limit', 'out of (?:extra usage|usage credits)', 'credit balance (?:is )?too low', 'api error: 429']
     session_busy: ['session (?:is )?(?:busy|locked|already in use)']
 notes:
   - acceptEdits controls file tools. Bash breaks the workspace write boundary.
   - Resumed sessions can retain the original system prompt snapshot.
-  - Quota and session busy signatures are conservative fallbacks and are not verified.
+  - The auth and quota wordings come from the program file of 2.1.358 and were not seen live. The session busy signature is a guess.

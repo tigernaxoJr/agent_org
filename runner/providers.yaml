@@ -6,6 +6,9 @@ providers:
       medium: {model: gpt-6.2-sol, effort: medium}
       low: {model: gpt-6.1-terra, effort: low}
   claude:
+    quota_groups:
+      opus: ['*opus*']
+      sonnet: ['*sonnet*']
     tiers:
       high: {model: opus}
       medium: {model: sonnet}
