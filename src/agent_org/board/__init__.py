@@ -1047,13 +1047,13 @@ class Board:
             return [row["id"] for row in self._dependents(db, card_id)]
 
     def open_role_requests(self, role_id: str) -> builtins.list[str]:
-        """Unanswered cards that ask a person for this role."""
+        """Unanswered cards that ask a person for this role. A description may name others that it works with."""
         name = re.compile(rf"(?<![a-z0-9-]){re.escape(role_id)}(?![a-z0-9-])")
         with self._connect() as db:
             return [row["id"] for row in db.execute(
-                """SELECT id, title, description FROM cards
+                """SELECT id, title FROM cards
                    WHERE kind = 'role_request' AND state IN ('queued', 'blocked') ORDER BY rowid"""
-            ) if name.search(f"{row['title']}\n{row['description']}")]
+            ) if name.search(row["title"])]
 
     def holds(self, card_id: str, run_id: str) -> bool:
         """Whether a run still has its card, which a person can take back at any time."""
@@ -1398,6 +1398,16 @@ class Board:
             row = db.execute(
                 """SELECT r.request_id FROM request_revisions AS r
                    JOIN chat_messages AS m USING (run_id) WHERE m.turn = ?""", (turn,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def request_at(self, moment: float) -> str | None:
+        """The request that the orchestrator worked on at that time. It has only one turn at a time."""
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT COALESCE(r.request_id, 'c' || m.turn) FROM chat_messages AS m
+                   LEFT JOIN request_revisions AS r USING (run_id)
+                   WHERE m.role = 'user' AND m.at <= ? ORDER BY m.turn DESC LIMIT 1""", (moment,)
             ).fetchone()
             return row[0] if row else None
 

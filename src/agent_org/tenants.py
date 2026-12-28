@@ -171,6 +171,7 @@ class Gateway:
         raw_path = agent_path(
             self.config.local_path(request.scope["raw_path"].decode("latin-1")),
             authorization,
+            headers.get("sec-fetch-site"),
         )
         path = unquote(raw_path)
         if path == "/healthz":

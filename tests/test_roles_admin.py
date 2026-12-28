@@ -11,7 +11,7 @@ import yaml
 
 from agent_org import api
 from agent_org.api.actions import ActionError, Actions
-from agent_org.board import Board
+from agent_org.board import Board, RunLog
 from agent_org.config import read_yaml
 from agent_org.mcp_server import create_server
 from agent_org.roles_admin import atomic_write, propose_role, role_registry_lock
@@ -51,7 +51,10 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
     server = create_server(store, root, "orchestrator", "chat")
     tools = server.tools
     assert "propose_role" in tools
-    server.call("propose_role", {"spec": spec})
+    turn, run_id = store.begin_chat("human:somebody", "每月審帳單")
+    assert "next" in server.call("propose_role", {"spec": spec})
+    store.finish_chat("human:somebody", turn, run_id, "ok", "等你核准", RunLog(exit_code=0), None)
+    store.begin_chat("human:somebody", "別的事")
     directory = root / "runner" / "roles" / "billing-review"
     draft = read_yaml(directory / "role.yaml")
     assert draft["status"] == "draft"
@@ -66,11 +69,12 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
         "target": "role:billing-review", "detail": {"version": "1"},
     }
     said = []
-    actions = Actions(store, root, chat=SimpleNamespace(send=lambda text, **_: said.append(text)))
+    actions = Actions(store, root, chat=SimpleNamespace(send=lambda text, request: said.append((text, request))))
     assert actions.audit()[0]["who"] == "orchestrator"
     approved = actions.approve_role("billing-review")
-    # The orchestrator proposed it for some work, so it hears that the work can go on.
-    assert (approved["status"], approved["continued"]) == ("active", True) and "billing-review" in said[0]
+    # The orchestrator proposed it for some work, so that work goes on, and not as a new request.
+    assert (approved["status"], approved["continued"]) == ("active", True)
+    assert "billing-review" in said[0][0] and said[0][1] == f"c{turn}"
     assert validate_files(root, []) == []
 
 

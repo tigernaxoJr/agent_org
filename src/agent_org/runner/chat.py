@@ -58,6 +58,7 @@ _WORKFLOW = """## 調度工作流程
 使用 Agent Org 的看板工具落實使用者的交辦。像「開始做」、「盯進度」或把前面談好的事付諸執行，
 都是交辦。先查現有卡片。立即交辦的目標專案和下一步已清楚時，這一輪就開卡並回報系統給的編號。
 若下一步需要使用者自己辦理，開一張 human_action 卡交給使用者，role_id 填 orchestrator。
+核准職位例外，不要為它開卡：系統會請使用者核准，核准後自動請你在同一件工作接著安排。
 若有可交給 AI 的工作，就選合適的啟用職位。缺合適職位時，依 role-design 提交草稿，讓使用者核准。
 已有合適的待核准草稿就指出它。可以先開待人處理的卡；執行卡須等對應職位啟用。
 如果還無法確定是哪個已登記的專案，先問一個問題確認專案，再開卡。若專案尚未建立，
@@ -148,8 +149,10 @@ class Chat:
             with self._lock() as locked:
                 if locked:
                     self.store.recover_chat(self.lane)
-                    rows, latest, earlier = self._recent(after, limit)
-                    busy = False
+            if locked:  # That turn has just ended, and it could not start the next message while this had the lock.
+                self.resume()
+                rows, latest, earlier = self._recent(after, limit)
+                busy = bool(latest and latest["status"] == "running")
         return {
             "busy": busy,
             "provider": _route_details(latest) if latest and latest["provider"] != "unknown" else None,

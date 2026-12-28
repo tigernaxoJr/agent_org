@@ -145,7 +145,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 
 | 端點 | 動作 |
 |---|---|
-| `POST /roles/{id}/approve` | 職位 `draft → active`：只改 `role.yaml` 的這一行，寫入前跑與 `org validate` 相同的校驗，失敗就不寫入並回傳錯誤。成功後結案等這個職位的 `role_request` 卡，並請執行長接著安排（`continued`）。寫入的位置見 [roles.md](roles.md#職位檔案放在哪裡) |
+| `POST /roles/{id}/approve` | 職位 `draft → active`：只改 `role.yaml` 的這一行，寫入前跑與 `org validate` 相同的校驗，失敗就不寫入並回傳錯誤。成功後結案標題寫明這個職位的 `role_request` 卡，並請執行長在原本的工作接著安排（`continued`）。寫入的位置見 [roles.md](roles.md#職位檔案放在哪裡) |
 | `GET /api/roles/{id}` | `{id,title,version,status,soul,tools:{allow,deny},skills:[{name,description,preload}],revision,shipped_version}`。`soul` 是供人編輯的原文，不遮蔽。`shipped_version` 是程式後來附的新版本，沒有時為 `null`。技能讀不到時 `skills` 為 `null` |
 | `POST /roles/{id}/definition` | 接受 `{soul,revision,title?}`，修改草稿或啟用職位的工作說明與職稱。`revision` 取自上一個端點，內容已被更新時回傳 409。版本號加一，所以下一次執行會開新的 session。寫入前跑與 `org validate` 相同的校驗，失敗時檔案都不變。`orchestrator` 的職稱不能修改 |
 | `POST /roles/{id}/restore` | 停用自己改過的版本，改用程式附的新版。沒有新版時回傳 409 |

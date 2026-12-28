@@ -1258,6 +1258,10 @@ def test_work_goes_on_after_the_person_has_done_their_part(org, card):
     role = org.store.create_card(
         {**ask, "kind": "role_request", "title": "新增 reviewer 職位"}, run_id=run_id,
     )["id"]
+    other = org.store.create_card(
+        {**ask, "kind": "role_request", "title": "新增 writer 職位", "description": "整理 reviewer 找到的問題。"},
+        run_id=run_id,
+    )["id"]
     first = org.store.create_card({**ask, "kind": "human_action", "title": "開通帳號"}, run_id=run_id)["id"]
     org.store.create_card({**ask, "depends_on": [first]}, run_id=run_id)
     org.store.finish_chat(lane, turn, run_id, "ok", "好", RunLog(exit_code=0), None)
@@ -1270,7 +1274,7 @@ def test_work_goes_on_after_the_person_has_done_their_part(org, card):
         assert started.wait(5)
         assert client.post("/chat", {"text": "順便改標題"})[1].keys() == {"queued"}
         assert client.post("/roles/reviewer/approve")[1]["continued"]
-        assert org.store.get(role)["state"] == "done"
+        assert (org.store.get(role)["state"], org.store.get(other)["state"]) == ("done", "queued")
         assert len(client.get("/chat")[1]["queued"]) == 2
         release.set()
         for _ in range(100):
@@ -1685,6 +1689,22 @@ def test_closing_refuses_writes_and_waits_for_the_chat_turn(org):
     assert not draining.is_alive()
 
 
+def test_a_second_stop_interrupts_during_a_long_import(org, monkeypatch):
+    with server(org.store, org.root, 0) as http:
+        interrupted, stop = Event(), _Stop()
+        monkeypatch.setattr(http.chat, "interrupt", interrupted.set)
+        http.actions.long_jobs.add("clone")
+        stop.presses = 2
+        draining = Thread(target=_drain, args=(org.store, None, None, http, stop))
+        draining.start()
+        try:
+            assert interrupted.wait(5) and draining.is_alive()  # The import itself still ends in order.
+        finally:
+            http.actions.long_jobs.clear()
+            draining.join(timeout=5)
+    assert not draining.is_alive()
+
+
 def test_slow_import_holds_up_only_itself(org, monkeypatch):
     cloning, finish = Event(), Event()
 
@@ -1845,3 +1865,14 @@ def test_a_waiting_message_stays_when_the_chat_closes_meanwhile(org, monkeypatch
     monkeypatch.setattr(org.store, "queued_chats", lambda lane: (chat.close(), queued(lane))[1])
     chat.resume()
     assert [row["text"] for row in queued(chat.lane)] == ["later"] and not chat.live
+
+
+def test_reading_the_chat_starts_what_the_end_of_a_turn_could_not(org, monkeypatch):
+    chat = Chat(org.store, org.root, org.root / "runner" / "config.yaml", AdapterRegistry())
+    monkeypatch.setattr(chat, "_check", lambda *_: None)
+    sent = []
+    monkeypatch.setattr(chat, "submit", lambda text, *_, **__: sent.append(text))
+    org.store.begin_chat(chat.lane, "first")
+    org.store.queue_chat(chat.lane, "later")
+    # Its process is gone or about to end, because the lock is free.
+    assert not chat.history()["busy"] and sent == ["later"]

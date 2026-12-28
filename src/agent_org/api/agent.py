@@ -212,9 +212,12 @@ ROUTES = (
 _FILE = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 
 
-def agent_path(path: str, authorization: str) -> str:
-    """The path under PREFIX when an agent uses one of the page's file paths, as it had to before PREFIX had them."""
-    if authorization[:7].lower() == "bearer " and _FILE_PATH.fullmatch(path):
+def agent_path(path: str, authorization: str, fetch_site: str | None) -> str:
+    """The path under PREFIX when an agent uses one of the page's file paths, as it had to before PREFIX had them.
+
+    A browser sends Sec-Fetch-Site. Its token is not ours then, but from a proxy that signs people in.
+    """
+    if fetch_site is None and authorization[:7].lower() == "bearer " and _FILE_PATH.fullmatch(path):
         return PREFIX + path.removeprefix("/api").rstrip("/")
     return path
 

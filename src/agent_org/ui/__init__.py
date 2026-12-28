@@ -168,10 +168,13 @@ def server(
             name = request_path.lstrip("/") or "index.html"
             return name in _PUBLIC_STATIC or name.startswith("fonts/")
 
+        def _agent_path(self, path: str) -> str:
+            return agent_path(path, self.headers.get("Authorization", ""), self.headers.get("Sec-Fetch-Site"))
+
         def do_POST(self) -> None:
             self.extra_headers = ()
             url = urlsplit(self.path)
-            files = agent_path(url.path, self.headers.get("Authorization", "")).rstrip("/")
+            files = self._agent_path(url.path).rstrip("/")
             if files in ("/api/attachments", f"{PREFIX}/attachments"):
                 self._upload_attachment(agent=files.startswith(PREFIX))
                 return
@@ -340,7 +343,7 @@ def server(
                 origin = web.public_origin or f"http://{self.headers.get('Host', '')}"
                 self._json(200, openapi(f"{origin}{web.base_path}"))
                 return
-            agent = agent_path(url.path, self.headers.get("Authorization", ""))
+            agent = self._agent_path(url.path)
             if agent.startswith(f"{PREFIX}/"):
                 self._agent("GET", agent, url.query, b"")
                 return

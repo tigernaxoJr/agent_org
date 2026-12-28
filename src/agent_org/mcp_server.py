@@ -143,9 +143,13 @@ def create_server(
         person: 公司設立專員, not 公司設立研究與進度追蹤. Include optional skill references in spec.role.skills.
         Status and version are assigned by the server.
         """
-        return save_role_proposal(
+        saved = save_role_proposal(
             spec, root=root, runtime_root=store.path.parent, who=role_id, config_path=config_path,
         )
+        return saved if not saved["ok"] else saved | {
+            "next": "The person sees this draft with a button to approve it, so do not open a card for that. "
+            "Once it is approved you are asked to go on with this request."
+        }
 
     def create_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
         """Schedule work for an active execution role in a registered project.

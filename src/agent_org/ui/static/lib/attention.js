@@ -59,7 +59,7 @@ export function attentionItems({ board, roles, providers, library, cards = true 
       page: "roles",
       tone: "warn",
       title: `新職位「${roleName(role.id)}」等你核准`,
-      detail: "核准後才會被派工",
+      detail: "核准後，執行長會接著安排工作",
       href: "#/roles",
       action: "前往核准",
     });

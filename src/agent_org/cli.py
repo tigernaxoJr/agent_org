@@ -462,8 +462,8 @@ def _drain(
     notice_at: float | None = monotonic() + 1
     while True:
         # No chat turn can start after this, so an empty list below stays empty.
-        http.actions.close()
-        if not http.chat.live and (runner_thread is None or not runner_thread.is_alive()):
+        idle = http.actions.close(0.1)
+        if idle and not http.chat.live and (runner_thread is None or not runner_thread.is_alive()):
             return
         if stop.presses > 1 and not interrupted:
             interrupted, notice_at = True, None
@@ -472,7 +472,7 @@ def _drain(
                 runner.interrupt()
             http.chat.interrupt()
         # Without running work this only waits for a status check to end.
-        if notice_at is not None and monotonic() >= notice_at and (http.chat.live or store.active_runs()):
+        if notice_at is not None and monotonic() >= notice_at and (not idle or http.chat.live or store.active_runs()):
             notice_at = None
             print("正在等進行中的工作收尾，完成後就會關閉。再按一次 Ctrl+C 會立即中斷它們。", flush=True)
         sleep(0.1)

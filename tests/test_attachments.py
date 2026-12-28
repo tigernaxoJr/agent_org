@@ -296,6 +296,12 @@ def test_e2e_audit_regressions(tmp_path, card):
         with urlopen(req_dl) as resp:
             assert resp.headers["Content-Type"].startswith("text/csv")
             assert resp.headers["Content-Disposition"].startswith("inline;")
+        # A proxy in front of the page adds a token that is not ours to what the browser sends.
+        req_page = Request(
+            f"{base}/api/attachments", headers={"Authorization": "Bearer proxy", "Sec-Fetch-Site": "same-origin"},
+        )
+        with urlopen(req_page) as resp:
+            assert resp.status == 200
         req_ls = Request(
             f"{base}/api/attachments",
             headers={"Authorization": f"Bearer {bearer}"},

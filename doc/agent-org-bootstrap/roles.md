@@ -18,7 +18,7 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 ## 職位設計
 
 - **Phase 1 由人設計**：你搭配開發用的 agent，依 `org-skills/role-design/SKILL.md` 的原則產生職位包（`role.yaml`、`soul.md`）。
-- **Phase 2 提案**：只有 orchestrator 可以呼叫 `propose_role`。工具先做與 `org validate` 相同的校驗，通過後才寫入職位包。重新提出同一草稿會遞增版本。人可在 UI 的職位頁核准，核准後才可派工。
+- **Phase 2 提案**：只有 orchestrator 可以呼叫 `propose_role`。工具先做與 `org validate` 相同的校驗，通過後才寫入職位包。重新提出同一草稿會遞增版本。人可在 UI 的職位頁或對話核准，核准後才可派工，系統也會請執行長在提出草稿的那件工作接著安排。執行長不為核准另開卡片。
 - **規則**：
   1. 先比對現有職位，能透過新增 skill 擴充既有職位，就不新增職位。
   2. 新職位必須通過 `schemas/role.schema.json` 驗證。

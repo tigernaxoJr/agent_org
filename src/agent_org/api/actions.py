@@ -263,14 +263,15 @@ class Actions:
         self._caller = threading.local()
         self.closing = False
 
-    def close(self) -> None:
-        """Refuse new writes; returns once a write that already started is done."""
+    def close(self, timeout: float | None = None) -> bool:
+        """Refuse new writes. Says whether the writes that already started are done, after waiting for them."""
         with self.long_done:
             self.closing = True
             if self.chat is not None:
                 self.chat.close()
-            self.long_done.wait_for(lambda: not self.long_jobs)
+            idle = self.long_done.wait_for(lambda: not self.long_jobs, timeout)
         self.web_login.close()
+        return idle
 
     @property
     def who(self) -> str:
@@ -816,11 +817,13 @@ class Actions:
             result = self._approve_role(role_id)
         # Outside the lock, because the orchestrator may propose the next role at once.
         title = self._role_entry(role_id)["title"]
-        request = None
         # Nobody waits for a draft that came with the program, so approving it is not worth a turn.
-        asked = any(
-            (row["action"], row["target"]) == ("propose_role", f"role:{role_id}") for row in self.audit(sys.maxsize)
-        )
+        proposed = next((
+            row["time"] for row in self.audit(sys.maxsize)
+            if (row["action"], row["target"]) == ("propose_role", f"role:{role_id}")
+        ), None)
+        asked = proposed is not None
+        request = self.store.request_at(proposed) if proposed else None
         for card in self.store.open_role_requests(role_id):
             asked = True
             request = requests.of_card(self.store, card)
