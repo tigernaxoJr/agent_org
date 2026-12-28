@@ -199,7 +199,7 @@ def test_message_is_marked_with_its_sender(api, monkeypatch):
     call("GET", f"/messages/{sent['turn']}?wait=10")
     recent = call("GET", "/messages?limit=1")[1]
     assert recent["earlier"] and [row["text"] for row in recent["messages"]] == ["again", "heard again"]
-    before = call("GET", recent["earlier"].removeprefix("/api/v1"))[1]
+    before = call("GET", recent["earlier"])[1]
     assert [row["text"] for row in before["messages"]] == ["plan it", "heard plan it"] and before["earlier"] is None
     # Every message names its work, also in a page that starts with a reply, so an agent can go on with it.
     assert {row["request"] for row in before["messages"]} == {turn["request"]} == {f"c{turn['turn']}"}

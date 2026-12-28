@@ -141,8 +141,8 @@ ROUTES = (
     Route(
         "GET", "/messages", "The conversation with the orchestrator", "messages",
         "The conversation that the person, all agents and the orchestrator share. Returns the most recent "
-        "turns, oldest first and word for word; nothing is summarised. `earlier` is the path that reads "
-        "what came before them, or null. `author` is the token's name, or null for the person and the "
+        "turns, oldest first. Nothing is summarised; only secrets and local paths are hidden. `earlier` is "
+        "the path in this API that reads what came before them, or null. `author` is the token's name, or null for the person and the "
         "orchestrator. `request` names the work that a message belongs to.",
         query={
             "after": {"type": "integer", "minimum": 0, "default": 0, "description": "Only turns after this one."},
@@ -479,10 +479,8 @@ class AgentApi:
             for row in history["messages"]
         ]
         earlier = None
-        if history["earlier"]:  # A path rather than a flag, so that an agent can go on without the reference.
-            earlier = f"{PREFIX}/messages?" + urlencode(
-                {"after": after, "before": messages[0]["turn"], "limit": limit}
-            )
+        if history["earlier"]:  # Like the paths in the reference, so it also holds behind a base path.
+            earlier = "/messages?" + urlencode({"after": after, "before": messages[0]["turn"], "limit": limit})
         return {"busy": history["busy"], "earlier": earlier, "messages": messages}
 
     def _request(self, turn: int) -> str:
