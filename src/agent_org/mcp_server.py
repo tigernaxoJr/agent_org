@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,7 +15,7 @@ from jsonschema import ValidationError
 
 from agent_org import api, cortex
 from agent_org.api.projects import register_project as save_project
-from agent_org.api.schedules import prepare_schedule
+from agent_org.api.schedules import check_target, prepare_schedule
 from agent_org.board import Board, Card, InvalidTransition, State
 from agent_org.config import load_effective_projects
 from agent_org.index import Filters, Kind, KnowledgeIndex
@@ -112,7 +113,10 @@ def create_server(
         Leave out id: the board assigns it, and the returned card has the actual one.
         """
         try:
-            return store.create_card(card, run_id=run_id, card_id=card_id)
+            return store.create_card(
+                card, run_id=run_id, card_id=card_id,
+                check=partial(check_target, root, config_path or root / "runner/config.yaml"),
+            )
         except ValidationError as error:
             raise ValueError(card_error(error)) from error
         except sqlite3.IntegrityError as error:

@@ -5,7 +5,7 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Container, Iterator, Sequence
+from collections.abc import Callable, Container, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -249,21 +249,26 @@ class Board:
         )
 
     def create_card(
-        self, card: Card, *, run_id: str | None = None, card_id: str | None = None
+        self, card: Card, *, run_id: str | None = None, card_id: str | None = None,
+        check: Callable[[Card], None] | None = None,
     ) -> Card:
         """Queue a card, numbering it when it has no id.
 
         run_id is the run that opens it and card_id the card which that run executes.
+        check raises ValueError for a valid card that nobody could work on.
         """
         with self._write() as db:
             project = self._card_author(db, run_id, card_id)
             created = self._create_card(db, card, project)
             self._check_scope(created)
+            if check:
+                check(created)
             self._link_origin(db, created["id"], run_id, card_id)
             return created
 
     def create_cards(
-        self, cards: Sequence[Card], *, run_id: str | None = None, card_id: str | None = None
+        self, cards: Sequence[Card], *, run_id: str | None = None, card_id: str | None = None,
+        check: Callable[[Card], None] | None = None,
     ) -> builtins.list[dict[str, str]]:
         """Queue a batch in which ids only name the cards to each other.
 
@@ -284,6 +289,8 @@ class Board:
                 try:
                     self._check_new_card(fields, project)
                     self._check_scope(fields)
+                    if check:
+                        check(fields)
                     if needs := fields.get("depends_on"):
                         needs = [names.get(name) or name for name in needs]
                         fields["depends_on"] = needs

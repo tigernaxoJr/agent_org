@@ -1,13 +1,14 @@
 """Board access for a CLI without MCP: what it may read, and the messages it sends back."""
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from agent_org import api
 from agent_org.adapters.outbox import OUTBOX_DIRECTORY, read_outbox
 from agent_org.api.projects import register_project
-from agent_org.api.schedules import prepare_schedule
+from agent_org.api.schedules import check_target, prepare_schedule
 from agent_org.board import Board, Card, InvalidTransition
 from agent_org.library import Library, tool_names
 from agent_org.roles_admin import append_audit, propose_role
@@ -185,7 +186,8 @@ def ingest(
             append_audit(runtime, role["id"], "cancel_card", f"card:{name}", cards=cancelled)
             notes.append(f"已取消任務 {'、'.join(cancelled)}。")
     if cards:
-        results = store.create_cards(cards, run_id=run_id, card_id=card_id)
+        check = partial(check_target, root, config_path or root / "runner" / "config.yaml") if root else None
+        results = store.create_cards(cards, run_id=run_id, card_id=card_id, check=check)
         for card, created in zip(cards, results, strict=True):
             if "error" in created:
                 title = str(card.get("title") or card.get("id") or "未命名")[:120]

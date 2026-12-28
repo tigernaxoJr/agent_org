@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_org import api
 from agent_org.adapters.outbox import OUTBOX_INSTRUCTIONS
@@ -47,6 +48,22 @@ def role_spec(role_id):
     return {"role": role, "soul": "設計架構並拆解工作。\n"}
 
 
+def staff(root, role_id, *projects):
+    """Give the organisation somebody who can work, and projects to work in."""
+    role = {**role_spec(role_id)["role"], "version": "1", "status": "active"}
+    (root / "roles" / role_id).mkdir()
+    (root / "roles" / role_id / "role.yaml").write_text(yaml.safe_dump(role), encoding="utf-8")
+    registry = read_yaml(root / "roles" / "registry.yaml")
+    registry["roles"].append({
+        **{key: role[key] for key in ("id", "title", "version", "status", "capabilities")},
+        **{key: role["routing"][key] for key in ("model_tier", "preferred_cli")}, "path": f"roles/{role_id}",
+    })
+    (root / "roles" / "registry.yaml").write_text(yaml.safe_dump(registry), encoding="utf-8")
+    (root / "runner" / "projects.yaml").write_text(yaml.safe_dump({"projects": [
+        {"id": name, "repo": f"../{name}", "default_branch": "main"} for name in projects
+    ]}), encoding="utf-8")
+
+
 def audit_rows(store):
     path = store.path.parent / "audit.jsonl"
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -70,6 +87,7 @@ def test_orchestrator_registers_project_over_mcp(org, repo):
 
 def test_mcp_command_keeps_the_same_board_when_client_filters_environment(org, tmp_path, monkeypatch, card):
     root, _ = org
+    staff(root, card["role_id"], card["project"])
     data = tmp_path / "instance"
     workspace = tmp_path / "work"
     store = Board(data / "runtime" / "board.db")
@@ -94,6 +112,7 @@ def test_mcp_command_keeps_the_same_board_when_client_filters_environment(org, t
 
 def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card, tmp_path):
     root, store = org
+    staff(root, card["role_id"])
     assert '"kind":"role"' in OUTBOX_INSTRUCTIONS and '"kind":"project"' in OUTBOX_INSTRUCTIONS
     workdir = tmp_path / "chat"
     outbox = workdir / ".org-outbox"
@@ -146,6 +165,7 @@ def test_outbox_role_request_needs_the_tool(org, tmp_path):
 
 def test_outbox_applies_what_it_can_in_a_conversation(org, card, tmp_path):
     root, store = org
+    staff(root, card["role_id"], card["project"])
     outbox = tmp_path / "chat" / ".org-outbox"
     outbox.mkdir(parents=True)
     store.create_card(card)
@@ -153,14 +173,16 @@ def test_outbox_applies_what_it_can_in_a_conversation(org, card, tmp_path):
     messages = [
         {"kind": "card", "card": card}, {"kind": "card", "card": {**second, "id": "T-next"}},
         {"kind": "card", "card": {"title": "沒寫完的卡"}},
+        {"kind": "card", "card": {**card, "id": "T-lost", "title": "沒有這個人", "role_id": "nobody"}},
     ]
     for index, message in enumerate(messages):
         (outbox / f"{index}.json").write_text(json.dumps(message, ensure_ascii=False), encoding="utf-8")
-    (outbox / "3.json").write_text("{", encoding="utf-8")
+    (outbox / "4.json").write_text("{", encoding="utf-8")
     run_id = store.start_interactive("orchestrator", "agy")
     _, role = api.role_package(root, "orchestrator")
     notes = ingest(store, tmp_path / "chat", tmp_path / "run", role, run_id, root=root)
-    assert len(notes) == 2 and "3.json" in notes[0] and "沒寫完的卡" in notes[1]
+    assert len(notes) == 3 and "4.json" in notes[0] and "沒寫完的卡" in notes[1]
+    assert "沒有這個人" in notes[2] and card["role_id"] in notes[2]  # Names who could do it.
     [renumbered] = [row for row in store.list() if row["id"] not in (card["id"], "T-next")]
     assert store.get("T-next")["context"]["related_cards"] == [renumbered["id"]]
 
@@ -191,6 +213,7 @@ def test_only_the_orchestrator_takes_cards_back(org, card, tmp_path):
 
 def test_orchestrator_opens_numbered_cards_and_reads_the_board(org, card):
     root, store = org
+    staff(root, card["role_id"], card["project"], "elsewhere")
     run_id = store.start_interactive("orchestrator", "codex")
     server = create_server(store, root, "orchestrator", run_id)
 
@@ -205,6 +228,9 @@ def test_orchestrator_opens_numbered_cards_and_reads_the_board(org, card):
         ({**card, "id": "T-0001"}, "T-0001 已經存在"),
         ({**card, "id": "付款-1"}, "ID 只能用"),
         ({**card, "title": ""}, "title"),
+        ({**fields, "project": "unknown"}, "已登記：.*elsewhere"),
+        ({**fields, "role_id": "nobody"}, "可用：backend-dev"),
+        ({**fields, "role_id": "orchestrator"}, "執行長只安排工作"),
     ):
         with pytest.raises((PermissionError, ValueError), match=message) as error:
             call("write_task_card", card=wrong)
