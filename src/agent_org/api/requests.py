@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from agent_org.api.http import _card, _public_text, _rejection_reason
+from agent_org.api.http import _card, _person_note, _public_text, _rejection_reason
 from agent_org.board import Board
 from agent_org.config import Project
 from agent_org.runner.worktree import git
@@ -173,6 +173,10 @@ def of_card(store: Board, card_id: str) -> str | None:
     ), None)
 
 
+def titles(store: Board) -> dict[str, str | None]:
+    return {group["id"]: _public_text(group["title"], 120) for group in _group(store)}
+
+
 def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[str, Any] | None:
     group = find(store, request_id)
     if group is None:
@@ -183,10 +187,17 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
         runs = store.runs_for_card(row["id"])
         card["description"] = _public_text(full.get("description"), 2000)
         card["acceptance"] = [_public_text(item) for item in full.get("acceptance", [])]
-        card["branch"] = full.get("branch")
+        # What the person already said about this card, so nobody has to remember it.
+        card["answers"] = [
+            {"at": row["occurred_at"], "text": note}
+            for row in store.history(row["id"]) if (note := _person_note(row))
+        ]
         card["merged_sha"] = next((run["merged_sha"] for run in reversed(runs) if run["merged_sha"]), None)
         card["result"] = _result(store, full | {"can_accept": card["can_accept"]}, runs,
                                  projects.get(full.get("project", "")))
+        # Cards of an older version did not record it, but their changes were found on this branch.
+        found = card["result"] and card["result"]["files"]
+        card["branch"] = full.get("branch") or (f"org/{row['id']}" if found else None)
     messages = store.request_messages([turn["run_id"] for turn in group["turns"]])
     from agent_org import attachments as att
 

@@ -3,7 +3,7 @@
 import { get } from "./api.js";
 import { h, icon } from "./dom.js";
 import { STATE_LABEL } from "./format.js";
-import { requestTitle, STATUS, workHref } from "./requests.js";
+import { requestTitle, shownState, STATUS, workHref } from "./requests.js";
 import { PAGE_LIST, setTheme } from "./shell.js";
 import { roleName } from "./roles.js";
 
@@ -26,9 +26,9 @@ function cardItems(board) {
   return order.flatMap((state) => (board?.cards?.[state] ?? []).map((card) => ({
     group: "任務",
     title: card.title ?? card.id,
-    meta: `${card.id} · ${STATE_LABEL[state]}`,
+    meta: `${card.id} · ${STATE_LABEL[shownState(card)]}`,
     text: [card.id, card.title, card.project, card.role_id, roleName(card.role_id)].filter(Boolean).join(" ").toLowerCase(),
-    state,
+    state: shownState(card),
     href: `#/history/${encodeURIComponent(card.id)}`,
   })));
 }

@@ -20,7 +20,7 @@ import {
   totalTokens,
 } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
-import { cancelTask, cardHref, needsPerson, passAction, requestTitle, unfinished, waitReason, workHref } from "../lib/requests.js";
+import { cancelTask, cardHref, needsPerson, passAction, requestTitle, shownState, unfinished, waitReason, workHref } from "../lib/requests.js";
 import { figures, keyValues, mono, pageHead, roleCell, section, segmented, stateIcon, statePill, tag } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
@@ -52,7 +52,7 @@ function mountIndex(root, route) {
 
   const matches = (card, state = filters.state) => {
     const needle = filters.text.trim().toLowerCase();
-    return (state === "all" || card.state === state) &&
+    return (state === "all" || shownState(card) === state) &&
       (!filters.project || card.project === filters.project) &&
       (!filters.unreviewed || card.review_skipped) &&
       (!needle || [card.id, card.title, card.project, card.role_id, roleName(card.role_id)].some((value) => value?.toLowerCase().includes(needle)));
@@ -76,7 +76,7 @@ function mountIndex(root, route) {
       h("td", { class: "stack-title" },
         h("a", { class: "cell-title", href, "data-key": `row:${card.id}` }, card.title ?? card.id ?? "—"),
         h("span", { class: "mono cell-sub" }, card.id), card.kind === "role_request" ? h("span", { class: "cell-sub" }, "，職位申請") : null),
-      h("td", null, statePill(card.state)),
+      h("td", null, statePill(shownState(card))),
       h("td", null, roleCell(card.role_id)),
       h("td", { class: "is-extra is-wide" }, card.project ?? "—"),
       h("td", { class: "is-extra is-wide" }, label(TIER_LABEL, card.model_tier)),
@@ -112,7 +112,7 @@ function mountIndex(root, route) {
   root.append(pageHead("任務清單", "工作拆成的每個任務，以及它們的執行與檢查過程。", projectPicker.element, input), controls, list);
   const update = ({ board, projects: registered }) => {
     projects = registered;
-    cards = STATES.flatMap((state) => board.cards[state] ?? []).sort((x, y) => PLACE[x.state] - PLACE[y.state] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
+    cards = STATES.flatMap((state) => board.cards[state] ?? []).sort((x, y) => PLACE[shownState(x)] - PLACE[shownState(y)] || String(y.id).localeCompare(String(x.id), undefined, { numeric: true }));
     draw();
   };
   update.route = (next) => {
@@ -251,7 +251,7 @@ function timeline(data, opened) {
       h("div", { class: "tl-body" },
         h("div", { class: "tl-title" }, event.title, event.note ? h("span", { class: "tl-note" }, event.note) : null, event.extras),
         event.reason ? h("blockquote", { class: "reason" }, h("strong", null, event.reasonTitle), h("p", null, event.reason)) : null,
-        event.humanNote ? h("blockquote", { class: "reason is-note" }, h("strong", null, "你的備註"), h("p", null, event.humanNote)) : null,
+        event.humanNote ? h("blockquote", { class: "reason is-note" }, h("strong", null, "你的回覆"), h("p", null, event.humanNote)) : null,
         event.run ? runBlock(event.run, runIndex.get(event.run.run_id), isLive(event.run), opened.get(event.run.run_id) ?? openByDefault(event.run), (open) => opened.set(event.run.run_id, open)) : null),
     );
   }));
@@ -376,7 +376,7 @@ function mountCard(root, route) {
     head.replaceChildren(h("header", { class: "card-head" },
       data.request ? h("a", { class: "card-parent", href: workHref(data.request) }, "屬於工作：", h("strong", null, requestTitle(data.request))) : null,
       h("div", { class: "work-title-row" }, h("h1", null, card.title ?? card.id ?? route.param), unfinished(card) ? keep("cancel", () => cancelTask(card, () => others)) : null),
-      h("div", { class: "card-facts" }, statePill(card.state), facts)));
+      h("div", { class: "card-facts" }, statePill(shownState(card)), facts)));
     const holds = [
       card.dispatch_hold ? `${card.state === "in_review" ? "還沒審查" : "暫不派工"}：${label(HOLD_LABEL, card.dispatch_hold)}。` : null,
       card.waiting_capacity ? "正在等待額度恢復，恢復後會自動派工。" : null,

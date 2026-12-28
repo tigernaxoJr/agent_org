@@ -294,6 +294,7 @@ def _response(
             {
                 **_fields(row, "id version status model_tier preferred_cli"),
                 "title": _public_text(str(row["title"]), 60) if row.get("title") else None,
+                **({"problem": _public_text(row["problem"], 300)} if row.get("problem") else {}),
                 **{
                     key: row[key]
                     for key in ("routing", "resolved", "supports_effort", "supports_write_sandbox")

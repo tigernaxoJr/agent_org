@@ -60,15 +60,17 @@ const ACTION_LABEL = {
   cleanup_artifacts: "清理過期附件與產出",
 };
 
-function targetLink(target) {
+function targetLink({ target, name }) {
   if (!target) return h("span", { class: "muted" }, "—");
   const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
-  if (kind === "card") return h("a", { class: "mono link", href: `#/history/${encodeURIComponent(id)}` }, id);
-  if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, "工作");
+  if (kind === "card") return [h("a", { class: "link", href: `#/history/${encodeURIComponent(id)}` }, name ?? id), name ? h("span", { class: "mono cell-sub" }, ` ${id}`) : null];
+  if (kind === "request") return h("a", { class: "link", href: `#/work/${encodeURIComponent(id)}` }, name ?? "工作");
   if (kind === "role") return h("a", { class: "link", href: `#/roles/${encodeURIComponent(id)}` }, roleName(id));
   if (kind === "skill") return h("a", { class: "mono link", href: `#/tools/${encodeURIComponent(id)}` }, id);
   if (kind === "project") return h("a", { class: "mono link", href: "#/settings/projects" }, id);
-  if (kind === "profile" || kind === "token") return h("span", { class: "mono" }, id);
+  if (kind === "attachment") return h("span", null, name ?? "已刪除的檔案");
+  if (kind === "schedule") return `排程 ${id}`;
+  if (["profile", "token", "provider"].includes(kind)) return h("span", { class: "mono" }, id);
   if (kind === "chat") return h("a", { class: "link", href: "#/chat" }, /^\d+$/.test(id) ? `對話第 ${id} 則` : "對話");
   return h("span", { class: "muted" }, target === "runner:runtime" ? "執行資料" : kind === "runner" ? "派工設定" : kind === "board" ? "看板設定" : target);
 }
@@ -109,7 +111,7 @@ function auditTable(rows) {
             h("td", { class: "nowrap" }, row.time != null ? h("time", { "data-tip": full(row.time), tabindex: 0 }, clock(row.time)) : "—"),
             h("td", { class: "nowrap" }, auditWho(row.who)),
             h("td", { class: "stack-title" }, ACTION_LABEL[row.action] ?? h("span", { class: "mono" }, row.action ?? "—")),
-            h("td", null, targetLink(row.target)),
+            h("td", { class: "audit-target" }, targetLink(row)),
             h("td", { class: "muted" }, auditDetail(row)),
           ),
         ),

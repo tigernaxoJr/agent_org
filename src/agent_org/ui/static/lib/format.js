@@ -19,6 +19,7 @@ export const HOLD_LABEL = {
   needs_unscoped_writes: "所選 AI 服務不支援寫入沙盒，請在職位設定開啟「允許無沙盒寫入」或改選其他服務",
   no_eligible_cli: "目前沒有符合條件的可用 AI 服務，請檢查帳號登入與職位設定",
   no_reviewer: "等 AI 帳號恢復後審查成果",
+  dispatch_error: "安排執行時發生錯誤，會自動再試。一直沒有開始時，請看 Agent Org 執行視窗裡的訊息",
 };
 
 export const ERROR_LABEL = {
@@ -57,6 +58,7 @@ export const CAPABILITY_LABEL = {
   mcp_stdio: "MCP（stdio）",
   workspace_write_sandbox: "工作區寫入沙箱",
   read_only: "唯讀模式",
+  headless_text_stream: "即時顯示回覆",
 };
 
 export function label(map, value, fallback = "—") {
@@ -101,18 +103,7 @@ export function roughDuration(seconds) {
   const m = Math.floor(Math.max(0, seconds ?? 0) / 60);
   if (m < 1) return "剛開始";
   if (m < 60) return `${m} 分`;
-  return m < 1440 ? `${Math.floor(m / 60)} 時 ${m % 60} 分` : `${Math.floor(m / 1440)} 天`;
-}
-
-export function shortDuration(seconds) {
-  if (seconds == null || !Number.isFinite(seconds)) return "—";
-  const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
-  const hr = Math.floor(m / 60);
-  if (hr < 24) return `${hr}h ${String(m % 60).padStart(2, "0")}m`;
-  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+  return m < 1440 ? `${Math.floor(m / 60)} 小時 ${m % 60} 分` : `${Math.floor(m / 1440)} 天`;
 }
 
 export function relative(ts, now = Date.now() / 1000) {

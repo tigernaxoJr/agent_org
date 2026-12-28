@@ -3,6 +3,7 @@
 import { upload } from "./api.js";
 import { cls, h, icon } from "./dom.js";
 
+const LIMIT_MB = 25; // 與 attachments.py 的 MAX_FILE_BYTES 相同。更大的檔案傳到一半才會被拒絕。
 const PREVIEW_EXT = /\.(?:txt|md|csv|json|png|jpe?g|webp|pdf)$/i;
 
 export function attachmentHref(id, { inline = false } = {}) {
@@ -45,7 +46,9 @@ export function attachmentPicker({ files = [], onError = () => {}, onChange = ()
 
   async function add(list) {
     // 一次全部列出來，才看得到還有哪些在上傳；依序送，不塞滿連線。
-    const added = [...list].map((file) => ({ name: file.name || "貼上的檔案", file }));
+    const large = [...list].filter((file) => file.size > LIMIT_MB * 1024 * 1024);
+    if (large.length) onError(new Error(`${large.map((file) => `「${file.name}」`).join("、")}超過 ${LIMIT_MB} MB，沒有附上。`));
+    const added = [...list].filter((file) => !large.includes(file)).map((file) => ({ name: file.name || "貼上的檔案", file }));
     if (!added.length) return;
     entries = [...entries, ...added];
     change();
@@ -72,6 +75,11 @@ export function attachmentPicker({ files = [], onError = () => {}, onChange = ()
     bar, input, button,
     items: () => entries.filter((entry) => entry.meta).map(({ meta: { id, name, mime, size } }) => ({ id, name, mime, size })),
     uploading: () => entries.some((entry) => !entry.meta),
+    // 接在已經選的後面，還在上傳的也留著。
+    append(list) {
+      entries = [...entries.filter((entry) => !list.some(({ id }) => id === entry.meta?.id)), ...list.map((meta) => ({ name: meta.name, meta }))];
+      change();
+    },
     set(list) {
       entries = list.map((meta) => ({ name: meta.name, meta }));
       change();

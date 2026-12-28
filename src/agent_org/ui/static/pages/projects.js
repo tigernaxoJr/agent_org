@@ -218,7 +218,7 @@ export function projectList(onRemoved, { manageRemote = false, onUpdated = null 
               project.repo_exists === false ? tag("找不到專案資料夾", "bad", "請先確認專案資料夾存放的位置，再交辦任務。") : null,
               project.auto_merge ? null : tag("成果需手動套用", "muted", "通過檢查後，由你自己把成果套用到專案。"),
               manageRemote ? h("a", { class: "btn btn-quiet", href: `#/schedules/${encodeURIComponent(project.id)}` }, "排程") : null,
-              keep(`delete:${project.id}`, () => action({
+              project.editable === false ? null : keep(`delete:${project.id}`, () => action({
                 text: "移除",
                 tone: "ghost",
                 confirm: {
@@ -239,7 +239,8 @@ export function projectList(onRemoved, { manageRemote = false, onUpdated = null 
                 ["更新目標", project.default_branch], ["準備環境", project.setup], ["測試", project.test], ["檢查", project.lint],
               ].map(([label, value]) => h("div", null, h("dt", null, label), h("dd", null, value ? h("code", null, publicText(value)) : h("span", { class: "muted" }, "未設定"))))),
             ),
-            manageRemote ? keep(`edit:${project.id}`, () => projectCommandsEditor(project, onUpdated)) : null,
+            project.editable === false ? h("p", { class: "muted small" }, "這個專案寫在 projects.yaml，要修改設定或移除時請編輯那個檔案。")
+              : manageRemote ? keep(`edit:${project.id}`, () => projectCommandsEditor(project, onUpdated)) : null,
             manageRemote && project.repo_exists !== false ? keep(`remote:${project.id}`, () => remoteSettings(project)) : null,
           )))
         : empty("projects", "還沒有專案", "建立空白專案或匯入已有版本紀錄的專案，即可開始交辦。"));

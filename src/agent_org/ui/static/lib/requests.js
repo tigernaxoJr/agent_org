@@ -1,7 +1,7 @@
 // 一件工作（需求）在各頁的共同呈現：狀態、進度、卡住時的回覆。
 
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "./actions.js";
-import { post } from "./api.js";
+import { get, post } from "./api.js";
 import { keepDraft } from "./composer.js";
 import { cls, h, icon } from "./dom.js";
 import { HOLD_LABEL, label, STATE_LABEL } from "./format.js";
@@ -30,6 +30,9 @@ export function needsPerson(card) {
   return card.state === "blocked" || (card.state === "queued" && ASKS.has(card.kind) && !card.waiting_for?.length);
 }
 
+// 看板把它排在等待中，但沒有人處理就不會動，所以每一頁都顯示成需要協助。
+export const shownState = (card) => (needsPerson(card) ? "blocked" : card.state);
+
 export const unfinished = (card) => !["done", "cancelled"].includes(card.state);
 
 export function statusMark(status) {
@@ -49,7 +52,7 @@ export function progress(request) {
   const place = { done: 0, in_review: 1, claimed: 2, blocked: 3, queued: 4 };
   const cards = request.cards.filter((card) => card.state !== "cancelled").sort((a, b) => (place[a.state] ?? 4) - (place[b.state] ?? 4));
   return h("span", { class: "steps", role: "img", "aria-label": `${request.total} 個任務完成 ${request.done} 個` },
-    cards.map((card) => h("i", { class: `st-${needsPerson(card) ? "blocked" : card.state}` })));
+    cards.map((card) => h("i", { class: `st-${shownState(card)}` })));
 }
 
 // cards 是同一件工作的任務，用來把編號換成標題。
@@ -210,18 +213,27 @@ export function passAction(card) {
 }
 
 // 取消是停止還沒完成的部分：已完成的成果留著，取消的任務也能再開始。
-export function cancelAction({ text, title, okText, path, body = {}, names }) {
+// 等這些任務完成的任務會一起取消，先列給人看。它們可能屬於別件工作，看板上才有全部。
+export function cancelAction({ text, title, okText, path, body = {}, cards, others = () => [] }) {
+  const affected = (known) => {
+    const found = [...cards()];
+    for (const one of found) found.push(...known.filter((other) => other.waiting_for?.includes(one.id) && !found.some(({ id }) => id === other.id)));
+    return found.map((one) => publicText(one.title) || one.id);
+  };
   return action({
     text, iconName: "cancel", tone: "ghost", floating: true,
     confirm: {
       title, okText, tone: "bad", cancelText: "先不要",
       body: () => {
-        const list = names();
-        return [
+        const box = h("div");
+        const show = (list) => box.replaceChildren(...[
           h("p", null, list.length > 1 ? `會取消這 ${list.length} 個任務，執行中的會停下來：` : list.length ? "執行中的工作會停下來，已經存下的進度會保留。" : "執行長會停止這次安排。"),
           list.length > 1 ? h("ul", { class: "act-list" }, list.slice(0, 6).map((name) => h("li", null, name)), list.length > 6 ? h("li", null, `還有 ${list.length - 6} 個`) : null) : null,
           h("p", null, "已完成的成果不受影響，之後也可以重新開始。"),
-        ];
+        ].filter(Boolean));
+        show(affected(others()));
+        get("/board").then((board) => show(affected(Object.values(board.cards).flat())), () => {});
+        return box;
       },
     },
     run: () => post(path, body),
@@ -229,15 +241,10 @@ export function cancelAction({ text, title, okText, path, body = {}, names }) {
   });
 }
 
-// 等這個任務完成的任務會一起取消，先列給人看。
 export function cancelTask(card, cards, text = "取消任務") {
   return cancelAction({
     text, title: `取消「${card.title ?? card.id}」？`, okText: "取消任務", path: `/cards/${encodeURIComponent(card.id)}/cancel`,
-    names: () => {
-      const found = [card];
-      for (const one of found) found.push(...cards().filter((other) => other.waiting_for?.includes(one.id) && !found.includes(other)));
-      return found.map((one) => one.title ?? one.id);
-    },
+    cards: () => [card], others: cards,
   });
 }
 
@@ -257,5 +264,5 @@ export async function acceptRequests(ids) {
 
 export function taskWho(card) {
   return h("span", { class: "task-who" }, card.role_id ? [monogram(card.role_id, { size: 22 }), roleName(card.role_id)] : null,
-    h("span", { class: `task-state st-${needsPerson(card) ? "blocked" : card.state}` }, stateIcon(needsPerson(card) ? "blocked" : card.state, 15), needsPerson(card) ? "等你回覆" : STATE_LABEL[card.state]));
+    h("span", { class: `task-state st-${shownState(card)}` }, stateIcon(shownState(card), 15), needsPerson(card) ? "等你回覆" : STATE_LABEL[card.state]));
 }

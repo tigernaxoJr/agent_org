@@ -324,3 +324,18 @@ def test_artifact_download_serves_only_listed_files(tmp_path, store, card):
         http.shutdown()
         http.server_close()
         thread.join(timeout=2)
+
+
+def test_a_request_shows_what_the_person_already_answered(store, card, actions):
+    root, (first, _) = ask(store, card, "做兩件事", count=2)
+    store.block(first, reason="要用哪一種？")
+    store.unblock_by_human(first, note="用第二種，password: hunter2")
+    store.block(first, reason="還是不行")
+    store.unblock_by_human(first)
+    [shown, other] = requests.detail(store, root, {})["cards"]
+    assert [row["text"] for row in shown["answers"]] == ["用第二種，password: [redacted]"]
+    assert other["answers"] == []
+    actions._audit("unblock_card", f"card:{first}")
+    actions._audit("accept_request", f"request:{root}")
+    actions._audit("accept_card", "card:gone")
+    assert [row["name"] for row in actions.audit_log()] == [None, "做兩件事", card["title"]]

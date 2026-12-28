@@ -79,6 +79,13 @@ function legend() {
   return h("div", { class: "legend" }, ...SERIES.map(([, slug, text]) => h("span", null, h("i", { class: `sw tok-${slug}` }), text)));
 }
 
+// 圖對報讀軟體就是一句話，每一筆的數字在下方表格。
+function described(name, rows) {
+  const total = (row) => totalTokens(row) ?? 0;
+  const top = rows.reduce((best, row) => (total(row) > total(best) ? row : best), rows[0]);
+  return { role: "img", "aria-label": `${name}，合計 ${compact(rows.reduce((sum, row) => sum + total(row), 0))} token，最多的是 ${top.group}（${compact(total(top))}）。詳細數字在下方表格。` };
+}
+
 function dateChart(rows, range) {
   const byDay = new Map(rows.map((r) => [r.group, r]));
   let days = rows.map((r) => r.group);
@@ -96,7 +103,7 @@ function dateChart(rows, range) {
   const every = Math.ceil(data.length / 10);
   return h(
     "div",
-    { class: "vchart" },
+    { class: "vchart", ...described("每日用量長條圖", data) },
     h(
       "div",
       { class: "vchart-plot" },
@@ -104,7 +111,7 @@ function dateChart(rows, range) {
       h(
         "div",
         { class: "vchart-bars" },
-        ...data.map((row) => h("div", { class: "vbar", "data-tip": row.runs ? tip(row) : `${row.group}\n沒有執行`, tabindex: 0 }, stack(row, max, true))),
+        ...data.map((row) => h("div", { class: "vbar", "data-tip": row.runs ? tip(row) : `${row.group}\n沒有執行` }, stack(row, max, true))),
       ),
     ),
     h(
@@ -124,11 +131,11 @@ function barList(rows) {
   const max = Math.max(0, ...sorted.map((r) => totalTokens(r) ?? 0));
   return h(
     "div",
-    { class: "hbars" },
+    { class: "hbars", ...described("用量比較長條圖", sorted) },
     ...sorted.map((row) =>
       h(
         "div",
-        { class: "hbar", "data-tip": tip(row), tabindex: 0 },
+        { class: "hbar", "data-tip": tip(row) },
         h("div", { class: "hbar-label" }, row.group),
         h("div", { class: "hbar-track" }, stack(row, max, false)),
         h("div", { class: "hbar-value" }, compact(totalTokens(row))),

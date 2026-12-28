@@ -129,6 +129,7 @@ body[data-page="chat"] #view > .empty { padding-top: 24dvh; }
 .chat-side header { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 56px; }
 .chat-side h2 { font-size: 14px; }
 .chat-side header a { color: var(--text-2); }
+.chat-side-more { display: block; padding: 10px 12px; color: var(--text-2); }
 .chat-side-empty { padding: 0 12px; font-size: 13px; color: var(--text-3); }
 
 /* ---------- 空白對話 ---------- */

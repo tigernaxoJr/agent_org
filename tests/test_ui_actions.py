@@ -218,7 +218,7 @@ def test_onboarding_and_project_registration(org, tmp_path):
             "setup": "uv sync", "auto_merge": True, "repo_exists": True, "repo_display": "product",
         })
         assert str(target).encode() not in raw and "repo" not in created
-        assert client.get("/projects") == (200, [created])
+        assert client.get("/projects") == (200, [created | {"editable": True}])
         assert client.get("/onboarding")[1]["steps"][1]["done"]
         assert path.read_text(encoding="utf-8") == original
         assert client.post("/projects", body)[0] == 409
@@ -714,7 +714,7 @@ def test_approve_role_refuses_when_validation_fails(org, tmp_path):
     with running(org) as client:
         status, body, raw = client.post("/roles/reviewer/approve")
     assert status == 422
-    assert "org validate" in body["error"]
+    assert "沒有通過檢查" in body["error"]
     assert body["details"]
     assert any(line.startswith("roles/reviewer/role.yaml") for line in body["details"])
     for private in (str(tmp_path), tmp_path.as_posix(), "org-approve-"):
@@ -1304,6 +1304,7 @@ def test_waiting_messages_start_with_the_next_server_and_failed_ones_can_be_sent
         assert client.events(again)[-1] == ("done", {"status": "ok"})
         assert [row["id"] for row in client.get("/requests")[1]["requests"]] == ["tT-0123"]  # Nothing is open.
         assert client.post("/chat/retry", {"turn": again})[0] == 409
+        assert client.post("/chat/retry", {"turn": failed["turn"]})[0] == 409  # It was sent again already.
         assert client.post("/chat/retry", {"turn": 999})[0] == 404
 
 
@@ -1834,3 +1835,13 @@ def test_follow_up_reaches_the_orchestrator_with_the_earlier_work(org, card):
         assert messages[0]["text"] == "改成藍色"
         assert client.get(f"/requests/{request}")[1]["messages"][0]["text"] == "改成藍色"
         assert client.get("/requests/c999")[0] == 404
+
+
+def test_a_waiting_message_stays_when_the_chat_closes_meanwhile(org, monkeypatch):
+    chat = Chat(org.store, org.root, org.root / "runner" / "config.yaml", AdapterRegistry())
+    monkeypatch.setattr(chat, "_check", lambda *_: None)
+    org.store.queue_chat(chat.lane, "later")
+    queued = org.store.queued_chats
+    monkeypatch.setattr(org.store, "queued_chats", lambda lane: (chat.close(), queued(lane))[1])
+    chat.resume()
+    assert [row["text"] for row in queued(chat.lane)] == ["later"] and not chat.live

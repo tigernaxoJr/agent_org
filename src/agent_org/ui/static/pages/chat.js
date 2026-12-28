@@ -3,12 +3,12 @@
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post, viewId } from "../lib/api.js";
 import { attachmentChips } from "../lib/attachments.js";
-import { composer } from "../lib/composer.js";
+import { composer, readDraft, saveDraft } from "../lib/composer.js";
 import { cls, h, icon } from "../lib/dom.js";
 import { full, STATES, STATE_LABEL } from "../lib/format.js";
 import { maskedText, renderMarkdown } from "../lib/markdown.js";
 import { publicText } from "../lib/public-text.js";
-import { cancelAction, unfinished } from "../lib/requests.js";
+import { cancelAction, shownState, unfinished } from "../lib/requests.js";
 import { monogram, stateIcon } from "../lib/ui.js";
 import { installControl, loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
@@ -20,6 +20,7 @@ const NO_REPLY = "這輪已停止或沒有完成";
 const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些任務卡住了？原因是什麼？"];
 const NEAR_BOTTOM = 32;
 const PAGE_TURNS = 50;
+const SIDE_CARDS = 8;
 const FAR_FROM_BOTTOM = 160;
 
 function providersFrom(data) {
@@ -36,11 +37,11 @@ function modelLabel(route) {
 }
 
 function cardLink(card) {
-  const state = STATES.includes(card.state) ? card.state : "queued";
+  const state = STATES.includes(card.state) ? shownState(card) : "queued";
   return h("a", { class: "work", href: "#/history/" + encodeURIComponent(card.id) },
     stateIcon(state),
     h("span", { class: "work-title" }, publicText(card.title) || publicText(card.id)),
-    h("span", { class: "work-meta" }, h("span", { class: "mono" }, publicText(card.id)), STATE_LABEL[card.state] ?? "未知"),
+    h("span", { class: "work-meta" }, h("span", { class: "mono" }, publicText(card.id)), STATES.includes(card.state) ? STATE_LABEL[state] : "未知"),
   );
 }
 
@@ -185,7 +186,7 @@ function userRow(message, onRestore, onRetry) {
         cardKey = key;
         opened.replaceChildren(cards.length ? cancelAction({
           text: `已開的 ${cards.length} 個任務仍會執行，全部取消`, title: "取消已開的任務？", okText: "取消任務",
-          path: "/requests/cancel", body: { id: value.request }, names: () => cards.map((card) => publicText(card.title) || card.id),
+          path: "/requests/cancel", body: { id: value.request }, cards: () => cards,
         }) : "");
       }
       if (reason && note.textContent !== reason) note.textContent = reason;
@@ -344,7 +345,7 @@ export default {
       h("header", null, h("h2", { id: "chat-side-title" }, "未完成的任務"), h("a", { class: "link small", href: "#/board" }, "查看看板")),
       sideCards,
     );
-    const sideToggle = h("button", { type: "button", class: "btn btn-ghost chat-side-toggle", "aria-expanded": "false", "aria-controls": "chat-side", onclick: () => toggleSide() },
+    const sideToggle = h("button", { type: "button", class: "btn btn-ghost chat-side-toggle", "aria-label": "未完成的任務", "aria-expanded": "false", "aria-controls": "chat-side", onclick: () => toggleSide() },
       icon("panel", 16), h("span", null, "未完成的任務"));
     const layout = h("div", { class: "chat", hidden: true },
       h("header", { class: "chat-bar" }, h("h1", null, "執行長"), status, h("div", { class: "chat-bar-tools" }, create, sideToggle)),
@@ -455,9 +456,15 @@ export default {
     async function takeBack(item) {
       try {
         await post("/chat/unqueue", { id: item.id });
-        queue = queue.filter((other) => other.id !== item.id);
         // 輸入框已經有別的內容時不蓋掉，接在後面。
-        box.fill([area.value, item.text].filter(Boolean).join("\n\n"), [...picker.items(), ...(item.attachments ?? [])]);
+        const join = (text) => [text, item.text].filter(Boolean).join("\n\n");
+        if (!area.isConnected) { // 等待時已經換頁，下次開啟對話時要在。
+          const draft = readDraft("chat");
+          saveDraft("chat", { text: join(draft.text), files: [...(draft.files ?? []), ...(item.attachments ?? [])] });
+          return;
+        }
+        queue = queue.filter((other) => other.id !== item.id);
+        box.fill(join(area.value), item.attachments);
         drawQueue();
       } catch (error) {
         setFeedback(error);
@@ -465,7 +472,10 @@ export default {
       }
     }
 
+    let retrying = false;
     async function retry(turn) {
+      if (retrying) return;
+      retrying = true;
       try {
         setFeedback(null);
         const { queued } = await post("/chat/retry", { turn });
@@ -474,6 +484,7 @@ export default {
       } catch (error) {
         setFeedback(error);
       } finally {
+        retrying = false;
         requestRefresh();
       }
     }
@@ -698,7 +709,7 @@ export default {
           text: "核准", iconName: "check", tone: "quiet",
           confirm: {
             title: `核准「${roleName(role.id)}」？`,
-            body: "會先跑一次 org validate，沒通過就不寫入。啟用後這個職位就會被派工。",
+            body: "核准前會先檢查設定，沒有通過就不會寫入。核准後這個職位就能接任務。",
             okText: "確認核准", tone: "warn",
           },
           run: () => post(`/roles/${encodeURIComponent(role.id)}/approve`),
@@ -749,12 +760,14 @@ export default {
         const byId = new Map(open.map((card) => [card.id, card]));
         const recent = next.history.messages.flatMap((message) => message.cards).reverse();
         const ordered = new Set([...recent.map((card) => card.id), ...byId.keys()]);
-        cards = [...ordered].filter((id) => byId.has(id)).slice(0, 8).map((id) => byId.get(id));
+        cards = [...ordered].filter((id) => byId.has(id)).map((id) => byId.get(id));
       }
       const key = JSON.stringify(cards);
       if (key !== sideKey) {
         sideKey = key;
-        sideCards.replaceChildren(...(cards?.length ? cards.map(cardLink) : [
+        const rest = (cards?.length ?? 0) - SIDE_CARDS;
+        sideCards.replaceChildren(...(cards?.length ? [...cards.slice(0, SIDE_CARDS).map(cardLink),
+          ...(rest > 0 ? [h("a", { class: "link small chat-side-more", href: "#/board" }, `另有 ${rest} 件`)] : [])] : [
           h("p", { class: "chat-side-empty" }, cards ? "目前沒有未完成的任務。交辦工作後，任務會列在這裡。" : "暫時讀不到看板。"),
         ]));
       }

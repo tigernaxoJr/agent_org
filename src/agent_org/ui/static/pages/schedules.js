@@ -9,7 +9,7 @@ import { toolResult } from "./tools.js";
 
 const DAYS = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 const STATUS = { active: ["已啟用", "ok"], paused: ["已暫停", "warn"], ended: ["已結束", "muted"] };
-const PROBLEMS = { role: "執行職位已停用。請選擇其他執行職位，再繼續排程。", project: "找不到排程指定的專案。" };
+const PROBLEMS = { role: "執行職位已停用。請選擇其他執行職位，再繼續排程。", project: "找不到排程指定的專案。", card: "到期時開不了任務，例如它要等的任務已經取消。請修改內容，再繼續排程。" };
 const pathFor = (project) => `/projects/${encodeURIComponent(project)}/schedules`;
 
 function field(label, input) {

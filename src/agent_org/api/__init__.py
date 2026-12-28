@@ -104,7 +104,7 @@ def roles(root: Path, config_path: Path | None = None) -> list[dict[str, Any]]:
             row = {key: role[key] for key in ("title", "capabilities", "version", "status")}
             row |= {key: role["routing"][key] for key in ("model_tier", "preferred_cli")}
         except (OSError, KeyError, TypeError, ValueError, YAMLError):
-            # One broken file must not hide the other roles. `org validate` says what is wrong with it.
+            # One broken file must not hide the other roles. role_routing says what is wrong with it.
             row = {"title": role_id, "capabilities": [], "version": None, "status": "invalid",
                    "model_tier": None, "preferred_cli": None}
         rows.append({"id": role_id, **row, "path": folder})
@@ -267,7 +267,9 @@ def role_routing(
                         effort[cli] and override.get("effort")
                     ) else "tier",
                 }
-        except (OSError, KeyError, TypeError, ValueError, ValidationError, YAMLError):
+        except (OSError, KeyError, TypeError, ValueError, ValidationError, YAMLError) as error:
+            place = f"{error.json_path}: {error.message}" if isinstance(error, ValidationError) else str(error)
+            row["problem"] = f"role.yaml {place}"
             continue
         if entry["id"] in saved:
             row["model_tier"] = routing["model_tier"]

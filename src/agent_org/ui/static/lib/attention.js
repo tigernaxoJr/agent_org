@@ -28,6 +28,7 @@ export function attentionItems({ board, roles, providers, library, cards = true 
     if (profile.auth_status !== "expired") continue;
     items.push({
       key: `auth:${profile.provider}/${profile.profile}`,
+      provider: profile.provider,
       page: "accounts",
       tone: "bad",
       title: `${profile.provider} 的登入已過期`,
@@ -39,7 +40,8 @@ export function attentionItems({ board, roles, providers, library, cards = true 
   const held = Object.groupBy((board?.cards?.queued ?? []).filter((card) => NEEDS_SETTING.has(card.dispatch_hold)), (card) => `${card.dispatch_hold}:${card.role_id}`);
   for (const [key, [card, ...others]] of Object.entries(held)) {
     // 登入過期已經列在上面，登入後就會開始。
-    if (card.dispatch_hold === "no_eligible_cli" && items.some((item) => item.page === "accounts")) continue;
+    const usable = roles?.find((role) => role.id === card.role_id)?.routing?.allowed_cli ?? [];
+    if (card.dispatch_hold === "no_eligible_cli" && items.some((item) => usable.includes(item.provider))) continue;
     items.push({
       key: `hold:${key}`,
       page: "roles",

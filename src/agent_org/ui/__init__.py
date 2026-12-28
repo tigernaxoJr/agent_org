@@ -463,7 +463,7 @@ def server(
                         200,
                         actions.settings()
                         if url.path == "/api/settings"
-                        else actions.audit(),
+                        else actions.audit_log(),
                     )
                 except Exception:
                     LOG.exception("Request failed: GET %s", url.path)

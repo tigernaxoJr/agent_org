@@ -415,7 +415,6 @@ function draftCard(role, keep, read) {
 const STATUS = { active: ["啟用", "done"], draft: ["待核准", "in_review"], unregistered: ["未登記", "blocked"], invalid: ["設定有誤", "blocked"] };
 const STATUS_TIP = {
   unregistered: "看板上有這個職位的任務，但找不到這個職位的檔案",
-  invalid: "這個職位的 role.yaml 讀不出來，請執行 org validate 看原因",
 };
 
 export default {
@@ -461,12 +460,13 @@ export default {
           h("div", { class: "table-wrap" }, h("table", { class: "table is-stack roles-table" },
             h("thead", null, h("tr", null, h("th", null, "職位"), h("th", null, "狀態"), h("th", null, "模型"), h("th", { class: "is-wide" }, "預設等級"), h("th", { class: "num" }, "執行中"), h("th", { class: "num" }, "未完成"), h("th", { class: "num is-wide" }, "已完成"), h("th", null, h("span", { class: "sr-only" }, "操作")))),
             h("tbody", null, all.map((role) => {
-              const [text, dot] = STATUS[role.status] ?? [role.status ?? "未知", "queued"];
+              const [text, dot] = STATUS[role.problem ? "invalid" : role.status] ?? [role.status ?? "未知", "queued"];
               const work = load[role.id] ?? { open: 0, done: 0, active: 0 };
               const model = role.resolved?.[role.routing?.preferred_cli];
               return h("tr", null,
                 h("td", { class: "stack-title" }, h("span", { class: "role-cell" }, monogram(role.id, { size: 32 }), h("span", null, h("strong", null, roleName(role.id)), h("span", { class: "role-id" }, [roleName(role.id) !== role.id && role.id, role.version != null && `v${role.version}`].filter(Boolean).join(" · "))))),
-                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": STATUS_TIP[role.status] ?? null }, h("span", { class: `dot st-${dot}` }), text)),
+                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": STATUS_TIP[role.status] ?? null }, h("span", { class: `dot st-${dot}` }), text),
+                  role.problem ? h("div", { class: "cell-sub role-problem" }, role.problem) : null),
                 h("td", { "data-label": "模型" }, role.preferred_cli ? [h("div", null, mono([model?.model, model?.effort].filter(Boolean).join(" · ") || "—")), h("div", { class: "cell-sub" }, role.preferred_cli, model?.source === "override" ? "，自訂" : "，依等級")] : "—"),
                 h("td", { class: "is-wide", "data-label": "預設等級" }, label(TIER_LABEL, role.model_tier)),
                 h("td", { class: "num", "data-label": "執行中" }, work.active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), String(work.active)) : h("span", { class: "muted" }, "0")),

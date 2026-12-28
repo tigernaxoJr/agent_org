@@ -92,10 +92,12 @@ def test_ui_serves_static_files_and_api(org, card):
         assert board["counts"]["queued"] == 1
         assert board["cards"]["queued"][0]["title"] == "private title [redacted]"
         _, _, body = fetch(conn, "/api/roles")
-        assert json.loads(body) == [{
+        [role] = json.loads(body)
+        assert role.pop("problem").startswith("role.yaml $")  # Without the parts that this test does not need.
+        assert role == {
             "id": card["role_id"], "version": "1", "status": "active", "title": "後端工程師 [redacted]",
             "model_tier": "medium", "preferred_cli": "codex",
-        }]
+        }
 
         for path, expected in (
             ("/api/card_history/unknown", 404),

@@ -92,7 +92,7 @@ function stages(status, planned) {
 const RESULT = {
   passed: ["check", "通過", "ok"],
   failed: ["close", "沒有通過", "bad"],
-  said: ["file", "附了依據", "muted"],
+  said: ["file", "AI 回報完成", "muted"],
   unknown: ["more", "沒有回報", "muted"],
 };
 
@@ -113,7 +113,9 @@ function criteria(card) {
     h("h4", null, icon("review", 15), "驗收標準", source ? h("span", { class: reviewed ? "is-ok" : null }, source) : null),
     h("ul", { class: "verdicts" }, wanted.map((text, i) => {
       const row = byIndex.get(i + 1);
-      return verdict(reviewed ? "passed" : row ? (row.status === "failed" ? "failed" : "said") : "unknown", text, row?.evidence);
+      // 手機沒有游標提示，圖示的意思要寫出來。
+      const evidence = row?.evidence ? `依據：${row.evidence}` : !row && byIndex.size && !reviewed ? "AI 沒有回報這一項" : null;
+      return verdict(reviewed ? "passed" : row ? (row.status === "failed" ? "failed" : "said") : "unknown", text, evidence);
     })));
 }
 
@@ -182,6 +184,11 @@ function outcome(card) {
     delivery(card), criteria(card), checks(result), artifacts(result), files(result));
 }
 
+function answers(card) {
+  return (card.answers ?? []).map((row) => h("blockquote", { class: "reason is-note" },
+    h("strong", null, "你的回覆"), " ", h("span", { class: "muted small" }, rel(row.at)), h("p", null, publicText(row.text))));
+}
+
 function taskItem({ card, wait, cancels, cards }, solo, opened) {
   // 由人決定要不要通過時，成果就列在下方，不必到別頁找。
   const detail = needsPerson(card) ? [askPanel(card, { showTitle: false, cards }), card.can_accept ? outcome(card) : null]
@@ -194,7 +201,7 @@ function taskItem({ card, wait, cancels, cards }, solo, opened) {
   // 需要處理的一定攤開；完成的在只有少數任務時攤開，其餘收起保持可掃讀。
   return h("details", { class: cls("task", needsPerson(card) && "is-asking"), open: needsPerson(card) || (opened.get(card.id) ?? solo) },
     h("summary", { "data-key": `task:${card.id}`, onclick: (event) => opened.set(card.id, !event.currentTarget.parentElement.open) }, icon("chevron", 15), head),
-    h("div", { class: "task-body" }, detail,
+    h("div", { class: "task-body" }, detail, answers(card),
       needsPerson(card) ? null : h("div", { class: "task-foot" }, h("a", { class: "link small", href: cardHref(card) }, `${card.id} 的執行經過`),
         card.state === "cancelled" ? restoreAction(card) : cancels ? cancelTask(card, () => cards) : null)));
 }
@@ -264,7 +271,7 @@ function mountWork(root, route) {
   // 只建立一次：每 5 秒的更新不能把展開中的確認收起來。
   const cancel = cancelAction({
     text: "取消工作", title: "取消這件工作？", okText: "取消工作", path: "/requests/cancel", body: { id: route.param },
-    names: () => work.cards.filter(unfinished).map((card) => card.title ?? card.id),
+    cards: () => work.cards.filter(unfinished), others: () => work.cards,
   });
   const missing = h("div", { hidden: true }, empty("inbox", "找不到這件工作", "連結可能打錯，或這件工作已經不在目前的資料裡。"));
   root.append(missing);

@@ -2,7 +2,7 @@
 
 import { ApiError, forgetInflight, get } from "./lib/api.js";
 import { empty, h, icon, installTooltip } from "./lib/dom.js";
-import { relative, roughDuration, shortDuration, timeOfDay } from "./lib/format.js";
+import { duration, relative, roughDuration, timeOfDay } from "./lib/format.js";
 import { announce } from "./lib/notify.js";
 import { createPalette } from "./lib/palette.js";
 import { roleNames, setRoles } from "./lib/roles.js";
@@ -24,6 +24,7 @@ const POLL_MS = 5000;
 const HIDDEN_POLL_MS = 30000; // 在背景的分頁只看有沒有事要通知。
 const PAGES = { home, work, chat, board, history, accounts, roles, schedules, tools, usage, settings };
 
+const main = document.getElementById("main");
 const view = document.getElementById("view");
 const offline = document.getElementById("offline");
 const openPalette = createPalette(() => shell.data);
@@ -69,9 +70,13 @@ function open(route, key) {
   current?.update.dispose?.();
   shell.setRoute(route);
   document.title = `${page.title(route)} · Agent Org`;
+  main.setAttribute("aria-label", page.title(route));
   view.replaceChildren();
   const target = { key, route, page, update: page.mount(view, { ...route, from: current?.route }), lastJson: null, waiting: null, before, y: back?.y };
+  const first = !current;
   current = target;
+  // 換頁後從新的內容開始讀，焦點不會留在選單或已經不見的連結上。
+  if (!first && !view.contains(document.activeElement)) main.focus({ preventScroll: true });
   window.scrollTo(0, 0);
   // 本機讀取通常很快，超過 200ms 才顯示佔位，避免閃爍。
   setTimeout(() => {
@@ -151,13 +156,14 @@ function tick() {
   const set = (el, text) => el.textContent !== text && (el.textContent = text);
   const title = (waiting ? `(${waiting}) ` : "") + document.title.replace(/^\(\d+\) /, "");
   if (document.title !== title) document.title = title;
-  for (const el of document.querySelectorAll("[data-started]")) set(el, (el.dataset.unit === "minute" ? roughDuration : shortDuration)(now - Number(el.dataset.started)));
+  for (const el of document.querySelectorAll("[data-started]")) set(el, (el.dataset.unit === "minute" ? roughDuration : duration)(now - Number(el.dataset.started)));
   for (const el of document.querySelectorAll("[data-rel]")) set(el, relative(Number(el.dataset.rel), now));
   if (!offline.hidden && !offline.querySelector("button")) shell.setSync("off", lastSync ? `停在 ${timeOfDay(lastSync)}` : "未連線");
   else shell.setSync(lastSync ? "ok" : "wait", lastSync ? `${timeOfDay(lastSync)} 更新` : "連線中…");
 }
 
 installTooltip(document.getElementById("tooltip"));
+document.getElementById("skip").addEventListener("click", () => main.focus());
 window.addEventListener("hashchange", refresh);
 window.addEventListener("org:renewed", () => (renewed = true));
 // 自己會留草稿的欄位（data-kept）與搜尋欄不算沒存。

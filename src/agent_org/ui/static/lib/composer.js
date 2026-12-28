@@ -7,9 +7,13 @@ import { h } from "./dom.js";
 // 打到一半的內容留在這個分頁：換頁、重新整理、服務重新啟動都還在。
 const PREFIX = `agent-org-draft${viewId}:`;
 
+// 舊版的交辦與對話草稿只有文字，升級後第一次開啟時接手。
+const before = (key) => `agent-org-${key}-draft${viewId}`;
+
 export function readDraft(key) {
   try {
-    return JSON.parse(sessionStorage.getItem(PREFIX + key)) ?? {};
+    const saved = sessionStorage.getItem(PREFIX + key);
+    return saved ? JSON.parse(saved) : { text: sessionStorage.getItem(before(key)) ?? "" };
   } catch {
     return {};
   }
@@ -19,6 +23,7 @@ export function saveDraft(key, value) {
   try {
     if (value.text || value.files?.length) sessionStorage.setItem(PREFIX + key, JSON.stringify(value));
     else sessionStorage.removeItem(PREFIX + key);
+    sessionStorage.removeItem(before(key));
   } catch {
     // 沒有儲存空間時只是不保留草稿。
   }
@@ -84,7 +89,7 @@ export function composer({ key, label, placeholder = "", rows = 1, maxHeight = 2
     },
     fill(text, files) {
       area.value = text;
-      if (files) picker.set(files);
+      if (files) picker.append(files);
       changed();
       area.focus();
       area.setSelectionRange(text.length, text.length);

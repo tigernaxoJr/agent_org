@@ -5,9 +5,10 @@ import { get, post } from "../lib/api.js";
 import { attentionItems } from "../lib/attention.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { arrange } from "../lib/keyed.js";
-import { full, HOLD_LABEL, label, relative, shortDuration, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
+import { duration, full, HOLD_LABEL, label, relative, STATE_LABEL, TIER_LABEL } from "../lib/format.js";
 import { projectFilter } from "../lib/project-filter.js";
 import { monogram, pageHead, stateIcon, tag } from "../lib/ui.js";
+import { shownState } from "../lib/requests.js";
 import { roleName } from "../lib/roles.js";
 
 const COLUMNS = ["queued", "claimed", "in_review", "blocked", "done"];
@@ -56,7 +57,7 @@ function cardStatus(card, run) {
     if (nextTone === "bad" || !tone) tone = nextTone;
   };
   if (KIND_LABEL[card.kind]) add(card.kind === "human_action" && !card.waiting_for?.length ? "bad" : null, KIND_LABEL[card.kind]);
-  if (card.waiting_capacity) add("warn", card.capacity_reset_at ? ["等額度，", h("span", { "data-rel": card.capacity_reset_at }, relative(card.capacity_reset_at))] : "等待額度恢復");
+  if (card.waiting_capacity && !card.dispatch_hold) add("warn", card.capacity_reset_at ? ["等額度，", h("span", { "data-rel": card.capacity_reset_at }, relative(card.capacity_reset_at))] : "等待額度恢復");
   if (card.dispatch_hold) add("warn", label(HOLD_LABEL, card.dispatch_hold));
   if (card.waiting_for?.length) add(null, `等 ${card.waiting_for.join("、")} 完成`);
   if (card.rejection_count) add("warn", `退回 ${card.rejection_count} 次`);
@@ -79,12 +80,12 @@ function cardItem(card, run, showProject) {
     reset ? `額度重置：${full(reset)}` : null,
     run && card.model_tier ? `${label(TIER_LABEL, card.model_tier)}等級` : null,
     run ? `帳號 ${run.profile ?? "—"}` : null,
-    run?.run_id ? `Run ${run.run_id}` : null,
+    run?.run_id ? `執行編號 ${run.run_id}` : null,
   ].filter(Boolean).join("\n");
   return h("a", { href: `#/history/${encodeURIComponent(card.id)}`, "data-key": `card:${card.id}`, class: cls("card", run && "is-live", card.state === "done" && "is-done-card") },
     h("span", { class: "card-top" },
       h("span", { class: "card-ref", title: [card.id, card.project].filter(Boolean).join(" · ") }, h("span", { class: "mono" }, card.id ?? "（無法顯示的 ID）"), showProject && card.project ? ` · ${card.project}` : null),
-      run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, shortDuration(Date.now() / 1000 - run.started))) : null),
+      run ? h("span", { class: "card-clock" }, h("span", { class: "live-dot" }), h("span", { class: "mono", "data-started": run.started }, duration(Date.now() / 1000 - run.started))) : null),
     h("span", { class: "card-title", title }, title),
     h("span", { class: "card-foot" },
       card.role_id ? monogram(card.role_id, { size: 28 }) : null,
@@ -202,7 +203,8 @@ export default {
       if (!picked) choose(FIRST_ON_PHONE.find((state) => board.cards[state]?.length) ?? "queued");
       for (const [state, column] of columns) {
         const list = board.cards[state] ?? [];
-        const total = board.counts?.[state] ?? list.length;
+        // 只有完成的可能沒有全部送來。
+        const total = (state === "done" && board.counts?.done) || list.length;
         const limit = COLUMN_LIMIT[state];
         const shown = limit ? list.slice(-limit).reverse() : list;
         const nodes = shown.map((card) => {
@@ -268,11 +270,12 @@ export default {
         COLUMNS.map((state) => [state, (board.cards[state] ?? []).filter((card) => card.project === project)]),
       ) } : board;
       const items = attentionItems({ board: scoped, roles, providers });
-      const size = (state) => scoped.cards[state]?.length ?? 0;
+      const shown = { ...scoped, cards: Object.groupBy(COLUMNS.flatMap((state) => scoped.cards[state] ?? []), shownState) };
+      const size = (state) => shown.cards[state]?.length ?? 0;
       const text = `${size("claimed")} 件進行中，${size("in_review")} 件檢查中，${size("queued")} 件等待中。${items.length ? `有 ${items.length} 件事需要你處理。` : "目前沒有需要你處理的事。"}`;
       if (summary.textContent !== text) summary.textContent = text;
       todo.update(items);
-      latest = { board: scoped, project, runs: liveRuns(board.active_runs) };
+      latest = { board: shown, project, runs: liveRuns(board.active_runs) };
       commit();
     };
     update.route = () => { picked = false; };

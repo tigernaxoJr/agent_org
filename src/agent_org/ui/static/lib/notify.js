@@ -12,12 +12,16 @@ export function announce(requests) {
   const waiting = requests.filter((request) => WAITS[request.status]);
   if (known && document.hidden && globalThis.Notification?.permission === "granted") {
     for (const request of waiting.filter((item) => known.get(item.id) !== item.status)) {
-      const note = new Notification(requestTitle(request), { body: WAITS[request.status], tag: `${request.id}:${request.status}` });
-      note.onclick = () => {
-        window.focus();
-        location.hash = workHref(request);
-        note.close();
-      };
+      try {
+        const note = new Notification(requestTitle(request), { body: WAITS[request.status], tag: `${request.id}:${request.status}` });
+        note.onclick = () => {
+          window.focus();
+          location.hash = workHref(request);
+          note.close();
+        };
+      } catch {
+        // 有些環境允許通知，但不讓網頁直接建立。件數仍寫在分頁標題上。
+      }
     }
   }
   known = new Map(requests.map((request) => [request.id, request.status]));

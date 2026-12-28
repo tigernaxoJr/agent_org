@@ -45,7 +45,7 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 外框 | 「交辦新工作」按鈕、導覽列、「AI 員工」與最後更新時間；`Ctrl K` 可搜尋卡片或跳到任何頁面。手機改用底部分頁列。介面檔案沒有載入完成時會說明原因，服務恢復後自動重新載入 |
 | 工作台（首頁） | 交辦輸入框，以及依「該使用者做什麼」排列的工作。卡住的任務直接顯示原因與回覆框，執行長的提問與沒有完成的安排也在這裡回答或重試。派工暫停時可直接恢復 |
 | 所有工作 | 每件工作一列，可依狀態、專案與文字篩選，文字包含交辦的全文。看完一件返回時停在原本的位置。同一區的分頁可切換到看板與任務清單 |
-| 單件工作 | 原始需求、所在階段、各任務的成果（摘要、驗收標準、檢查、變更的檔案、是否已套用到專案）與這件工作的對話。驗收時可接受成果，或寫下要改的地方交給執行長；修改開出的任務仍屬於同一件工作 |
+| 單件工作 | 原始需求、所在階段、各任務的成果（摘要、驗收標準、檢查、變更的檔案、是否已套用到專案）、使用者對各任務回覆過的內容，與這件工作的對話。驗收時可接受成果，或寫下要改的地方交給執行長；修改開出的任務仍屬於同一件工作 |
 | 對話 | 與 orchestrator 對話（回覆以 Markdown 顯示，只產生固定幾種元素，連結限 http 與 https）、開新 session、停止目前這輪、查看建立的卡片。每則回覆顯示 CLI、模型、effort 與 profile，服務選單旁顯示下一輪的路由設定；有職位草稿時在輸入框上方列出並可直接核准。外部 agent 送的訊息標示其名稱。執行長回覆時仍可送出下一則，排隊中的可以收回；停止或失敗的那一輪可以再試一次，或把文字與附件放回輸入框修改 |
 | 設定 → 專案管理 | 建立、匯入或移除專案，也可設定個別專案的遠端伺服器。建立或匯入時，可在進階設定自訂檢查指令及是否在通過檢查後自動套用成果。自動套用只會更新本機專案。 |
 | 專案管理 → 排程 | 在專案內新增、修改、暫停、繼續及結束排程。可指定先執行的工具。顯示下次執行、最近一次是否略過、工具結果與最近卡片。執行長也可在對話中建立排程。 |
@@ -58,7 +58,7 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 設定 → 任務執行 | 派工開關、並發上限與獨立審查開關。設定的每個分頁只處理一件事，職位、帳號與額度、用量與專案也是其中的分頁 |
 | 設定 → 外部工具 | 建立與撤銷外部 agent 的存取權杖 |
 | 設定 → 資料 | 建立或切換 runtime、確認永久刪除 |
-| 設定 → 操作紀錄 | 標示是人、orchestrator 或哪個外部 agent |
+| 設定 → 操作紀錄 | 標示是人、orchestrator 或哪個外部 agent，以及操作的任務、工作或附件的名稱 |
 
 ## 階段
 
@@ -101,7 +101,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/roles/defaults` | 各 CLI 每個等級預設的模型與 effort：`{<cli>:{supports_effort,tiers:{<等級>:{model,effort}}}}`。 |
 | `GET /api/cards/{id}` | 一個任務的摘要，另有 `description`、`acceptance` 與 `attachments`。 |
 | `GET /api/requests` | `{requests,counts}`，最近更新的在前。已接受的只回最近 50 件，`?all=1` 回傳全部。每筆有 `{id,title,text,at,status,reply,origin,projects,updated_at,finished_at,accepted_at,cards,done,total}`。 |
-| `GET /api/requests/{id}` | 同上，`text` 是全文，另有 `messages`，以及每個任務的 `description`、`acceptance`、`branch`、`merged_sha`、`result`。`result.criteria` 是執行者自己的說明，`result.review` 是獨立審查的整體結論。`result.files` 只含這個任務自己的變更，最多 200 個；無法確定時為 `null`。 |
+| `GET /api/requests/{id}` | 同上，`text` 是全文，另有 `messages`，以及每個任務的 `description`、`acceptance`、`answers`（使用者回覆過的內容 `[{at,text}]`）、`branch`、`merged_sha`、`result`。`result.criteria` 是執行者自己的說明，`result.review` 是獨立審查的整體結論。`result.files` 只含這個任務自己的變更，最多 200 個；無法確定時為 `null`。 |
 | `POST /api/requests/accept` | 接受 `{ids}`（1 到 500 個），回傳 `{accepted,skipped}`；不是 `to_review`、也沒有 `reply` 的會略過。 |
 | `POST /api/requests/cancel` | 接受 `{id}`，取消這件工作尚未完成的任務，並停止正在安排它的那一輪對話。回傳 `{ok,cancelled}`，沒有可取消的內容時回傳 409。 |
 | `GET /api/runs/{run}/artifacts/{路徑}` | 下載任務交付的檔案，只限該次執行列出的產出。`?inline=1` 讓瀏覽器直接顯示文字、JSON、PNG、JPEG、WebP 與 PDF，其他類型（包含 HTML 與 SVG）一律下載。 |
@@ -111,7 +111,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `POST /api/attachments/{id}/pin` | 接受 `{pinned}`，釘選的檔案不會被清理。 |
 | `POST /api/attachments/from-artifact` | 接受 `{run_id,path}`，把一個產出存成可以再引用的附件。 |
 | `POST /api/artifacts/cleanup` | 立即清理過期的附件與產出，回傳清理的數量。 |
-| `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
+| `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`、`editable`。定義在 `projects.yaml` 的專案 `editable` 為 `false`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
 | `POST /api/projects` | 匯入接受 `{id,repo,test?,lint?,auto_merge?}`。`repo` 可為已有版本的資料夾或遠端網址。建立空白專案時改用 `create_empty: true`，在工作區建立空白版本。兩者都寫入本機 `settings.db` 並回傳 201。重複代號或建立時遇到同名資料夾回傳 409。 |
 | `GET /api/projects/{id}/remote` | 回傳 `{configured,url}`。含憑證的既有網址以 `null` 表示。 |
 | `POST /api/projects/{id}/remote` | 接受 `{url}`，設定專案的主要遠端伺服器並回傳 `{configured,url}`。此操作只儲存連線資訊。 |
@@ -167,7 +167,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `POST /login/cancel` | 接受 `{id}`，結束進行中的登入 |
 | `POST /cli/install` | 接受 `{provider}`，用官方指令安裝或更新該 CLI，回傳 `{ok,provider,version}` |
 
-另有唯讀的 `GET /settings`、`GET /audit`。設定會回傳派工狀態、存取權杖的名稱與使用時間、目前的 runtime 路徑、上一個可快速選取的路徑，以及最近一次 runtime 操作的結果。每次成功的寫入都追加到目前 runtime 的 `audit.jsonl`（`time`、`who`、`action`、`target`、`detail`）；`who` 是 `human-ui`、`human-cli`、`orchestrator` 或 `agent:<權杖名稱>`；`/audit` 不回傳備註內容。
+另有唯讀的 `GET /settings`、`GET /audit`。設定會回傳派工狀態、存取權杖的名稱與使用時間、目前的 runtime 路徑、上一個可快速選取的路徑，以及最近一次 runtime 操作的結果。每次成功的寫入都追加到目前 runtime 的 `audit.jsonl`（`time`、`who`、`action`、`target`、`detail`）；`who` 是 `human-ui`、`human-cli`、`orchestrator` 或 `agent:<權杖名稱>`；`/audit` 不回傳備註內容，另附操作對象的名稱 `name`。
 
 ## 登入與反向代理
 

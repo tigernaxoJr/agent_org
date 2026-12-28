@@ -52,8 +52,10 @@ export function forgetInflight() {
 async function renew(next) {
   if (document.querySelector("[data-touched]")) {
     const page = await fetch("./", { cache: "no-store" }).then((response) => response.text(), () => "");
-    const token = new DOMParser().parseFromString(page, "text/html").querySelector('meta[name="org-token"]')?.content;
-    if (token) {
+    const found = new DOMParser().parseFromString(page, "text/html");
+    const token = found.querySelector('meta[name="org-token"]')?.content;
+    // 另一個分頁可能已經換成別的帳號，這裡的內容不能寫進那個帳號。
+    if (token && (found.querySelector('meta[name="org-view"]')?.content ?? "") === viewId) {
       document.querySelector('meta[name="org-token"]').content = token;
       generation = next;
       window.dispatchEvent(new Event("org:renewed"));

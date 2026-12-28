@@ -27,6 +27,7 @@ from agent_org import api, attachments
 from agent_org.adapters.base import Capability
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry, default_registry
 from agent_org.api import requests
+from agent_org.api.http import _public_text
 from agent_org.api.library import detail as library_detail
 from agent_org.api.library import listing as library_listing
 from agent_org.api.projects import (
@@ -83,8 +84,8 @@ _CARD_FIELDS = (
     "model_tier", "provider_pref", "lane_id", "attachments", "depends_on",
 )
 _AGENT = re.compile(r"agent:[a-z0-9][a-z0-9-]{0,31}")
-_CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
-_TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
+_CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
+_TARGET = re.compile(r"[a-z]+:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}")
 _MODEL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _ROUTING_FIELDS = {
     "allowed_cli", "preferred_cli", "fallback_cli", "model_tier", "models", "allow_unscoped_writes",
@@ -293,8 +294,9 @@ class Actions:
     # ---------- reads ----------
 
     def projects(self) -> list[dict[str, Any]]:
+        own = {row["id"] for row in SettingsStore.for_config(self.config_path).project_rows()}
         return [
-            public_project(project)
+            {**public_project(project), "editable": project.id in own}  # The others are in projects.yaml.
             for project in load_effective_projects(self.root, self.config_path).values()
         ]
 
@@ -483,6 +485,23 @@ class Actions:
             )
             if len(rows) >= limit:
                 break
+        return rows
+
+    def audit_log(self) -> list[dict[str, Any]]:
+        """The recent writes with the name of what each was about, for a person to read."""
+        rows = self.audit()
+        titles: dict[str, str | None] | None = None
+        for row in rows:
+            kind, _, id = (row["target"] or "").partition(":")
+            name = None
+            if kind == "card":
+                name = (self.store.get(id) or {}).get("title")
+            elif kind == "attachment":
+                name = (attachments.get_attachment(self.store, id) or {}).get("name")
+            elif kind == "request":
+                titles = requests.titles(self.store) if titles is None else titles
+                name = titles.get(id)
+            row["name"] = _public_text(name, 120)
         return rows
 
     # ---------- writes ----------
@@ -679,13 +698,7 @@ class Actions:
         """Take back everything of a request that is not finished yet."""
         request = self._known_request(request_id)
         # A turn that still plans the request would open new cards for it.
-        stopped = False
-        if self.chat is not None:
-            for row in self.store.queued_chats(self.chat.lane):
-                if row["request_id"] == request["id"]:
-                    stopped = self.store.unqueue_chat(self.chat.lane, row["id"]) or stopped
-            if any(turn["status"] == "running" for turn in request["turns"]):
-                stopped = self.store.stop_chat(self.chat.lane) or stopped
+        stopped = self.chat is not None and self.store.stop_request(self.chat.lane, request["id"])
         cancelled: list[str] = []
         for card in request["cards"]:
             if card["state"] not in ("done", "cancelled") and card["id"] not in cancelled:
@@ -763,7 +776,7 @@ class Actions:
             raise ActionError(409 if isinstance(error, ChatBusy) else 400, str(error)) from error
         except (ValueError, ValidationError, yaml.YAMLError) as error:
             LOG.exception("Could not start the conversation")
-            raise ActionError(409, "執行長的職位設定不正確，請先用 org validate 檢查 roles 資料夾。") from error
+            raise ActionError(409, "執行長的職位設定有錯誤，無法開始對話。請到職位頁查看原因。") from error
         raise ActionError(404, "沒有這個操作。")
 
     def _retry_chat(self, turn: object) -> dict[str, Any]:
@@ -775,9 +788,13 @@ class Actions:
         if row["status"] not in ("error", "stopped"):
             raise ActionError(409, "這則訊息已經有回覆，不用再送一次。")
         assert isinstance(turn, int)
-        sent = self.chat.send(
-            row["text"], request=self.store.chat_request(turn) or f"c{turn}", attachments=row["attachments"],
-        )
+        request = self.store.chat_request(turn) or f"c{turn}"
+        later = [row["turn"] for row in (requests.find(self.store, request) or {"turns": []})["turns"]]
+        if max(later, default=turn) > turn or any(
+            item["request_id"] == request for item in self.store.queued_chats(self.chat.lane)
+        ):
+            raise ActionError(409, "這則訊息已經重新送出。")
+        sent = self.chat.send(row["text"], request=request, attachments=row["attachments"])
         self._audit("chat_send", f"chat:{sent.get('turn', 'queued')}")
         return dict(sent)
 
@@ -918,7 +935,7 @@ class Actions:
             validate_role(yaml.safe_load(updated))
         except ValidationError as error:
             raise ActionError(
-                422, "這個職位的設定沒有通過檢查，沒有寫入任何變更。修正 role.yaml 後可以先用 org validate 檢查。",
+                422, "這個職位的設定沒有通過檢查，沒有寫入任何變更。",
                 [role_error(entry["id"], error)[:300]],
             ) from error
         files = {"role.yaml": updated} if soul is None else {"soul.md": soul, "role.yaml": updated}

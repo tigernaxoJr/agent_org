@@ -302,7 +302,7 @@ function profileRow(provider, profile, buckets, active, now, keep) {
   return h("div", { class: "profile" },
     h("div", { class: "profile-id" },
       h("div", { class: "profile-name" }, h("strong", null, profile.profile ?? "—"),
-        active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), active === 1 ? "使用中" : `使用中，${active} 個 run`) : null),
+        active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), active === 1 ? "使用中" : `使用中，${active} 個任務`) : null),
       h("div", { class: cls("profile-auth", profile.auth_status === "expired" && "bad-text") },
         h("span", { class: `dot st-${AUTH_DOT[profile.auth_status] ?? "queued"}` }), label(AUTH_LABEL, profile.auth_status),
         profile.checked_at != null ? h("span", { class: "muted" }, rel(profile.checked_at, "檢查時間："), "檢查") : null),
@@ -420,7 +420,7 @@ export default {
       swap(body,
         figures(
           { label: "已登入帳號", value: `${okCount} / ${profiles.length}`, tone: okCount < profiles.length ? "warn" : null },
-          { label: "額度偏低或用盡", value: String(low), note: low ? "派工會避開" : "都有餘裕", tone: low ? "warn" : null },
+          { label: "額度偏低或用盡", value: String(low), note: low ? "派工會避開" : buckets.length ? "都有餘裕" : null, tone: low ? "warn" : null },
           { label: "額度未知或過舊", value: String(unknown), note: unknown ? "等待下一次觀察" : null },
         ),
         h("div", { class: "providers" }, providers.map((provider) => {
