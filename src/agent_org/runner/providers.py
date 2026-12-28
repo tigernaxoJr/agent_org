@@ -28,7 +28,9 @@ _TIER_NAMES = {"high", "medium", "low"}
 # Effort levels differ by CLI and model (codex lists xhigh, max, ...); keep them shell-safe.
 EFFORT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _VERSION = re.compile(r"(?<!\d)\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?")
-_WRITE_TOOLS = {"write_repo", "edit_repo", "shell", "bash", "run_tests", "git_commit"}
+_WRITE_TOOLS = {"write_repo", "edit_repo", "git_commit"}
+# These need a place to write as well, but what a command leaves behind is not the work.
+_SHELL_TOOLS = {"shell", "bash", "run_tests"}
 _PROBE_FAILURES = (
     OSError,
     AttributeError,
@@ -105,6 +107,13 @@ def load_model_catalog(path: Path) -> tuple[dict[str, dict[str, Model]], dict[st
     return models, quota_groups
 
 
+def _delivery(role: dict[str, Any], card: Card) -> tuple[bool, bool]:
+    """Whether the card delivers a commit, and whether its CLI has to be able to write at all."""
+    access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
+    commits = bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+    return commits, commits or bool(access & _SHELL_TOOLS)
+
+
 def supports_effort(adapter: Adapter | None) -> bool:
     spec = getattr(adapter, "manifest", {}).get("capabilities", {}).get("effort")
     return isinstance(spec, dict) and bool(spec.get("args"))
@@ -134,9 +143,16 @@ class Route:
     model: Model | None
     session_key: SessionKey | None
     cli_version: str | None
+    # The CLI itself is kept from writing.
     read_only: bool
+    # The card delivers what it reports, so nothing in the worktree is committed or merged.
+    report_only: bool
     lane_reuse: bool = False
     fork_parent: SessionKey | None = None
+
+    def writable_root(self, cwd: Path) -> Path | None:
+        scoped = Capability.WORKSPACE_WRITE_SANDBOX in self.capabilities
+        return cwd if scoped and not self.read_only else None
 
 
 def profile_directory(runtime: Path, provider: str, profile: str) -> Path | None:
@@ -472,7 +488,7 @@ class ProviderRouter:
         if not reviewing and card.get("provider_pref"):
             allowed.intersection_update(card["provider_pref"])
         access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
-        write = not reviewing and bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
+        commits, write = (False, False) if reviewing else _delivery(role, card)
         used_providers, used_models = review_avoid or (set(), set())
         records = provider_records(self.config.runtime_root)
         available = []
@@ -617,9 +633,8 @@ class ProviderRouter:
                             model,
                             key,
                             version,
-                            (unscoped or reviewing)
-                            and not write
-                            and Capability.READ_ONLY in caps,
+                            not write and Capability.READ_ONLY in caps,
+                            not commits,
                             bool(lane or human_lane),
                             fork_parent,
                         ),
@@ -635,9 +650,7 @@ class ProviderRouter:
         allowed = set(routing["allowed_cli"])
         if card.get("provider_pref"):
             allowed.intersection_update(card["provider_pref"])
-        access = set(role["tools"]["allow"]) - set(role["tools"]["deny"])
-        write = bool(card["scope"]["paths"] or access & _WRITE_TOOLS)
-        if write and not routing.get("allow_unscoped_writes", False):
+        if _delivery(role, card)[1] and not routing.get("allow_unscoped_writes", False):
             for provider in allowed:
                 if provider not in self.enabled:
                     continue

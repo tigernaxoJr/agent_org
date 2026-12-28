@@ -122,8 +122,11 @@ orchestrator decides on that. If you run a scheduled card, the tool is used for 
 
 
 def tool_names(role_id: str, tools: dict[str, Any]) -> list[str]:
-    """The board tools for the library. They need no entry in role.yaml, but it may deny them."""
-    names = ["get_skill", "search_skills", "run_tool", "propose_skill", *(["assign_skill"] if role_id == ORCHESTRATOR else [])]
+    """The board tools that need no entry in role.yaml, though it may deny them."""
+    names = [
+        "submit_result", "get_skill", "search_skills", "run_tool", "propose_skill",
+        *(["assign_skill"] if role_id == ORCHESTRATOR else []),
+    ]
     return [name for name in names if name not in tools["deny"]]
 
 

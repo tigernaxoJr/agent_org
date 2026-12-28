@@ -29,7 +29,9 @@ CLI 的指令、參數與輸出格式會隨版本改變。規格不能綁死在�
 | `config_dir` | 用環境變數指定設定目錄 | 只支援 `default` 一個 profile |
 | `list_models` | 列出可用模型 | 只依 `providers.yaml` 的人工目錄 |
 | `system_instructions` | 互動模式下交付指示 | 改用「第一則訊息」交付 |
-| `write_scope` | 把檔案寫入限制在工作目錄（或唯讀） | 該 provider 不可用於需要寫入隔離的職位；改靠 Runner 的 OS 層級限制 |
+| `write_scope` | 把檔案寫入限制在工作目錄 | 該 provider 不可用於需要寫入隔離的職位；改靠 Runner 的 OS 層級限制 |
+| `read_only` | 整次執行都不能寫檔 | 有 `write_scope` 就改用它，Runner 仍會丟棄改動；兩者都沒有的 provider 不接唯讀工作 |
+| `read_dirs` | 讓唯讀執行讀到工作目錄以外的指定目錄 | 不傳旗標；codex 與 agy 本來就讀得到 |
 | `sandbox_cleanup` | 由沙盒身分清除 Runner 指定的卡片工作目錄 | 一般清除失敗時記警告並重試 |
 | `headless_text_stream` | 無頭執行期間輸出助手正文增量 | 執行完成後一次交付助手正文 |
 | `tool_allowlist` | 限制可用工具／指令（唯讀、禁止 shell） | 該 provider 不可用於需要工具限制的職位 |
@@ -97,7 +99,9 @@ capabilities:
 | `sandbox_cleanup` | 以上層目錄為 cwd，跑 `codex sandbox -c sandbox_mode="workspace-write" -- cmd.exe /d /c rmdir /s /q <卡片目錄名>` 可刪除受限目錄。沙盒啟動使用者目錄下的 Python 會被拒（codex-cli 0.179.0，2026-12-20，Windows 實測）。以 subprocess 參數陣列執行以保留 `/c` 原樣。 | — | — |
 | `system_instructions` | `-c developer_instructions="…"`、`-c model_instructions_file=<檔>`、cwd 的 `AGENTS.md`（非 git 目錄也會注入）；`codex debug prompt-input` 可免費驗證；前兩者實際呼叫時模型有引用（實測） | `--system-prompt` / `--append-system-prompt`；`--system-prompt-snapshot` 預設 on：第一次請求時記錄，之後 resume 即使傳入新文字也沿用舊的，直到壓縮（help）；`--append-system-prompt` 實測有效 | cwd 的 `AGENTS.md` 會讀（實測）；設定目錄內的 `AGENTS.md` 在 `USERPROFILE` 隔離下沒生效（實測）；沒有系統指示旗標（help） |
 | `write_scope` | `-s workspace-write -C <dir>`：可寫 cwd 與**系統暫存目錄**，家目錄下其他路徑被拒（以 `codex sandbox` 驗證）；`-s read-only`：連 cwd 都不能寫；使用者設定可能是 `danger-full-access`，所以一律明確傳 `-s`（實測）。`codex sandbox -P :workspace\|:read-only -C <dir> -- <cmd>` 可免費驗證（實測） | `--permission-mode acceptEdits` 下，cwd 內寫入成功、cwd 外在無頭模式被拒（實測）；`--restricted`：檔案工具限制在工作目錄、移除指令工具（實測） | `--sandbox` **不擋**工作目錄外的寫入（`--mode auto` 下家目錄下的外部路徑可寫；預設 mode 下外部暫存路徑可寫）；`--mode plan` 拒絕 shell（實測） |
-| `tool_allowlist` | `--disable shell_tool` 移除 shell（實測）；沒有逐指令白名單；MCP server 有 `enabled_tools`／`disabled_tools` 設定鍵（二進位字串，?） | `--tools "<清單>"`（`""` 為全部停用）限制內建工具、`--allowedTools` 放行（含 `mcp__<名>__<工具>`）（實測）。職位的 `web` 對應 `WebSearch`、`WebFetch`，兩者要同時列入 `--tools` 與 `--allowedTools`，否則無頭模式會拒絕（2.1.358 實測，2026-12-26） | 無白名單旗標；只有 `--mode accept-edits\|auto\|plan`（help，plan 實測） |
+| `read_only` | `-s read-only`：shell 讀得到檔案、寫不進工作目錄，MCP 工具照常可用（0.180.0，2026-12-28，Linux 實測） | `--permission-mode dontAsk` 加上不含 `Edit`、`Write`、`Bash` 的 `--tools`：工作目錄內可讀、目錄外的讀取被拒，`--allowedTools` 列出的 MCP 工具可用（2.1.358，2026-12-28，實測） | `--mode plan`（實測，限制見下方陷阱） |
+| `read_dirs` | 不需要：唯讀沙盒可讀整個磁碟（實測） | `--add-dir <目錄>`，可重複；`dontAsk` 下可讀（2.1.358，2026-12-28，實測） | 不需要：`--mode plan` 沒有 `--add-dir` 也讀得到其他目錄（1.6.4，2026-12-28，Linux 實測） |
+| `tool_allowlist` | `--disable shell_tool` 移除 shell（實測）。移除後沒有任何工具能讀檔，所以有 `read_repo` 的職位在沙盒內保留 shell（0.180.0，乾淨設定，2026-12-28，實測）；沒有逐指令白名單；MCP server 有 `enabled_tools`／`disabled_tools` 設定鍵（二進位字串，?） | `--tools "<清單>"`（`""` 為全部停用）限制內建工具、`--allowedTools` 放行（含 `mcp__<名>__<工具>`）（實測）。職位的 `web` 對應 `WebSearch`、`WebFetch`，兩者要同時列入 `--tools` 與 `--allowedTools`，否則無頭模式會拒絕（2.1.358 實測，2026-12-26） | 無白名單旗標；只有 `--mode accept-edits\|auto\|plan`（help，plan 實測） |
 | `mcp_inline` | `-c mcp_servers.<名>.command=… -c mcp_servers.<名>.args=[…]`；無頭需加 `default_tools_approval_mode="approve"`，否則 `approval_policy=never` 拒絕呼叫（實測）。工具呼叫預設 60 秒逾時（官方文件），Runner 用 `tool_timeout_sec` 改為 120 秒。`--ignore-user-config` 後使用者的 MCP 不載入（實測） | `--mcp-config <json>` ＋ `--strict-mcp-config` 只用本次設定，init 事件的 `mcp_servers` 只剩本次（實測）；放行用 `--allowedTools`（實測） | 無單次旗標：`agy mcp add [旗標] <名> <command> [args…]` 寫進設定目錄，要搭配 `USERPROFILE` 隔離；stdio server 會連線但工具呼叫被拒，`denied_actions: [{action: mcp}]`，預設與 `--mode auto` 都是（實測） |
 | `isolate_user_config` | `--ignore-user-config`（實測有效，`--ignore-rules`、`--ephemeral` 見 help）；**Windows 副作用**：連使用者的 `windows.sandbox` 一併忽略，workspace-write 下 shell 寫入全回 `command rejected by policy`（實測）；`CODEX_HOME` 放暫存目錄下會警告（實測） | `--setting-sources ""`：hook 事件 4 → 0、使用者 MCP 不載入（實測）；`--restricted` 也忽略 user/project/local 設定（help+實測）；`--bare` 需 API key（help） | 改 `USERPROFILE`（實測）；`--settings <json\|file>` 為單次設定（help） |
 | `usage_format`（無頭 json） | `turn.completed` 的 usage 為 thread 累計值（見 `usage_per_call`） | `result.usage`：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 等（實測） | `usage.{input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens}`；`input_tokens + output_tokens == total_tokens`，`input_tokens` 不含 `cache_read_tokens`，resume 為累計值（1.6.4，2026-12-27，Windows 實測）；頂層另有 `conversation_id`、`status`、`response`、`num_turns`、`duration_seconds`、`denied_actions` |
@@ -109,6 +113,8 @@ capabilities:
 
 其他已知陷阱：
 
+- codex 不隔離使用者設定，所以使用者自己掛的 MCP 照樣載入。桌面版附的 `node_repl` 在沙盒外執行，能讀寫檔案（0.180.0，2026-12-28，Linux 實測）。唯讀工作因此仍要由 Runner 丟棄改動，不能只靠沙盒。
+- codex 的 `-c model_reasoning_effort=…` 會在 stderr 印出改用 `--effort` 的提醒，仍有效（0.180.0，2026-12-28，實測）。
 - agy `--mode plan` 不能在工作目錄寫檔，要求寫檔時會改寫一份計畫並等人核准；可以搜尋網頁，但沒有打開網頁的工具（1.6.4，2026-12-26，k3s Linux 實測）。
 - 階段量測以可辨識的檔案修改事件為界。若只有可能寫檔的 shell 或外部工具事件，且輸出無法確認是否有修改，階段標為 `unavailable`。
 - claude `--allowedTools` 會把後面的位置參數當成工具清單，prompt 要放在 `--` 之後（實測）。

@@ -55,13 +55,15 @@ capabilities:
   system_instructions: {args: [-c, 'developer_instructions={encoded_instructions}']}
   write_scope:
     args: [-s, workspace-write]
+  read_only: {args: [-s, read-only]}
   sandbox_cleanup:
     platform: win32
     cmd: [codex, sandbox, -c, 'sandbox_mode="workspace-write"', --, cmd.exe, /d, /c, rmdir, /s, /q, '{directory}']
   tool_allowlist:
     strategy: shell_toggle
     disable_shell: [--disable, shell_tool]
-    shell_roles: [shell, bash, run_tests, git_commit]
+    # The shell is also the only way to read files, attachments included.
+    shell_roles: [read_repo, shell, bash, run_tests, git_commit]
     role_tools: [read_repo, write_repo, edit_repo, shell, bash, run_tests, git_commit]
   mcp_inline:
     strategy: config_overrides

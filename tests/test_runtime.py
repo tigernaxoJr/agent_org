@@ -416,7 +416,7 @@ def test_failed_rotation_uses_the_fallback_handoff(tmp_path):
     router = _router(tmp_path, {"codex": Agent()})
     router.refresh(["codex"])
     route = Route(
-        router.registry.get("codex"), router.enabled["codex"][1], "default", None, None, None, None, False,
+        router.registry.get("codex"), router.enabled["codex"][1], "default", None, None, None, None, False, False,
     )
     execute_session(
         route, RunRequest("Next question", tmp_path, 5),

@@ -366,8 +366,8 @@ class ManifestAdapter:
         deny = set(tools.get("deny", ())) if tools is not None else set()
         if spec["strategy"] == "shell_toggle":
             # The CLI can remove shell altogether, but has no command-level allowlist.
-            # Under a write scope the sandbox bounds the shell, so denying a destructive
-            # variant does not need to remove it. Without a scope, any deny removes it.
+            # A sandbox bounds what the shell may write, so denying a destructive variant
+            # does not need to remove it. Without a sandbox, any deny removes it.
             keep = (allow - deny) & set(spec["shell_roles"]) and (scoped or not deny)
             return [] if keep else list(spec["disable_shell"])
         role_tools = spec["role_tools"]
@@ -430,12 +430,12 @@ class ManifestAdapter:
 
     def _common_args(
         self, cwd: Path, instructions: str, command: tuple[str, ...],
-        tools: Mapping[str, Sequence[str]] | None, scoped: bool,
+        tools: Mapping[str, Sequence[str]] | None, scoped: bool, read_only: bool = False,
     ) -> list[str]:
         args = self._args("set_cwd", cwd=cwd)
-        args += self._args("write_scope")
+        args += self._args("read_only" if read_only else "write_scope")
         args += self._args("isolate_user_config")
-        args += self._tool_args(tools, scoped)
+        args += self._tool_args(tools, scoped or read_only)
         args += self._mcp_args(command, tools)
         if instructions:
             args += self._args(
@@ -456,6 +456,8 @@ class ManifestAdapter:
             raise ValueError("The requested writable root must be the working directory")
         if scoped and not self._spec["write_scope"]:
             raise ValueError(f"{self.provider} cannot enforce a workspace write scope")
+        if request.read_only and (scoped or not self._spec.get("read_only")):
+            raise ValueError(f"{self.provider} cannot run this request read-only")
         if request.fork and (not request.session_id or not self._spec.get("fork")):
             raise ValueError(f"{self.provider} requires a session and fork support to fork")
         if request.session_id and request.session_id.startswith("-"):
@@ -465,15 +467,15 @@ class ManifestAdapter:
         if request.on_text:
             argv += self._args("headless_text_stream")
         argv += headless.get("extra", [])
-        argv += self._common_args(cwd, instructions, request.mcp_cmd, tools, scoped)
+        argv += self._common_args(
+            cwd, instructions, request.mcp_cmd, tools, scoped, request.read_only,
+        )
+        for directory in request.read_dirs:
+            argv += self._args("read_dirs", directory=directory)
         if request.model:
             argv += self._args("model", model=request.model)
         if request.effort:
             argv += self._args("effort", effort=request.effort)
-        if request.read_only:
-            if not self._spec.get("read_only"):
-                raise ValueError(f"{self.provider} has no read-only mode")
-            argv += self._args("read_only")
         if request.auto_compact_tokens:
             argv += self._args("auto_compact_threshold", tokens=request.auto_compact_tokens)
         if request.session_id:

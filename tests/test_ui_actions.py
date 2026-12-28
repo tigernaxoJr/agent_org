@@ -18,7 +18,7 @@ from typing import ClassVar
 import pytest
 import yaml
 
-from agent_org import api, roles_admin
+from agent_org import api, attachments, roles_admin
 from agent_org.adapters._process import ENDS_WITH_PARENT
 from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usage
 from agent_org.adapters.fake import FakeAdapter
@@ -390,7 +390,7 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
             if position == 1:
                 context = request.prompt.split("## Current org context\n\n", 1)[1]
                 context = json.loads(context.split("\n\n## User message", 1)[0])
-                assert context["registered_project_ids"] == ["example"]
+                assert list(context["registered_projects"]) == ["example"]
                 assert "orchestrator" in context["active_role_ids"]
                 assert {"id": "reviewer", "title": "Code Reviewer", "status": "draft", "capabilities": ["review"]} in (
                     context["role_directory"]
@@ -1145,6 +1145,33 @@ def test_read_only_chat_without_mcp_opens_a_card_from_its_reply(org, card):
         reply = client.get("/chat")[1]["messages"][-1]
     assert agent.seen[0].read_only and card["description"] in agent.seen[0].prompt
     assert reply["text"] == "開好了。" and len(reply["cards"]) == 1
+
+
+def test_a_later_question_still_finds_the_file_and_the_projects(org):
+    def files(request):
+        folder = request.cwd / ".org-inputs"
+        return {path.name: path.read_text() for path in folder.iterdir()} if folder.is_dir() else {}
+
+    seen = []
+    agent = ChatAgent(lambda request: (seen.append(files(request)), RunResult(0, message="ok", session_id="s1"))[1])
+    agent.capabilities = ChatAgent.capabilities | {Capability.READ_ONLY}
+    (org.root / "runner" / "projects.yaml").write_text(
+        "projects: [{id: example, repo: ../target, default_branch: main}]\n", encoding="utf-8",
+    )
+    first = attachments.save_upload(org.store, "contract.txt", b"v1", mime="text/plain")["id"]
+    second = attachments.save_upload(org.store, "contract.txt", b"v2", mime="text/plain")["id"]
+    with chatting(org, agent) as client:
+        for text, ids in (("read it", [first]), ("and page 2?", []), ("the new one", [second])):
+            turn = client.post("/chat", {"text": text, "attachment_ids": ids})[1]["turn"]
+            assert client.events(turn)[-1] == ("done", {"status": "ok"})
+    assert seen == [
+        {"contract.txt": "v1"}, {"contract.txt": "v1"}, {"contract.txt": "v1", f"{second[:10]}-contract.txt": "v2"},
+    ]
+    assert "Files from earlier messages are still in .org-inputs/contract.txt" in agent.seen[1].prompt
+    assert "Attached input files" not in agent.seen[1].prompt
+    # The orchestrator plans with the real files, so its CLI has to reach them, but only to read.
+    assert agent.seen[0].read_only and agent.seen[0].read_dirs
+    assert json.dumps(str(agent.seen[0].read_dirs[0])) in agent.seen[0].prompt
 
 
 class ChatAgent(FakeAdapter):

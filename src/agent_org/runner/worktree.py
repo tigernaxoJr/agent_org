@@ -628,10 +628,15 @@ class Worktree:
         result = git(self.path, "show", f"{baseline}:AGENTS.md", check=False)
         return result.stdout if result.returncode == 0 else ""
 
-    def verify_read_only(self, baseline: str) -> None:
+    def drop_changes(self, baseline: str) -> None:
+        """Undo what a card that only reports left behind, such as the output of tests."""
         self._verify_link()
-        if self.head() != baseline or self.pending():
-            raise ValueError("這個職位只能讀取專案。請還原工作資料夾的檔案與版本變更，再回報成果。")
+        if self.head() != baseline:
+            raise ValueError(
+                "這個任務只交回報，不能新增版本紀錄。請用 git reset --hard "
+                f"{baseline} 還原，再回報成果。"
+            )
+        self.discard(list(self.pending()))
 
     def _check_cleanup_path(self) -> None:
         root = self.runtime / "worktrees"

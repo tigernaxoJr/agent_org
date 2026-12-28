@@ -24,7 +24,7 @@ from agent_org.adapters.outbox import save_reply_messages
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api.requests import prompt_context
 from agent_org.board import Board, RunLog
-from agent_org.config import load_config, load_effective_projects
+from agent_org.config import Project, load_config, load_effective_projects
 from agent_org.library import GUIDE, Library, tool_names
 from agent_org.mcp_server import SCHEDULE_TOOLS, mcp_command
 from agent_org.runner.dispatch import headless_log
@@ -280,12 +280,15 @@ class Chat:
     def _cancelled(self, turn: int) -> bool:
         return self.store.chat_cancelled(self.lane, turn)
 
+    def _projects(self) -> dict[str, Project]:
+        return load_effective_projects(self.root, self.config_path)
+
     def _context(self, *, include_schedules: bool = False) -> str:
         roles = api.roles(self.root)
         return json.dumps({
             "current_local_time": datetime.now().astimezone().isoformat(timespec="minutes"),
             "default_schedule_timezone": os.environ.get("TZ") or None,
-            "registered_project_ids": sorted(load_effective_projects(self.root, self.config_path)),
+            "registered_projects": {id: str(project.repo) for id, project in sorted(self._projects().items())},
             "active_role_ids": sorted(entry["id"] for entry in roles if entry["status"] == "active"),
             "role_directory": [
                 {key: entry[key] for key in ("id", "title", "status", "capabilities")}
@@ -386,7 +389,10 @@ class Chat:
                 shutil.rmtree(inputs_dir, ignore_errors=True)
             turn_row = self.store.chat_turn(self.lane, turn)
             attachment_ids = list((turn_row or {}).get("attachments") or [])
-            staged_inputs = att.stage_inputs(self.store, attachment_ids, workdir) if attachment_ids else []
+            # A question about a file from an earlier message has to find it in the same place.
+            earlier_ids = [item for row in rows if row["turn"] < turn for item in row["attachments"]]
+            staged = att.stage_inputs(self.store, [*earlier_ids, *attachment_ids], workdir)
+            staged_inputs = [item for item in staged if item["id"] in attachment_ids]
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -417,8 +423,10 @@ class Chat:
                 self.store.record_skill(_ROLE, run_id, skills["role-design"].log_entry(), card_id=None)
                 role_guide = f"## Skill: role-design\n\n{skills['role-design'].text}\n\n"
             attachment_prompt = ""
+            if earlier := [item["path"] for item in staged if item["id"] not in attachment_ids]:
+                attachment_prompt = f"Files from earlier messages are still in {', '.join(earlier)}.\n\n"
             if staged_inputs:
-                attachment_prompt = (
+                attachment_prompt += (
                     att.format_inputs_prompt(staged_inputs)
                     + att.format_chat_attachments(staged_inputs).lstrip("\n")
                     + "\n\n"
@@ -434,8 +442,10 @@ class Chat:
                 cwd=workdir,
                 timeout_seconds=timeout,
                 mcp_cmd=mcp_command(self.root, self.config_path, _ROLE, run_id) if use_mcp else (),
-                writable_root=workdir if Capability.WORKSPACE_WRITE_SANDBOX in caps else None,
+                writable_root=route.writable_root(workdir),
                 read_only=route.read_only,
+                read_dirs=tuple(project.repo for project in self._projects().values())
+                if route.read_only else (),
                 shortenable=(snapshot,),
                 model=route.model.name if route.model else None,
                 effort=route.model.effort if route.model else None,

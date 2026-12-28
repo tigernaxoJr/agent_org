@@ -127,8 +127,18 @@ providers:
 
 ## 寫入能力
 
+職位的工具與卡片的 `scope.paths` 決定一張卡交付什麼，每個 provider 都一樣：
+
+| 職位或卡片 | 交付 | CLI 的寫入權限 |
+|---|---|---|
+| 有 `write_repo`、`edit_repo`、`git_commit` 之一，或卡片有 `scope.paths` | 新的 commit，跑專案檢查後合併 | 工作目錄可寫 |
+| 只有 `run_tests`、`shell`、`bash` | 回報。執行中改動的檔案丟棄，列在 `artifacts` 的檔案保留 | 工作目錄可寫 |
+| 以上都沒有 | 回報 | 唯讀 |
+
+回報類的卡不要求 commit、不跑專案檢查、不合併，也不佔路徑鎖。
+
 沒有 MCP 的 provider 使用 outbox 檔案通道，涵蓋 `submit_result`、`write_task_card`、`propose_role`、`register_project`、`propose_skill`、`assign_skill`（依職位的工具權限）。檔案裡的卡片 `id` 只是同批互相引用的代號，由看板配號；一張不合格不影響其他張。卡片執行把沒開成的卡寫進提交摘要，對話則保留 AI 的回覆並在後面列出處理結果。
 
 沒有 MCP 的 provider 以唯讀模式執行時不能寫檔，改在最後的回覆裡放 `org-outbox` 區塊，每塊一則 JSON 訊息。Runner 取出後走同一套驗證與權限檢查，並從回覆移除區塊。讀看板的工具（`list_cards`、`get_card`、`get_capacity`）則由 Runner 在提示中附上執行當下的看板內容；卡片執行只附同專案的卡，並附上 `context.related_cards` 的全文與歷程；對話附最多 10 張未完成卡片的全文。`get_skill` 與檢索工具沒有替代。
 
-沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接寫入型卡片。
+沒有寫入隔離的 provider，只有職位的 `role.yaml` 設定 `routing.allow_unscoped_writes: true` 時才可接工作目錄需要可寫的卡片。

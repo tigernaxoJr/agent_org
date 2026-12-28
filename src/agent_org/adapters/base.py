@@ -56,6 +56,8 @@ class RunRequest:
     persistent_accounting: bool = False
     read_only: bool = False
     git_safe_dirs: tuple[Path, ...] = ()
+    # More directories to read, for a CLI that is otherwise limited to its working directory.
+    read_dirs: tuple[Path, ...] = ()
     allow_outbox: bool = True
     on_text: Callable[[str], None] | None = None
     cancelled: Callable[[], bool] | None = None

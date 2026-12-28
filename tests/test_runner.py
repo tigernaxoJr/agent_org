@@ -100,7 +100,7 @@ def org_repo(tmp_path):
             "orchestrator",
             ["write_task_card", "get_card", "list_cards", "get_capacity", "get_skill"],
         ),
-        ("backend-dev", ["get_card", "submit_result", "get_skill", "write_task_card"]),
+        ("backend-dev", ["write_repo", "get_card", "submit_result", "get_skill", "write_task_card"]),
     ):
         role_dir = root / "roles" / role_id
         deny = ["write_task_card"] if role_id == "backend-dev" else []
@@ -1836,7 +1836,7 @@ def test_executors_learn_that_the_runner_commits_for_a_protected_git_directory(o
     runner.store.create_card(card)
     runner.run_once()
     assert "the Runner commits them" in prompts[0]
-    assert "the Runner commits them" not in task_prompt("", card, read_only=True)
+    assert "the Runner commits them" not in task_prompt("", card, report_only=True)
 
 
 def test_missing_role_file_blocks_the_card_without_running_it(org_repo, card):

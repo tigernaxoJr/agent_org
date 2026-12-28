@@ -166,7 +166,7 @@ def headless_log(
         output_tokens=usage.output_tokens,
         **_phase_log(result),
         retrieval=(*retrieval, *result.retrieval),
-        read_only=route.read_only,
+        read_only=route.report_only,
         error_kind=result.error,
     )
 
@@ -822,7 +822,7 @@ class Runner:
                     self.store.waiting_capacity(card_id, reset_at=reset_at, hold=hold)
                 return False
             paths = card["scope"]["paths"]
-            use_paths = bool(paths) or not route.read_only
+            use_paths = not route.report_only
             if use_paths and self.router.state.paths_busy(project.id, paths):
                 return False
             if card["waiting_capacity"] or (
@@ -959,7 +959,7 @@ class Runner:
         earlier_work = ""
         try:
             baseline = worktree.prepare(sandbox_cleanup=self._sandbox_cleanup)
-            if not route.read_only:
+            if not route.report_only:
                 # Work committed by an earlier attempt still counts on a retry, for example
                 # when only the result submission was rejected.
                 earlier = [
@@ -1026,7 +1026,8 @@ class Runner:
                     card,
                     target_context,
                     human_note=human_note,
-                    read_only=route.read_only,
+                    report_only=route.report_only,
+                    commands={"test": worktree.project.test, "lint": worktree.project.lint},
                     board=earlier_work + snapshot_section(snapshot)
                     + self.library.catalog(
                         role["id"], card["project"], f"{card['title']} {card['description']}", inline=not use_mcp,
@@ -1048,9 +1049,7 @@ class Runner:
                 )
                 if use_mcp
                 else (),
-                writable_root=worktree.path
-                if Capability.WORKSPACE_WRITE_SANDBOX in route.capabilities
-                else None,
+                writable_root=route.writable_root(worktree.path),
                 token_budget=card["token_budget"],
                 model=route.model.name if route.model else None,
                 effort=route.model.effort if route.model else None,
@@ -1253,11 +1252,11 @@ class Runner:
                 raise ValueError(summary or "執行者沒有正常結束，也沒有留下錯誤訊息。")
             baseline = run["base_head"]
             if run["read_only"]:
-                worktree.verify_read_only(baseline)
                 if not run["submission"]:
-                    raise ValueError("這個職位只能讀取專案。請用 submit_result 回報工作成果。")
+                    raise ValueError("沒有收到工作成果。這個任務不改專案，請用 submit_result 回報結果。")
+                worktree.drop_changes(baseline)
                 head = baseline
-                passed.append("Read-only worktree unchanged")
+                passed.append("Report submitted; the project is unchanged")
             else:
                 if not after_rebase:
                     worktree.rejoin()
@@ -1378,7 +1377,7 @@ class Runner:
             effort=route.model.effort if route.model else None,
             model_tier=tier,
             cli_version=route.cli_version,
-            read_only=route.read_only,
+            read_only=True,
         )
         started = self.store.start_review_run(
             card["id"],
@@ -1404,7 +1403,7 @@ class Runner:
                     model=log.model,
                     effort=log.effort,
                     config_dir=route.config_dir,
-                    writable_root=None if route.read_only else cwd,
+                    writable_root=route.writable_root(cwd),
                     token_budget=budget,
                     persistent_accounting=True,
                     read_only=route.read_only,

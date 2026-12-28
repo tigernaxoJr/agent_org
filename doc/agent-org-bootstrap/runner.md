@@ -93,7 +93,7 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 ## 四層驗收
 
 1. **執行者自評**。依 `verification-gate` 檢查並提交結果與 artifact。
-2. **自動檢查**。Runner 檢查新 commit 與變更範圍，並執行職位的 `verify.checks`。既有寫入類職位省略 `verify` 時，沿用專案的 `test` 和 `lint`。自動檢查失敗時打回。
+2. **自動檢查**。Runner 檢查新 commit 與變更範圍，並執行職位的 `verify.checks`。[交回報的卡](providers.md#寫入能力)只檢查有沒有交件，不要求 commit。既有寫入類職位省略 `verify` 時，沿用專案的 `test` 和 `lint`。自動檢查失敗時打回。
 3. **獨立審查**。開關開啟且有 `rubric` 或卡片 `acceptance` 時，自動檢查全數通過才執行。Runner 以 `review_tier` 選擇模型，優先避開執行者用過的 provider 與模型。全新 session 只取得條件、diff 或 artifact，以及自動檢查摘要。每條回傳 `pass`、`fail` 或 `unsure` 與理由。全數通過即通過驗收，有 `fail` 即打回，只有 `unsure` 或無法解析時轉 `blocked`。審查用量計入卡片及每日預算。
 4. **人**。處理 `blocked` 的卡片，檢視與合併分支。
 

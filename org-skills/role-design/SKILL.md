@@ -52,6 +52,8 @@ soul 只回答三件事，其餘都是多餘的：
 - `tools.allow` 只列這個職位真的會呼叫的工具；`tools.deny` 明列高風險項目（至少 `destructive_shell`）。
 - **任何職位都不能改自己的定義**：一律 deny `write_roles`（寫入 `roles/**`），也不能登入 provider。
 - 只讀職位不給寫入類工具；寫入類職位的寫入範圍受卡片 `scope.paths` 與 worktree 限制。
+- **有沒有 `write_repo`、`edit_repo`、`git_commit` 決定交付什麼**：有就必須交出新的 commit；都沒有就交回報，執行中改動的檔案不會保留。只跑測試的職位給 `run_tests`，不給寫入類工具。
+- 交件（`submit_result`）與技能類工具（`get_skill`、`search_skills`、`run_tool`、`propose_skill`）一律提供，不用列。
 - 職位需要超出權限的能力時，不放寬，改開卡請人處理。
 
 ## 原則 6：預設模型等級、允許的 CLI、版本
@@ -93,7 +95,7 @@ routing:
   fallback_cli: claude
   timeout_seconds: 1200
 tools:
-  allow: [read_repo, write_repo, run_tests, get_skill, search_lessons]
+  allow: [read_repo, write_repo, run_tests, git_commit, get_card, search_lessons]
   deny: [destructive_shell, write_roles]
 context_budget:
   max_input_files: 30

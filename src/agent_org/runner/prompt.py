@@ -102,18 +102,35 @@ only if the work itself cannot be finished without a person.
 """
 
 
+_REPORTING = """
+## Finishing this card
+
+This card delivers a report. Nothing that you change in the project is kept, so do not try to
+edit it. Use submit_result with the outcome "done" and put the complete answer in the summary,
+because your reply alone is not recorded. If you made files that a person needs, list them as
+artifacts. Submit "blocked" only if the work itself cannot be finished without a person.
+"""
+
+
 def task_prompt(
     prefix: str,
     card: Card,
     target_context: str = "",
     *,
     human_note: str | None = None,
-    read_only: bool = False,
+    report_only: bool = False,
     board: str = "",
+    commands: dict[str, str | list[str] | None] | None = None,
 ) -> str:
     """Keep the saved lesson summaries and related card IDs in the variable suffix."""
     body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
-    suffix = "" if read_only else _FINISHING
+    suffix = _REPORTING if report_only else _FINISHING
+    if given := {name: command for name, command in (commands or {}).items() if command}:
+        # The executor cannot see where the project registered them.
+        suffix += "\n## Checks of this project\n\n" + "".join(
+            f"- {name}: `{command if isinstance(command, str) else ' '.join(command)}`\n"
+            for name, command in given.items()
+        )
     suffix += f"\n## Task card (including context and rejections)\n\n{body}\n"
     if target_context:
         suffix += f"\n## Target repository instructions\n\n{target_context.rstrip()}\n"

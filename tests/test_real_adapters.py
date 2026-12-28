@@ -438,6 +438,24 @@ def test_codex_keeps_shell_under_scope_with_destructive_deny(process, tmp_path):
     assert env["GIT_CONFIG_VALUE_0"] == tmp_path.resolve().as_posix()
 
 
+def test_read_only_runs_cannot_write_but_can_read(process, tmp_path):
+    calls, _ = process
+    tools = {"allow": ["read_repo", "get_card"], "deny": ["destructive_shell"]}
+    request = RunRequest("task", tmp_path, 8, read_only=True)
+    codex().run_headless(request, tools=tools)
+    claude().run_headless(request, tools=tools)
+    # Codex reads files through its shell, which this sandbox keeps from writing.
+    assert [value for flag, value in pairwise(calls[0][0]) if flag == "-s"] == ["read-only"]
+    assert "shell_tool" not in calls[0][0]
+    assert [value for flag, value in pairwise(calls[1][0]) if flag == "--permission-mode"] == ["dontAsk"]
+    assert calls[1][0][calls[1][0].index("--tools") + 1] == "Glob,Grep,Read"
+    # A role that may not even read keeps no shell.
+    codex().run_headless(request, tools={"allow": ["web"], "deny": []})
+    assert "shell_tool" in calls[2][0]
+    both = codex().run_headless(RunRequest("task", tmp_path, 8, read_only=True, writable_root=tmp_path))
+    assert both.error == RunError.OTHER and len(calls) == 3
+
+
 def test_claude_scoped_shell_is_limited_to_command_prefixes(process, tmp_path):
     calls, _ = process
     request = RunRequest("task", tmp_path, 8, writable_root=tmp_path)

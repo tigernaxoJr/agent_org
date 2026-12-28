@@ -47,6 +47,9 @@ capabilities:
     fields: {name: value, resolved: resolvedModel, label: displayName, efforts: supportedEffortLevels}
   system_instructions: {args: [--append-system-prompt, '{instructions}']}
   write_scope: {args: [--permission-mode, acceptEdits]}
+  # Denies whatever is not allowed by name. Reading in the working directory needs no permission.
+  read_only: {args: [--permission-mode, dontAsk]}
+  read_dirs: {args: [--add-dir, '{directory}']} # writable as well, so only for read-only runs
   tool_allowlist:
     strategy: tool_list
     args: [--tools, '{builtin_tools}']

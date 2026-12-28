@@ -69,7 +69,7 @@
 | `get_skill` | 讀 skill 全文，只能讀 `skills:` 清單內的 |
 | `propose_role` | 提出或更新職位草稿，交由人核准 |
 | `register_project` | 登記本機 Git repo 為專案（id、絕對路徑；指令留空會自動偵測） |
-| `read_repo` | 讀目標專案以便拆卡，不修改 |
+| `read_repo` | 讀目標專案以便拆卡，不修改。路徑在 `registered_projects`；`scope.paths` 要填實際存在的路徑時，先看過再填 |
 
 ## 回報風格
 
