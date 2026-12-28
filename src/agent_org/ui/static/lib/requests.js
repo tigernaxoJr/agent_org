@@ -3,7 +3,7 @@
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "./actions.js";
 import { post } from "./api.js";
 import { cls, h, icon } from "./dom.js";
-import { HOLD_LABEL, STATE_LABEL } from "./format.js";
+import { HOLD_LABEL, label, STATE_LABEL } from "./format.js";
 import { publicText } from "./public-text.js";
 import { monogram, rel, stateIcon } from "./ui.js";
 import { roleName } from "./roles.js";
@@ -13,8 +13,9 @@ export const STATUS = {
   running: { text: "進行中", dot: "st-claimed", icon: "gear" },
   to_review: { text: "等你驗收", dot: "st-in_review", icon: "review" },
   accepted: { text: "已完成", dot: "st-done", icon: "done" },
+  cancelled: { text: "已取消", dot: "st-cancelled", icon: "cancel" },
 };
-export const STATUS_ORDER = ["needs_you", "to_review", "running", "accepted"];
+export const STATUS_ORDER = ["needs_you", "to_review", "running", "accepted", "cancelled"];
 const ASKS = new Set(["human_action", "role_request"]);
 const NOTE_LIMIT = 500;
 
@@ -24,8 +25,10 @@ export const workHref = (request) => `#/work/${encodeURIComponent(request.id)}`;
 export const cardHref = (card) => `#/history/${encodeURIComponent(card.id)}`;
 
 export function needsPerson(card) {
-  return card.state === "blocked" || (card.state === "queued" && ASKS.has(card.kind));
+  return card.state === "blocked" || (card.state === "queued" && ASKS.has(card.kind) && !card.waiting_for?.length);
 }
+
+export const unfinished = (card) => !["done", "cancelled"].includes(card.state);
 
 export function statusMark(status) {
   const { text, icon: name } = STATUS[status] ?? STATUS.running;
@@ -42,13 +45,18 @@ export function statusChip(status, size = 18) {
 export function progress(request) {
   if (request.total < 2) return null;
   const place = { done: 0, in_review: 1, claimed: 2, blocked: 3, queued: 4 };
-  const cards = [...request.cards].sort((a, b) => (place[a.state] ?? 4) - (place[b.state] ?? 4));
+  const cards = request.cards.filter((card) => card.state !== "cancelled").sort((a, b) => (place[a.state] ?? 4) - (place[b.state] ?? 4));
   return h("span", { class: "steps", role: "img", "aria-label": `${request.total} 個任務完成 ${request.done} 個` },
     cards.map((card) => h("i", { class: `st-${needsPerson(card) ? "blocked" : card.state}` })));
 }
 
-export function waitReason(card) {
-  if (card.dispatch_hold) return HOLD_LABEL[card.dispatch_hold] ?? "暫時不會派工";
+// cards 是同一件工作的任務，用來把編號換成標題。
+export function waitReason(card, cards = []) {
+  if (card.waiting_for?.length) {
+    const [first, ...others] = card.waiting_for.map((id) => cards.find((other) => other.id === id)?.title ?? id);
+    return `等「${first}」${others.length ? `和另外 ${others.length} 個任務` : ""}完成後開始`;
+  }
+  if (card.dispatch_hold) return label(HOLD_LABEL, card.dispatch_hold);
   if (card.waiting_capacity) return "等 AI 帳號的額度恢復";
   return null;
 }
@@ -62,15 +70,16 @@ export function nowText(request) {
   }
   if (request.status === "to_review") return request.total > 1 ? `${request.total} 個任務都完成了` : "完成了，等你看成果";
   if (request.status === "accepted") return request.total > 1 ? `${request.total} 個任務` : null;
+  if (request.status === "cancelled") return cards.length > 1 ? `${cards.length} 個任務都取消了` : null;
   const active = cards.find((card) => card.state === "claimed") ?? cards.find((card) => card.state === "in_review");
   if (active) return `${active.role_id ? roleName(active.role_id) : "AI 員工"}${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
-  const waiting = cards.find((card) => card.state === "queued");
-  if (waiting) return waitReason(waiting) ?? "排隊中，等 AI 員工接手";
+  const waiting = cards.find((card) => card.state === "queued" && !card.waiting_for?.length) ?? cards.find((card) => card.state === "queued");
+  if (waiting) return waitReason(waiting, cards) ?? "排隊中，等 AI 員工接手";
   return "執行長正在安排修改";
 }
 
 export function requestRow(request, { showProject = false } = {}) {
-  const at = request.status === "to_review" || request.status === "accepted" ? request.finished_at : request.updated_at;
+  const at = ["to_review", "accepted", "cancelled"].includes(request.status) ? request.finished_at : request.updated_at;
   return h("a", { class: cls("req", `is-${request.status}`), href: workHref(request), "data-key": `req:${request.id}` },
     statusChip(request.status),
     h("span", { class: "req-main" },
@@ -84,7 +93,9 @@ export function requestRow(request, { showProject = false } = {}) {
 // 卡住的任務就地處理：說明原因、寫下指示、繼續。不必換頁找按鈕。
 // 同一次卡住只建立一個面板：其他任務有進展而重畫時，打到一半的回覆會留著。
 const keepPanel = keeper();
-export function askPanel(card, { showTitle = true } = {}) {
+const siblings = new Map(); // 面板留著，但取消時要列出的是最新的任務。
+export function askPanel(card, { showTitle = true, cards = [] } = {}) {
+  siblings.set(card.id, cards);
   return keepPanel(`${card.id}|${card.updated_at}|${showTitle}`, () => buildPanel(card, showTitle));
 }
 
@@ -92,21 +103,27 @@ function buildPanel(card, showTitle) {
   const head = [
     showTitle ? h("a", { class: "ask-title", href: cardHref(card) }, card.title ?? card.id) : null,
   ];
+  const cancel = cancelTask(card, () => siblings.get(card.id), "不做了");
   if (ASKS.has(card.kind)) {
     const role = card.kind === "role_request";
+    const answer = role ? null : h("textarea", {
+      class: "note-input", rows: 2, maxlength: NOTE_LIMIT, "aria-label": `給「${card.title ?? card.id}」的回覆`, "data-key": `ask:${card.id}`,
+      placeholder: "結果或回覆，會交給 AI（選填，不要填密碼）",
+    });
     return h("div", { class: "ask" }, head,
       h("p", { class: "ask-why" }, card.description || (role ? "這件工作缺少合適的職位，需要你決定要不要新增。" : "這一步只有你能做。完成後回來按下方按鈕。")),
-      h("div", { class: "ask-foot" },
+      answer,
+      h("div", { class: "ask-foot" }, cancel,
         role ? h("a", { class: "btn btn-quiet", href: "#/roles" }, icon("roles", 15), "查看職位") : null,
         action({
           text: role ? "已經決定了，結案" : "我處理好了", iconName: "check", tone: "primary",
-          run: () => post(`/cards/${encodeURIComponent(card.id)}/resolve`),
+          run: () => post(`/cards/${encodeURIComponent(card.id)}/resolve`, answer ? { note: answer.value.trim() } : {}),
           success: () => "已結案，謝謝。",
         })));
   }
   const area = h("textarea", {
     class: "note-input", rows: 2, maxlength: NOTE_LIMIT, "aria-label": `給「${card.title ?? card.id}」的指示`, "data-key": `ask:${card.id}`,
-    placeholder: "告訴 AI 接下來怎麼做，例如：改用測試環境的資料。已經排除問題的話可以留空。",
+    placeholder: "接下來怎麼做？例如：改用測試環境的資料（選填）",
   });
   const error = h("div", { hidden: true });
   const send = button("重新開始", { tone: "primary", iconName: "undo", onclick: async () => {
@@ -129,7 +146,47 @@ function buildPanel(card, showTitle) {
   return h("div", { class: "ask" }, head,
     h("p", { class: "ask-why" }, card.blocked_reason || "沒有記錄原因，可以打開任務看最後一次執行。"),
     area, error,
-    h("div", { class: "ask-foot" }, h("a", { class: "link small", href: cardHref(card) }, "看執行經過"), send));
+    h("div", { class: "ask-foot" }, cancel, h("a", { class: "link small", href: cardHref(card) }, "看執行經過"), send));
+}
+
+// 取消是停止還沒完成的部分：已完成的成果留著，取消的任務也能再開始。
+export function cancelAction({ text, title, okText, path, body = {}, names }) {
+  return action({
+    text, iconName: "cancel", tone: "ghost", floating: true,
+    confirm: {
+      title, okText, tone: "bad", cancelText: "先不要",
+      body: () => {
+        const list = names();
+        return [
+          h("p", null, list.length > 1 ? `會取消這 ${list.length} 個任務，執行中的會停下來：` : "執行中的工作會停下來，已經存下的進度會保留。"),
+          list.length > 1 ? h("ul", { class: "act-list" }, list.slice(0, 6).map((name) => h("li", null, name)), list.length > 6 ? h("li", null, `還有 ${list.length - 6} 個`) : null) : null,
+          h("p", null, "已完成的成果不受影響，之後也可以重新開始。"),
+        ];
+      },
+    },
+    run: () => post(path, body),
+    success: ({ cancelled }) => (cancelled.length ? `已取消 ${cancelled.length} 個任務。` : "已停止安排。"),
+  });
+}
+
+// 等這個任務完成的任務會一起取消，先列給人看。
+export function cancelTask(card, cards, text = "取消任務") {
+  return cancelAction({
+    text, title: `取消「${card.title ?? card.id}」？`, okText: "取消任務", path: `/cards/${encodeURIComponent(card.id)}/cancel`,
+    names: () => {
+      const found = [card];
+      for (const one of found) found.push(...cards().filter((other) => other.waiting_for?.includes(one.id) && !found.includes(other)));
+      return found.map((one) => one.title ?? one.id);
+    },
+  });
+}
+
+export function restoreAction(card) {
+  return action({
+    text: "重新開始這個任務", iconName: "undo",
+    run: () => post(`/cards/${encodeURIComponent(card.id)}/unblock`),
+    success: () => "任務會重新開始。",
+  });
 }
 
 export async function acceptRequests(ids) {

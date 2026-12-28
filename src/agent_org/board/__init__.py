@@ -74,9 +74,10 @@ _USAGE_JSON_COLUMNS = ("exploration_usage", "modification_usage", *_PHASE_TOKEN_
 _TOKENS = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
              + COALESCE(output_tokens, 0)"""
 _UNFINISHED = "('queued', 'claimed', 'in_review', 'blocked')"
-# The cards that a row of ``cards`` still waits for. A cancelled one holds nothing back.
+# The cards that a queued row of ``cards`` still waits for. A cancelled one holds nothing back.
 _WAITING_FOR = f"""FROM json_each(cards.body, '$.depends_on') AS need
-    JOIN cards AS earlier ON earlier.id = need.value WHERE earlier.state IN {_UNFINISHED}"""
+    JOIN cards AS earlier ON earlier.id = need.value
+    WHERE cards.state = 'queued' AND earlier.state IN {_UNFINISHED}"""
 
 
 class Board:
@@ -398,13 +399,12 @@ class Board:
             )]
 
     def waiting_for(self, card_id: str) -> builtins.list[str]:
-        """The unfinished cards that a card depends on."""
+        """The unfinished cards that a queued card depends on."""
         with self._connect() as db:
-            return [row[0] for row in db.execute(
-                f"""SELECT need.value FROM cards, json_each(cards.body, '$.depends_on') AS need
-                    JOIN cards AS earlier ON earlier.id = need.value
-                    WHERE cards.id = ? AND earlier.state IN {_UNFINISHED}""", (card_id,)
-            )]
+            row = db.execute(
+                f"SELECT (SELECT json_group_array(earlier.id) {_WAITING_FOR}) FROM cards WHERE id = ?", (card_id,)
+            ).fetchone()
+            return json.loads(row[0]) if row else []
 
     def recent_cards(
         self, *, state: State | None = None, project: str | None = None, limit: int = 50,

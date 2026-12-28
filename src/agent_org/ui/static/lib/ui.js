@@ -23,7 +23,7 @@ export function section(title, meta, ...children) {
 }
 
 // 任務狀態的圖示：看板、清單、對話與工作頁共用，不必讀字也分得出來。
-const STATE_ICON = { queued: "queue", claimed: "gear", in_review: "search", done: "done", blocked: "reply" };
+const STATE_ICON = { queued: "queue", claimed: "gear", in_review: "search", done: "done", blocked: "reply", cancelled: "cancel" };
 
 export function stateIcon(state, size = 16) {
   return h("span", { class: `state-icon st-${state}`, "aria-hidden": "true" }, icon(STATE_ICON[state] ?? "queue", size));

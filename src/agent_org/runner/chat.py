@@ -127,7 +127,7 @@ class Chat:
             user = os.environ.get("ORG_ADMIN_USER") or "user"
         self.lane = f"human:{user}"
         self.lock_id = sha256(self.lane.encode()).hexdigest()
-        username = re.sub(r"[^a-zA-Z0-9_-]", "_", getpass.getuser())[:64]
+        username = re.sub(r"[^a-zA-Z0-9_-]", "_", user)[:64]
         self.workdir = store.path.parent / "runs" / f"human-{username}"
         self.live: dict[int, _Stream] = {}
 

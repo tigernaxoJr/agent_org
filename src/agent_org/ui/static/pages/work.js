@@ -9,7 +9,7 @@ import { keyedList } from "../lib/keyed.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { projectFilter } from "../lib/project-filter.js";
 import { publicText } from "../lib/public-text.js";
-import { acceptRequests, askPanel, cardHref, needsPerson, nowText, requestRow, requestTitle, STATUS, STATUS_ORDER, statusMark, taskWho, waitReason } from "../lib/requests.js";
+import { acceptRequests, askPanel, cancelAction, cancelTask, cardHref, needsPerson, nowText, requestRow, requestTitle, restoreAction, STATUS, STATUS_ORDER, statusMark, taskWho, unfinished, waitReason } from "../lib/requests.js";
 import { pageHead, rel, segmented } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
@@ -51,7 +51,8 @@ function mountList(root, route) {
     const { requests, projects } = data;
     picker.update(projects, requests.flatMap((request) => request.cards), filters.project);
     const count = (status) => requests.filter((request) => hit(request, status)).length;
-    swap(controls, segmented("依狀態篩選", [["all", "全部", count("all")], ...STATUS_ORDER.map((key) => [key, STATUS[key].text, count(key)])], filters.status, (status) => change({ status })));
+    const statuses = STATUS_ORDER.filter((key) => key !== "cancelled" || filters.status === key || requests.some((request) => request.status === key));
+    swap(controls, segmented("依狀態篩選", [["all", "全部", count("all")], ...statuses.map((key) => [key, STATUS[key].text, count(key)])], filters.status, (status) => change({ status })));
     // 該你處理的在前，其餘依時間。
     const shown = requests.filter((request) => hit(request)).sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status));
     const showProject = !filters.project && new Set(requests.flatMap((request) => request.projects ?? [])).size > 1;
@@ -80,6 +81,7 @@ function mountList(root, route) {
 const STAGES = [["edit", "交辦"], ["gear", "執行"], ["review", "驗收"], ["done", "完成"]];
 
 function stages(status) {
+  if (status === "cancelled") return null;
   const at = { needs_you: 1, running: 1, to_review: 2, accepted: 4 }[status];
   return h("ol", { class: "stages", "aria-label": "目前進度" }, STAGES.map(([name, text], i) =>
     h("li", { class: cls(i < at && "is-done", i === at && "is-now", i === at && status === "needs_you" && "is-stuck"), "aria-current": i === at ? "step" : null },
@@ -168,10 +170,9 @@ function delivery(card) {
   return card.result?.files?.length ? h("p", { class: "applied is-waiting" }, icon("alert", 14), "成果保存在任務的工作分支，還沒有套用到專案") : null;
 }
 
-function taskItem({ card }, solo, opened) {
+function taskItem({ card, wait, cancels, cards }, solo, opened) {
   const result = card.state === "done" ? card.result : null;
-  const wait = waitReason(card);
-  const detail = needsPerson(card) ? askPanel(card, { showTitle: false })
+  const detail = needsPerson(card) ? askPanel(card, { showTitle: false, cards })
     : result || card.state === "done" ? h("div", { class: "result" },
       result?.summary ? h("div", { class: "md" }, renderMarkdown(result.summary, { masked: true })) : h("p", { class: "muted" }, "這個任務沒有留下成果說明。"),
       delivery(card), criteria(card), checks(result), artifacts(result), files(result))
@@ -183,7 +184,9 @@ function taskItem({ card }, solo, opened) {
   // 需要處理的一定攤開；完成的在只有少數任務時攤開，其餘收起保持可掃讀。
   return h("details", { class: cls("task", needsPerson(card) && "is-asking"), open: needsPerson(card) || (opened.get(card.id) ?? solo) },
     h("summary", { "data-key": `task:${card.id}`, onclick: (event) => opened.set(card.id, !event.currentTarget.parentElement.open) }, icon("chevron", 15), head),
-    h("div", { class: "task-body" }, detail, needsPerson(card) ? null : h("a", { class: "link small", href: cardHref(card) }, `${card.id} 的執行經過`)));
+    h("div", { class: "task-body" }, detail,
+      needsPerson(card) ? null : h("div", { class: "task-foot" }, h("a", { class: "link small", href: cardHref(card) }, `${card.id} 的執行經過`),
+        card.state === "cancelled" ? restoreAction(card) : cancels ? cancelTask(card, () => cards) : null)));
 }
 
 function message(row) {
@@ -196,12 +199,13 @@ function message(row) {
       : mine && ["stopped", "error"].includes(row.status) ? h("p", { class: "muted small" }, row.status === "stopped" ? "已停止這次安排，可以再說一次。" : "這次沒有完成，可以再說一次。") : null);
 }
 
-const PLACE = (card) => (needsPerson(card) ? 0 : { claimed: 1, in_review: 2, queued: 3, done: 4 }[card.state] ?? 5);
+const PLACE = (card) => (needsPerson(card) ? 0 : { claimed: 1, in_review: 2, queued: card.waiting_for?.length ? 4 : 3, done: 5 }[card.state] ?? 6);
 const ASK_TEXT = {
   to_review: ["哪裡要改？寫下來，執行長會安排修改。", "要求修改"],
   running: ["想補充或改變方向？", "送出補充"],
   needs_you: ["要換個方向？直接告訴執行長。", "送出"],
   accepted: ["還想調整什麼？", "要求修改"],
+  cancelled: ["想繼續的話，告訴執行長要怎麼做。", "送出"],
 };
 
 function mountWork(root, route) {
@@ -238,6 +242,11 @@ function mountWork(root, route) {
   let replying = false;
   let solo; // 開頁時任務少就全部攤開；之後不因任務變多而收起正在看的內容。
   const opened = new Map();
+  // 只建立一次：每 5 秒的更新不能把展開中的確認收起來。
+  const cancel = cancelAction({
+    text: "取消工作", title: "取消這件工作？", okText: "取消工作", path: "/requests/cancel", body: { id: route.param },
+    names: () => work.cards.filter(unfinished).map((card) => card.title ?? card.id),
+  });
   const missing = h("div", { hidden: true }, empty("inbox", "找不到這件工作", "連結可能打錯，或這件工作已經不在目前的資料裡。"));
   root.append(missing);
 
@@ -310,13 +319,20 @@ function mountWork(root, route) {
     const [first, ...rest] = (work.text ?? "").trim().split("\n");
     const text = first.length > 121 ? work.text.trim() : rest.join("\n").trim();
     swap(head,
-      h("div", { class: "work-title-row" }, h("h1", null, requestTitle(work)), statusMark(work.status)),
+      h("div", { class: "work-title-row" }, h("h1", null, requestTitle(work)), statusMark(work.status),
+        ["running", "needs_you"].includes(work.status) ? cancel : null),
       text ? h("p", { class: "work-text" }, publicText(text)) : null,
       h("div", { class: "card-facts" }, nowText(work) ? h("span", null, nowText(work)) : null, work.projects?.length ? h("span", null, work.projects.join("、")) : null, h("span", null, "交辦於 ", rel(work.at))),
       stages(work.status));
     const cards = [...work.cards].sort((a, b) => PLACE(a) - PLACE(b));
     solo ??= cards.length <= 2;
-    drawTasks(cards.map((card) => ({ card })), ({ card }) => card.id, (item) => taskItem(item, solo, opened));
+    // 只有一個任務時，取消它就是取消整件工作，不必再放一顆按鈕。
+    const several = cards.filter((card) => card.state !== "cancelled").length > 1;
+    drawTasks(cards.map((card) => ({
+      card, wait: waitReason(card, cards),
+      // 只給用得到的任務，其他任務有進展時才不必重畫這一個。
+      ...(unfinished(card) ? { cancels: several, cards: cards.filter((other) => other.waiting_for?.length).map(({ id, title, waiting_for }) => ({ id, title, waiting_for })) } : {}),
+    })), ({ card }) => card.id, (item) => taskItem(item, solo, opened));
     const rows = work.messages ?? [];
     const last = rows.at(-1);
     replying = last?.role === "user" && last.status === "running";

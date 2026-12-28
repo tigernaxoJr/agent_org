@@ -28,6 +28,8 @@
 .blocked strong { display: flex; align-items: center; gap: 8px; color: var(--bad-ink); }
 .blocked p { padding-left: 24px; font-size: 13.5px; color: var(--text-2); }
 .blocked .blocked-reason { margin: 4px 0 6px; font-size: 14.5px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.blocked.is-plain { background: var(--surface-2); border: 1px solid var(--border); }
+.blocked.is-plain strong { color: var(--text); }
 .blocked .act:has(.act-confirm) { flex-basis: 100%; align-items: stretch; }
 .blocked .act-confirm { width: 100%; border: 0; }
 

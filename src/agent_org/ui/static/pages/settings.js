@@ -38,6 +38,8 @@ const ACTION_LABEL = {
   allow_skill: "允許工具權限",
   deny_skill: "拒絕工具權限",
   accept_request: "接受成果",
+  cancel_card: "取消任務",
+  cancel_request: "取消工作",
   chat_send: "送出訊息",
   chat_stop: "停止回覆",
   chat_new: "開新對話",

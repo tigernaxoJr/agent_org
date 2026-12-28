@@ -8,7 +8,7 @@ const REQUEST = { human_action: "需要你動手", role_request: "職位申請�
 export function attentionItems({ board, roles, providers, library }) {
   const items = [];
   // 請人處理的卡不會被派工，留在待領取也要列出；登入過期另有自己的一項。
-  const requests = (board?.cards?.queued ?? []).filter((card) => REQUEST[card.kind] && !card.id?.startsWith("provider-login-"));
+  const requests = (board?.cards?.queued ?? []).filter((card) => REQUEST[card.kind] && !card.waiting_for?.length && !card.id?.startsWith("provider-login-"));
   for (const card of [...(board?.cards?.blocked ?? []), ...requests]) {
     items.push({
       key: `card:${card.id}`,

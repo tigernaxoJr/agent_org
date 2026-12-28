@@ -2,7 +2,7 @@
 
 const integer = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 0 });
 
-export const STATES = ["queued", "claimed", "in_review", "done", "blocked"];
+export const STATES = ["queued", "claimed", "in_review", "done", "blocked", "cancelled"];
 
 export const STATE_LABEL = {
   queued: "等待中",
@@ -10,6 +10,7 @@ export const STATE_LABEL = {
   in_review: "檢查中",
   done: "完成",
   blocked: "需要協助",
+  cancelled: "已取消",
 };
 
 export const HOLD_LABEL = {

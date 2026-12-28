@@ -55,9 +55,10 @@ function cardStatus(card, run) {
     parts.push(text);
     if (nextTone === "bad" || !tone) tone = nextTone;
   };
-  if (KIND_LABEL[card.kind]) add(card.kind === "human_action" ? "bad" : null, KIND_LABEL[card.kind]);
+  if (KIND_LABEL[card.kind]) add(card.kind === "human_action" && !card.waiting_for?.length ? "bad" : null, KIND_LABEL[card.kind]);
   if (card.waiting_capacity) add("warn", card.capacity_reset_at ? ["等額度，", h("span", { "data-rel": card.capacity_reset_at }, relative(card.capacity_reset_at))] : "等待額度恢復");
   if (card.dispatch_hold) add("warn", label(HOLD_LABEL, card.dispatch_hold));
+  if (card.waiting_for?.length) add(null, `等 ${card.waiting_for.join("、")} 完成`);
   if (card.rejection_count) add("warn", `退回 ${card.rejection_count} 次`);
   else if (card.retry_count) add(null, `重試 ${card.retry_count} 次`);
   if (card.has_lesson) add(null, "附檢討");

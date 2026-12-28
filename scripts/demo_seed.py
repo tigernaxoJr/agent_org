@@ -21,8 +21,10 @@ import yaml
 import agent_org.board as board_module
 import agent_org.state as state_module
 from agent_org.adapters.base import Quota
+from agent_org.adapters.registry import AdapterRegistry
 from agent_org.board import Board, RunLog
-from agent_org.config import load_config
+from agent_org.config import load_config, read_yaml
+from agent_org.runner.chat import Chat
 from agent_org.state import RuntimeState
 
 REPO = Path(__file__).resolve().parents[1]
@@ -52,11 +54,11 @@ state_module.time = clock  # type: ignore[attr-defined]
 rng = Random(7)
 
 ROLES = [
-    {"id": "orchestrator", "version": "1", "status": "active", "model_tier": "medium", "preferred_cli": "codex"},
-    {"id": "backend-dev", "version": "3", "status": "active", "model_tier": "high", "preferred_cli": "codex"},
-    {"id": "frontend-dev", "version": "2", "status": "active", "model_tier": "medium", "preferred_cli": "claude"},
-    {"id": "reviewer", "version": "1", "status": "active", "model_tier": "medium", "preferred_cli": "claude"},
-    {"id": "docs-writer", "version": "1", "status": "draft", "model_tier": "low", "preferred_cli": "agy"},
+    {"id": "orchestrator", "title": "執行長", "version": "1", "status": "active", "model_tier": "medium", "preferred_cli": "codex"},
+    {"id": "backend-dev", "title": "後端工程師", "version": "3", "status": "active", "model_tier": "high", "preferred_cli": "codex"},
+    {"id": "frontend-dev", "title": "前端工程師", "version": "2", "status": "active", "model_tier": "medium", "preferred_cli": "claude"},
+    {"id": "reviewer", "title": "審查員", "version": "1", "status": "active", "model_tier": "medium", "preferred_cli": "claude"},
+    {"id": "docs-writer", "title": "文件撰寫", "version": "1", "status": "draft", "model_tier": "low", "preferred_cli": "agy"},
 ]
 MODELS = {
     ("codex", "high"): "gpt-6.2-sol",
@@ -87,6 +89,11 @@ TITLES = {
     "WEB-205": ("設定頁表單驗證訊息在地化", "驗證錯誤目前只有英文。改用 i18n 字串並支援繁體中文。", ["所有驗證訊息有繁中翻譯", "切換語系不需重新整理"]),
     "REV-301": ("審查付款模組的錯誤處理", "檢查付款模組所有外部呼叫的逾時與錯誤處理是否一致。", ["列出所有未處理逾時的呼叫"]),
     "ORG-001": ("拆分 backend-dev 的帳本相關工作", "帳本工作量增加，評估是否需要獨立職位。", ["提出職位範圍與驗收方式"]),
+    "WEB-206": ("設計忘記密碼的流程", "寫出畫面步驟、信件內容與連結的有效時間，交給後面的任務實作。", ["列出每個畫面與錯誤情況", "說明連結多久失效"]),
+    "WEB-207": ("實作忘記密碼的畫面", "照前面設計的流程做出兩個畫面，並接上寄信 API。", ["可以從登入頁走完整個流程", "連結過期時有清楚說明"]),
+    "WEB-208": ("申請寄信服務的測試網域", "請在寄信服務後台新增測試網域 test.example.com，完成後告訴我可以用的寄件人地址。", ["測試網域已通過驗證"]),
+    "WEB-209": ("忘記密碼的端對端測試", "用測試網域寄一封真的信，確認從收信到改密碼都走得通。", ["測試在 CI 通過"]),
+    "WEB-210": ("加上簡訊驗證", "除了信件，也可以用簡訊收到驗證碼。", ["簡訊 60 秒內送達"]),
     "ORG-002": ("新增 docs-writer 職位", "API 文件長期落後。申請新增負責文件的職位，先以草稿登記。", ["職位定義通過 org validate", "列出第一批文件任務"]),
 }
 REASONS = [
@@ -186,16 +193,48 @@ def run(
     return run_id
 
 
+def steps(store: Board, org: Path) -> None:
+    """A request whose cards build on each other, with an answer and a change of mind."""
+    chat = Chat(store, org, org / "runner" / "config.yaml", AdapterRegistry())
+    clock.at(100 * MINUTE)
+    turn, run_id = store.begin_chat(chat.lane, "幫會員加上忘記密碼。\n要能收到信，照信裡的連結重設，也想支援簡訊。")
+    for card_id, kind, needs in (
+        ("WEB-206", "task", []), ("WEB-207", "task", ["WEB-206"]), ("WEB-208", "human_action", []),
+        ("WEB-209", "task", ["WEB-207", "WEB-208"]), ("WEB-210", "task", ["WEB-207"]),
+    ):
+        store.create_card(card(card_id, "frontend-dev", "dashboard", "medium", kind) | {"depends_on": needs}, run_id=run_id)
+    clock.advance(40)
+    store.finish_chat(
+        chat.lane, turn, run_id, "ok", "拆成五個任務：先設計流程，再做畫面，最後測試。寄信的測試網域要請你申請。",
+        RunLog(provider="codex", model="gpt-6.2-sol", exit_code=0, **usage("low")), None,
+    )
+    clock.advance(4 * MINUTE)
+    run(store, "WEB-206", "claude", "medium", minutes=14, finish="done")
+    store.cancel("WEB-210", by="human-ui")
+    clock.at(6 * MINUTE)
+    run(store, "WEB-207", "claude", "medium", minutes=0, finish=None)
+
+
 def seed(demo: Path) -> Path:
     org = demo / "org"
     runtime = demo / "runtime"
     for path in (org, runtime):
         if path.exists():
             shutil.rmtree(path)
-    (org / "roles").mkdir(parents=True)
+    shutil.copytree(REPO / "org-skills", org / "org-skills")
     (org / "runner").mkdir()
+    base = read_yaml(REPO / "roles" / "orchestrator" / "role.yaml")
+    for role in ROLES:
+        folder = org / "roles" / role["id"]
+        folder.mkdir(parents=True)
+        same = {key: role[key] for key in ("id", "title", "version", "status")}
+        routing = base["routing"] | {key: role[key] for key in ("model_tier", "preferred_cli")} | {"models": {}}
+        (folder / "role.yaml").write_text(
+            yaml.safe_dump(base | same | {"routing": routing}, sort_keys=False, allow_unicode=True), encoding="utf-8",
+        )
+        (folder / "soul.md").write_text(f"# {role['title']}\n\n照任務說明完成工作，做完用 submit_result 回報。\n", encoding="utf-8")
     (org / "roles" / "registry.yaml").write_text(
-        yaml.safe_dump({"roles": [{**r, "title": r["id"], "path": f"roles/{r['id']}"} for r in ROLES]}, sort_keys=False),
+        yaml.safe_dump({"roles": [{**r, "path": f"roles/{r['id']}"} for r in ROLES]}, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
     shutil.copy(REPO / "runner" / "providers.yaml", org / "runner" / "providers.yaml")
@@ -264,6 +303,8 @@ def seed(demo: Path) -> Path:
     store.create_card(card("API-107", "backend-dev", "ledger", "high"))
     clock.at(8 * MINUTE + 12)
     run(store, "API-107", "codex", "high", minutes=0, finish=None)
+
+    steps(store, org)
 
     # 帳號、額度與 adapter 觀察值。
     state = RuntimeState(runtime)

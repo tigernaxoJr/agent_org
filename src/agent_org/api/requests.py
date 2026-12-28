@@ -42,7 +42,7 @@ def _group(store: Board) -> list[dict[str, Any]]:
     for card in data["cards"]:
         card["waiting_for"] = [
             name for name in json.loads(card["depends_on"] or "[]")
-            if states.get(name, "done") not in ("done", "cancelled")
+            if card["state"] == "queued" and states.get(name, "done") not in ("done", "cancelled")
         ]
         first = card["id"]
         while first not in owner and first in data["parents"]:  # A parent is always older.

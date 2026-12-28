@@ -16,13 +16,13 @@ function workItems(requests) {
     meta: STATUS[request.status]?.text,
     text: [request.title, ...(request.projects ?? [])].filter(Boolean).join(" ").toLowerCase(),
     state: STATUS[request.status]?.dot.slice(3),
-    open: request.status !== "accepted",
+    open: !["accepted", "cancelled"].includes(request.status),
     href: workHref(request),
   }));
 }
 
 function cardItems(board) {
-  const order = ["claimed", "in_review", "blocked", "queued", "done"];
+  const order = ["claimed", "in_review", "blocked", "queued", "done", "cancelled"];
   return order.flatMap((state) => (board?.cards?.[state] ?? []).map((card) => ({
     group: "任務",
     title: card.title ?? card.id,

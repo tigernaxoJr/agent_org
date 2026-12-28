@@ -26,6 +26,7 @@ const TOOL_LABEL = {
   run_tests: "執行測試",
   web: "查詢網路",
   write_task_card: "建立任務",
+  cancel_card: "取消任務",
   get_card: "查看任務",
   list_cards: "查看看板",
   submit_result: "提交成果",
