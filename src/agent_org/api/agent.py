@@ -90,6 +90,8 @@ ROUTES = (
                       "Omitted means the whole repository, which runs no other card of the project meanwhile."},
             "labels": _TEXTS,
             "related_cards": _TEXTS,
+            "depends_on": {**_TEXTS, "description": "Ids of cards that must be done first. The executor "
+                           "gets their reports and files."},
             "model_tier": {"enum": ["high", "medium", "low"]},
             "provider_pref": {"type": "array", "items": {"enum": ["codex", "claude", "agy"]}},
             "lane_id": _TEXT,
@@ -102,10 +104,16 @@ ROUTES = (
         "GET", "/cards/{id}", "One card with its result, history and runs", "card",
         "`result` is what the executor submitted, `blocked_reason` says why a blocked card "
         "needs attention and `merged_sha` is the commit on the project's default branch.",
-        query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the card to become done or blocked."}},
+        query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the card to become "
+                        "done, blocked or cancelled."}},
     ),
     Route(
-        "POST", "/cards/{id}/unblock", "Queue a blocked card again", "unblock",
+        "POST", "/cards/{id}/cancel", "Take back an unfinished card", "cancel",
+        "Stops it if it runs and cancels the cards that wait for it. `cancelled` lists all of "
+        "them. Finished work is not undone. Unblocking a cancelled card queues it again.",
+    ),
+    Route(
+        "POST", "/cards/{id}/unblock", "Queue a blocked or cancelled card again", "unblock",
         body={"note": {"type": "string", "maxLength": 500, "description": "Instructions for the next attempt."}},
     ),
     Route(
@@ -325,15 +333,18 @@ class AgentApi:
                 raise ActionError(404, "找不到這個任務。")
             return card
 
-        card = self._until(call, read, lambda value: value["state"] in ("done", "blocked"))
+        card = self._until(call, read, lambda value: value["state"] in ("done", "blocked", "cancelled"))
         history = api.card_history(self.store, card_id)
         runs = history["runs"]
         return {
             **self._summary(card),
             **{
                 key: card.get(key)
-                for key in ("description", "acceptance", "scope", "context", "rejections", "attachments")
+                for key in (
+                    "description", "acceptance", "scope", "context", "depends_on", "rejections", "attachments",
+                )
             },
+            "waiting_for": history["card"]["waiting_for"],
             "blocked_reason": self._blocked_reason(card_id) if card["state"] == "blocked" else None,
             "merged_sha": history["card"]["merged_sha"],
             "result": next((run["submission"] for run in reversed(runs) if run["submission"]), None),
@@ -352,6 +363,9 @@ class AgentApi:
                 for run in runs
             ],
         }
+
+    def _cancel(self, call: Call) -> object:
+        return self.actions.handle(f"/cards/{call.path['id']}/cancel", call.body, who=call.who)
 
     def _unblock(self, call: Call) -> object:
         return self.actions.handle(f"/cards/{call.path['id']}/unblock", call.body, who=call.who)

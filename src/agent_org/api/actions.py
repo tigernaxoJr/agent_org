@@ -82,7 +82,7 @@ ROLE_TITLE_LIMIT = 30
 # Fields of a new card that go into it unchanged. The rest are derived in create_card.
 _CARD_FIELDS = (
     "id", "title", "description", "acceptance", "project", "role_id",
-    "model_tier", "provider_pref", "lane_id", "attachments",
+    "model_tier", "provider_pref", "lane_id", "attachments", "depends_on",
 )
 _AGENT = re.compile(r"agent:[a-z0-9][a-z0-9-]{0,31}")
 _CARD_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}")
@@ -121,6 +121,8 @@ _ACTIONS = {
     "chat_stop",
     "chat_new",
     "create_card",
+    "cancel_card",
+    "cancel_request",
     "accept_request",
     "resolve",
     "set_dispatch",
@@ -475,6 +477,7 @@ class Actions:
                     "who": entry.get("who")
                     if (entry.get("who"), entry.get("action")) in {
                         ("orchestrator", "propose_role"), ("orchestrator", "add_project"),
+                        ("orchestrator", "cancel_card"),
                     }
                     or (
                         entry.get("action") in ("propose_skill", "assign_skill")
@@ -523,13 +526,17 @@ class Actions:
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "unblock":
                 return self.unblock(parts[1], body.get("note"))
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "resolve":
-                return self.resolve(parts[1])
+                return self.resolve(parts[1], body.get("note"))
+            if len(parts) == 3 and parts[0] == "cards" and parts[2] == "cancel":
+                return self.cancel(parts[1])
             if parts == ["settings", "concurrency"]:
                 return self.set_concurrency(body.get("max_concurrency"))
             if parts == ["settings", "review"]:
                 return self.set_review(body.get("enabled"))
             if parts == ["requests", "accept"]:
                 return self.accept_requests(body.get("ids"))
+            if parts == ["requests", "cancel"]:
+                return self.cancel_request(body.get("id"))
             if parts == ["dispatch"]:
                 return self.set_dispatch(body.get("enabled"))
             if parts == ["cards"]:
@@ -654,11 +661,32 @@ class Actions:
         except (TypeError, ValueError) as error:
             raise ActionError(400, str(error)) from error
 
-    def _known_request(self, request_id: object) -> None:
+    def _known_request(self, request_id: object) -> dict[str, Any]:
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise ActionError(400, "工作 ID 格式不正確。")
-        if not requests.exists(self.store, request_id):
+        request = requests.find(self.store, request_id)
+        if request is None:
             raise ActionError(404, "找不到這件工作。")
+        return request
+
+    def cancel_request(self, request_id: object) -> dict[str, Any]:
+        """Take back everything of a request that is not finished yet."""
+        request = self._known_request(request_id)
+        # A turn that still plans the request would open new cards for it.
+        stopped = self.chat is not None and any(turn["status"] == "running" for turn in request["turns"])
+        if stopped and self.chat:
+            self.store.stop_chat(self.chat.lane)
+        cancelled: list[str] = []
+        for card in request["cards"]:
+            if card["state"] not in ("done", "cancelled") and card["id"] not in cancelled:
+                try:
+                    cancelled += self.store.cancel(card["id"], by=self.who)
+                except InvalidTransition:
+                    continue  # It has just finished, or it is being merged.
+        if not cancelled and not stopped:
+            raise ActionError(409, "這件工作沒有可以取消的任務。已完成或正在合併的任務不能取消。")
+        self._audit("cancel_request", f"request:{request['id']}", cards=cancelled)
+        return {"ok": True, "cancelled": cancelled}
 
     def accept_requests(self, ids: object) -> dict[str, Any]:
         """Note that the person has seen these results. Only finished work can be accepted."""
@@ -904,37 +932,55 @@ class Actions:
     def unblock(self, card_id: str, note: object) -> dict[str, Any]:
         if not _CARD_ID.fullmatch(card_id):
             raise ActionError(400, "任務 ID 格式不正確。")
-        if note is not None and not isinstance(note, str):
-            raise ActionError(400, "備註必須是文字。")
-        text = (note or "").strip()
-        if len(text) > NOTE_LIMIT:
-            raise ActionError(400, f"備註最多 {NOTE_LIMIT} 字。")
+        text = self._note(note)
         try:
-            card = self.store.unblock_by_human(card_id, note=text or None)
+            card = self.store.unblock_by_human(card_id, note=text)
         except KeyError as error:
             raise ActionError(404, "找不到這個任務。") from error
         except InvalidTransition as error:
-            raise ActionError(409, "這個任務已經不是需要協助的狀態。") from error
+            raise ActionError(409, "只有需要協助或已取消的任務可以重新開始。") from error
         self._audit(
             "unblock_card",
             f"card:{card_id}",
-            note=text or None,
+            note=text,
             retry_count=card.get("retry_count"),
         )
         return {"ok": True, "card": card_id, "state": card["state"]}
 
-    def resolve(self, card_id: str) -> dict[str, Any]:
-        """Finish a card that asked a person for something."""
+    @staticmethod
+    def _note(value: object) -> str | None:
+        if value is not None and not isinstance(value, str):
+            raise ActionError(400, "備註必須是文字。")
+        text = (value or "").strip()
+        if len(text) > NOTE_LIMIT:
+            raise ActionError(400, f"備註最多 {NOTE_LIMIT} 字。")
+        return text or None
+
+    def resolve(self, card_id: str, note: object = None) -> dict[str, Any]:
+        """Finish a card that asked a person for something. Cards that wait for it read the note."""
         if not _CARD_ID.fullmatch(card_id):
             raise ActionError(400, "任務 ID 格式不正確。")
+        text = self._note(note)
         try:
-            card = self.store.resolve_card(card_id, by=self.who)
+            card = self.store.resolve_card(card_id, by=self.who, note=text)
         except KeyError as error:
             raise ActionError(404, "找不到這個任務。") from error
         except InvalidTransition as error:
             raise ActionError(409, "只有等待處理的「請人處理」與「職位申請」任務可以標為已處理。") from error
-        self._audit("resolve", f"card:{card_id}")
+        self._audit("resolve", f"card:{card_id}", note=text)
         return {"ok": True, "card": card_id, "state": card["state"]}
+
+    def cancel(self, card_id: str) -> dict[str, Any]:
+        if not _CARD_ID.fullmatch(card_id):
+            raise ActionError(400, "任務 ID 格式不正確。")
+        try:
+            cancelled = self.store.cancel(card_id, by=self.who)
+        except KeyError as error:
+            raise ActionError(404, "找不到這個任務。") from error
+        except InvalidTransition as error:
+            raise ActionError(409, "這個任務已經結束，或正在合併，不能取消。") from error
+        self._audit("cancel_card", f"card:{card_id}", cards=cancelled)
+        return {"ok": True, "cancelled": cancelled}
 
     def set_concurrency(self, value: object) -> dict[str, Any]:
         if (
@@ -997,6 +1043,8 @@ class Actions:
             created = self.store.create_card(card)
         except sqlite3.IntegrityError as error:
             raise ActionError(409, f"任務 {card['id']} 已經存在。") from error
+        except ValueError as error:  # depends_on names a card that cannot come first.
+            raise ActionError(400, str(error)) from error
         self._audit("create_card", f"card:{created['id']}")
         return {"id": created["id"], "state": created["state"]}
 

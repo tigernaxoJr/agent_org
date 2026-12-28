@@ -3,7 +3,7 @@
 roles:
   - id: orchestrator
     title: "執行長"
-    version: "6"
+    version: "7"
     status: active
     path: roles/orchestrator
     capabilities: [planning, delegation, acceptance-criteria]

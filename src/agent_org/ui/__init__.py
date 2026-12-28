@@ -72,8 +72,7 @@ def worker_idle(store: Board) -> bool:
     # Waiting for a person (including a provider login) needs no running process.
     return not (
         store.active_runs() or store.list(state="in_review")
-        or any(card["kind"] == "task" and not card["dispatch_hold"]
-               for card in store.list(state="queued"))
+        or any(card["kind"] == "task" and not card["dispatch_hold"] for card in store.startable())
         or any(schedule["next_at"] for schedule in store.schedules.list())
     )
 

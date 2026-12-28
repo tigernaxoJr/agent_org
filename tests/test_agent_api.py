@@ -136,6 +136,23 @@ def test_agent_creates_follows_and_unblocks_a_card(api):
     ]
 
 
+def test_agent_orders_and_cancels_cards(api):
+    place, _, call = api
+    first = call("POST", "/cards", CARD)[1]["id"]
+    second = call("POST", "/cards", {**CARD, "depends_on": [first]})[1]["id"]
+    status, body = call("POST", "/cards", {**CARD, "depends_on": ["T-0404"]})
+    assert status == 400 and "T-0404" in body["error"]
+    waiting = call("GET", f"/cards/{second}")[1]
+    assert (waiting["depends_on"], waiting["waiting_for"]) == ([first], [first])
+
+    Timer(0.3, lambda: place.store.cancel(second, by="human-ui")).start()
+    assert call("GET", f"/cards/{second}?wait=30")[1]["state"] == "cancelled"
+    assert call("POST", f"/cards/{first}/cancel") == (200, {"ok": True, "cancelled": [first]})
+    assert call("POST", f"/cards/{first}/cancel")[0] == 409
+    assert audit(place)[-1]["who"] == "agent:claude-code"
+    assert {row["id"] for row in call("GET", "/cards?state=cancelled")[1]["cards"]} == {first, second}
+
+
 def test_pausing_dispatch_is_shared_with_the_page(api):
     place, client, call = api
     assert call("POST", "/dispatch", {"enabled": False})[0] == 200

@@ -667,7 +667,7 @@ class ProviderRouter:
         card_id = f"provider-login-{provider}-{profile}"
         existing = self.store.get(card_id)
         if existing is not None:
-            if existing["state"] == "done":
+            if existing["state"] in ("done", "cancelled"):
                 try:
                     self.store.reopen_card(card_id, reason="login_expired")
                 except InvalidTransition:

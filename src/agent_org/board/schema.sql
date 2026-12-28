@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'in_review', 'done', 'blocked')),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'claimed', 'in_review', 'done', 'blocked', 'cancelled')),
     body TEXT NOT NULL,
     title TEXT GENERATED ALWAYS AS (json_extract(body, '$.title')) VIRTUAL,
     description TEXT GENERATED ALWAYS AS (json_extract(body, '$.description')) VIRTUAL,

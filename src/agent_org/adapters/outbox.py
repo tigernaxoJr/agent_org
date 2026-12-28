@@ -18,10 +18,13 @@ _KINDS = """Use only the kinds whose tool your role allows:
   {"title":"...","description":"...","acceptance":["..."],"kind":"task","project":"...",
   "role_id":"...","model_tier":"low","scope":{"paths":[]},"labels":[],
   "context":{"related_cards":[],"lessons":[]}}
-  Optional: "attachments":["a_..."] when passing uploaded files, "lane_id", or "model_tier".
+  Optional: "attachments":["a_..."] when passing uploaded files, "lane_id", or
+  "depends_on":["T-0001"] with cards that must be done first. The card then starts after
+  them and gets their reports and files.
   kind is task, role_request or human_action. Only a task is run; the others ask a person.
-  Leave out "id", because the board numbers cards. Give one only so that another card
-  in the same reply can name it in "related_cards".
+  Leave out "id", because the board numbers cards. Give one only so that a later card
+  in the same reply can name it in "depends_on" or "related_cards".
+- cancel_card: {"kind":"cancel","id":"T-0001"}. Also cancels the cards that wait for it.
 - propose_role: {"kind":"role","spec":{"role":{...},"soul":"..."}}
   A role has these fields, and the soul is Markdown with duties, inputs, outputs and limits:
   {"id":"billing-owner","title":"帳務專員","capabilities":["billing"],
@@ -45,8 +48,8 @@ _KINDS = """Use only the kinds whose tool your role allows:
   an active execution role. The runner reports the resulting schedule and next time.
 - propose_skill: {"kind":"skill","spec":{...}}. Only when the prompt explains the spec.
 - assign_skill: {"kind":"skill_path","id":"...","path":"org"}. Leave out path to decline.
-The runner applies them after your reply, in the order projects, roles, schedules, cards,
-results, so a card may target a project registered in the same reply. The
+The runner applies them after your reply, in the order projects, roles, schedules, cancelled
+cards, cards, results, so a card may target a project registered in the same reply. The
 runner reports each outcome to the user.
 """
 OUTBOX_INSTRUCTIONS = f"""## Outbox file channel
@@ -99,6 +102,12 @@ _SCHEMAS = {
         "additionalProperties": False,
         "required": ["kind", "card"],
         "properties": {"kind": {"const": "card"}, "card": {"type": "object"}},
+    },
+    "cancel": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "id"],
+        "properties": {"kind": {"const": "cancel"}, "id": {"type": "string"}},
     },
     "role": {
         "type": "object",

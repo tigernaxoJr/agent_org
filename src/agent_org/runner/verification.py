@@ -95,6 +95,19 @@ def keep_artifacts(worktree: Worktree, run: dict[str, Any], destination: Path) -
             LOG.warning("Could not keep artifact %s of run %s: %s", value, run["run_id"], error)
 
 
+def kept_artifacts(runtime_root: Path, run: dict[str, Any]) -> list[tuple[str, Path]]:
+    """The files that keep_artifacts() saved for a run, with their paths in the repository."""
+    root = (runtime_root / "runs" / run["run_id"] / "artifacts").resolve()
+    found = []
+    for value in (run["submission"] or {}).get("artifacts", []):
+        try:
+            source = _file(root, value)
+        except (OSError, ValueError):
+            continue  # It was never saved, or it has expired.
+        found.append((source.relative_to(root).as_posix(), source))
+    return found
+
+
 def restore_artifacts(worktree: Worktree, run: dict[str, Any], kept: Path) -> None:
     """Put back the submitted files that git ignores after the worktree was rebuilt."""
     root = worktree.path.resolve()

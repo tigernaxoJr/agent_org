@@ -165,6 +165,30 @@ def test_outbox_applies_what_it_can_in_a_conversation(org, card, tmp_path):
     assert store.get("T-next")["context"]["related_cards"] == [renumbered["id"]]
 
 
+def test_only_the_orchestrator_takes_cards_back(org, card, tmp_path):
+    root, store = org
+    first = store.create_card(card)["id"]
+    second = store.create_card({**card, "id": "T-second", "depends_on": [first]})["id"]
+    server = create_server(store, root, "orchestrator", store.start_interactive("orchestrator", "codex"))
+    assert server.call("cancel_card", {"id": second}) == {"ok": True, "cancelled": [second]}
+    assert second in server.call("cancel_card", {"id": second})["error"]
+    assert audit_rows(store)[-1]["action"] == "cancel_card"
+
+    outbox = tmp_path / "chat" / ".org-outbox"
+    messages = [{"kind": "cancel", "id": first}, {"kind": "cancel", "id": "T-0404"}]
+
+    def ingest_as(role):
+        outbox.mkdir(parents=True, exist_ok=True)
+        for index, message in enumerate(messages):
+            (outbox / f"{index}.json").write_text(json.dumps(message), encoding="utf-8")
+        return ingest(store, tmp_path / "chat", tmp_path / role["id"], role, "run", root=root)
+
+    ingest_as({"id": "worker", "tools": {"allow": ["write_task_card"], "deny": []}})
+    assert store.get(first)["state"] == "queued"
+    done, unknown = ingest_as(api.role_package(root, "orchestrator")[1])
+    assert store.get(first)["state"] == "cancelled" and first in done and "T-0404" in unknown
+
+
 def test_orchestrator_opens_numbered_cards_and_reads_the_board(org, card):
     root, store = org
     run_id = store.start_interactive("orchestrator", "codex")

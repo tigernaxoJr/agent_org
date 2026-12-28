@@ -93,6 +93,7 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
         "title": _public_text(row.get("title"), 120),
         "rejection_count": row.get("rejection_count", len(row.get("rejections", []))),
         "has_lesson": row.get("has_lesson", bool(row.get("lesson"))),
+        "waiting_for": row.get("waiting_for", []),
     }
 
 
@@ -152,6 +153,15 @@ def _blocked_reason(row: dict[str, Any], runs: dict[str, dict[str, Any]]) -> str
     if row["from_state"] == "in_review":  # One rejection too many.
         return _rejection_reason(row["reason"], runs.get(row["run_id"], {}))
     return _public_text(row["reason"], 500)
+
+
+def _person_note(row: dict[str, Any]) -> str | None:
+    """What a person wrote when they brought a card back or answered it."""
+    if row["from_state"] in ("blocked", "cancelled") and row["to_state"] in ("queued", "in_review"):
+        return _public_text(row["reason"], 500)
+    if row["to_state"] == "done" and row["reason"]:
+        return _public_text(row["reason"].partition("\n")[2], 500) or None
+    return None
 
 
 def _since(value: str, tz: tzinfo | None) -> float:
@@ -221,6 +231,7 @@ def _response(
                 "acceptance": [
                     _public_text(item) for item in card.get("acceptance", [])
                 ],
+                "depends_on": card.get("depends_on", []),
             },
             "rejections": rejections,
             "transitions": [
@@ -229,10 +240,7 @@ def _response(
                     "has_reason": bool(row["reason"]),
                     "reason": _blocked_reason(row, runs),
                     "has_lesson": bool(row["lesson"]),
-                    # Only a person unblocks a card; that reason is their own note.
-                    "note": _public_text(row["reason"], 500)
-                    if row["from_state"] == "blocked" and row["to_state"] in ("queued", "in_review")
-                    else None,
+                    "note": _person_note(row),
                 }
                 for row in history["transitions"]
             ],

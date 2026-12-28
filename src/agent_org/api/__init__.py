@@ -29,11 +29,12 @@ from agent_org.settings import SettingsStore, roles_dir
 from agent_org.state import QUOTA_RECHECK_SECONDS, provider_records
 from agent_org.validation import validate_role
 
-STATES: tuple[State, ...] = ("queued", "claimed", "in_review", "done", "blocked")
+STATES: tuple[State, ...] = ("queued", "claimed", "in_review", "done", "blocked", "cancelled")
 
 
 def get_card(store: Board, card_id: str) -> Card | None:
-    return store.get(card_id)
+    card = store.get(card_id)
+    return card and {**card, "waiting_for": store.waiting_for(card_id)}
 
 
 def active_runs(store: Board, *, now: float | None = None) -> list[dict[str, Any]]:
@@ -75,7 +76,7 @@ def board(store: Board, *, done_limit: int | None = 50) -> dict[str, Any]:
 
 
 def card_history(store: Board, card_id: str) -> dict[str, Any]:
-    card = store.get(card_id)
+    card = get_card(store, card_id)
     transitions = store.history(card_id)
     if card is not None:
         card["merged_sha"] = next(

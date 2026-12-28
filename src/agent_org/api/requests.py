@@ -3,8 +3,10 @@
 The status is derived from the cards, so it cannot disagree with the board.
 """
 
+import json
 import re
 import subprocess
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -16,9 +18,9 @@ from agent_org.runner.worktree import git
 
 REQUEST_ID = re.compile(r"c[1-9][0-9]{0,17}|t[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
-STATUSES = ("needs_you", "running", "to_review", "accepted")
+STATUSES = ("needs_you", "running", "to_review", "accepted", "cancelled")
 _ASKS = ("human_action", "role_request")  # Never dispatched: only a person can finish them.
-_ACCEPTED_LIMIT = 50
+_CLOSED_LIMIT = 50
 _FILE_LIMIT = 200
 _CONTEXT_LIMIT = 6000
 _PASSED = {"pass", "passed", "ok", "done", "success", "true"}
@@ -28,6 +30,7 @@ _FAILED = {"fail", "failed", "error", "false"}
 def _group(store: Board) -> list[dict[str, Any]]:
     """Every request with its raw rows, newest first."""
     data = store.request_data()
+    states = {card["id"]: card["state"] for card in data["cards"]}
     turns = {row["run_id"]: row for row in data["turns"]}
     groups: dict[str, dict[str, Any]] = {}
     owner: dict[str, str] = {}
@@ -37,6 +40,10 @@ def _group(store: Board) -> list[dict[str, Any]]:
             owner.setdefault(link["card_id"], turn["request_id"] or f"c{turn['turn']}")
     cutoff = data["accepted"].get("", 0)
     for card in data["cards"]:
+        card["waiting_for"] = [
+            name for name in json.loads(card["depends_on"] or "[]")
+            if states.get(name, "done") not in ("done", "cancelled")
+        ]
         first = card["id"]
         while first not in owner and first in data["parents"]:  # A parent is always older.
             first = data["parents"][first]
@@ -53,16 +60,21 @@ def _group(store: Board) -> list[dict[str, Any]]:
         group["title"] = next((line.strip() for line in text.splitlines() if line.strip()), text).rstrip("。.")
         group["at"] = root["at"] if root else cards[0]["created_at"]
         group["accepted_at"] = accepted = data["accepted"].get(group["id"])
-        done = [card for card in cards if card["state"] == "done"]
-        finished = max((card["finished_at"] or 0 for card in done), default=0) or None
-        group["finished_at"] = finished if len(done) == len(cards) else None
+        # What was cancelled is neither done nor missing, unless nothing else is left.
+        kept = [card for card in cards if card["state"] != "cancelled"]
+        done = [card for card in kept if card["state"] == "done"]
+        finished = max((card["finished_at"] or 0 for card in done or cards), default=0) or None
+        group["finished_at"] = finished if len(done) == len(kept) else None
+        group["done"], group["total"] = len(done), len(kept)
         group["updated_at"] = max(
             [card["updated_at"] or 0 for card in cards] + [turn["at"] for turn in group["turns"]]
         )
         if any(needs_person(card) for card in cards):
             group["status"] = "needs_you"
-        elif len(done) < len(cards) or any(turn["status"] == "running" for turn in group["turns"]):
+        elif len(done) < len(kept) or any(turn["status"] == "running" for turn in group["turns"]):
             group["status"] = "running"
+        elif not done:
+            group["status"] = "cancelled"
         elif (finished or 0) > (accepted or cutoff):
             group["status"] = "to_review"
         else:
@@ -71,7 +83,9 @@ def _group(store: Board) -> list[dict[str, Any]]:
 
 
 def needs_person(card: dict[str, Any]) -> bool:
-    return card["state"] == "blocked" or (card["state"] == "queued" and card["kind"] in _ASKS)
+    return card["state"] == "blocked" or (
+        card["state"] == "queued" and card["kind"] in _ASKS and not card["waiting_for"]
+    )
 
 
 def _view(group: dict[str, Any]) -> dict[str, Any]:
@@ -85,7 +99,7 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
         cards.append({
             key: card[key] for key in (
                 "id", "title", "state", "kind", "role_id", "project", "waiting_capacity",
-                "dispatch_hold", "retry_count",
+                "dispatch_hold", "retry_count", "waiting_for",
             )
         } | {
             "updated_at": row["updated_at"],
@@ -96,34 +110,32 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
         })
     return {
         **{key: group[key] for key in (
-            "id", "at", "status", "updated_at", "finished_at", "accepted_at",
+            "id", "at", "status", "updated_at", "finished_at", "accepted_at", "done", "total",
         )},
         "title": _public_text(group["title"], 120),
         "origin": "chat" if group["id"].startswith("c") else "card",
         "projects": sorted({card["project"] for card in cards if card["project"]}),
         "cards": cards,
-        "done": sum(card["state"] == "done" for card in cards),
-        "total": len(cards),
     }
 
 
 def listing(store: Board, *, everything: bool = False) -> dict[str, Any]:
-    groups = _group(store)
-    counts = {status: sum(group["status"] == status for group in groups) for status in STATUSES}
-    kept, accepted = [], 0
-    for group in groups:
-        accepted += group["status"] == "accepted"
-        if everything or group["status"] != "accepted" or accepted <= _ACCEPTED_LIMIT:
+    kept = []
+    counts = Counter[str]()
+    for group in _group(store):
+        counts[group["status"]] += 1
+        closed = group["status"] in ("accepted", "cancelled")
+        if everything or not closed or counts[group["status"]] <= _CLOSED_LIMIT:
             kept.append(_view(group))
-    return {"requests": kept, "counts": counts}
+    return {"requests": kept, "counts": {status: counts[status] for status in STATUSES}}
 
 
-def exists(store: Board, request_id: str) -> bool:
-    return any(group["id"] == request_id for group in _group(store))
+def find(store: Board, request_id: str) -> dict[str, Any] | None:
+    return next((group for group in _group(store) if group["id"] == request_id), None)
 
 
 def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[str, Any] | None:
-    group = next((group for group in _group(store) if group["id"] == request_id), None)
+    group = find(store, request_id)
     if group is None:
         return None
     value = _view(group)

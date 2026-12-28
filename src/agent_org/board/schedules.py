@@ -174,7 +174,7 @@ class ScheduleStore:
         ).rowcount:
             outstanding = db.execute(
                 """SELECT 1 FROM schedule_occurrences o JOIN cards c ON c.id = o.card_id
-                   WHERE o.schedule_id = ? AND c.state != 'done' LIMIT 1""", (schedule_id,),
+                   WHERE o.schedule_id = ? AND c.state NOT IN ('done', 'cancelled') LIMIT 1""", (schedule_id,),
             ).fetchone()
             if outstanding is None and (tool := template.get("tool")):
                 # Running code takes too long for this transaction. finish_tool goes on.

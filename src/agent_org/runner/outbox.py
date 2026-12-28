@@ -8,7 +8,7 @@ from agent_org import api
 from agent_org.adapters.outbox import OUTBOX_DIRECTORY, read_outbox
 from agent_org.api.projects import register_project
 from agent_org.api.schedules import prepare_schedule
-from agent_org.board import Board, Card
+from agent_org.board import Board, Card, InvalidTransition
 from agent_org.library import Library, tool_names
 from agent_org.roles_admin import append_audit, propose_role
 
@@ -84,6 +84,7 @@ def ingest(
         access |= set(tool_names(role["id"], role["tools"]))
     notes: list[str] = []
     cards: list[Card] = []
+    cancels: list[str] = []
     projects: list[dict[str, Any]] = []
     roles: list[dict[str, Any]] = []
     schedules: list[dict[str, Any]] = []
@@ -92,6 +93,8 @@ def ingest(
     for path, message in read_outbox(workdir, None if card_id else notes):
         if message["kind"] == "card" and "write_task_card" in access:
             cards.append(message["card"])
+        elif message["kind"] == "cancel" and root and "cancel_card" in access:
+            cancels.append(message["id"])
         elif message["kind"] == "result" and card_id and "submit_result" in access:
             if submission is not None or not message["summary"].strip():
                 raise ValueError("The outbox must contain at most one nonempty result")
@@ -171,6 +174,16 @@ def ingest(
                 )
             except (OSError, TypeError, ValueError) as error:
                 notes.append(f"排程未建立：{error}")
+    for name in cancels:
+        try:
+            cancelled = store.cancel(name, by=role["id"])
+        except KeyError:
+            notes.append(f"沒有取消任務 {name}：找不到這個任務。")
+        except InvalidTransition:
+            notes.append(f"沒有取消任務 {name}：它已經結束，或正在合併。")
+        else:
+            append_audit(runtime, role["id"], "cancel_card", f"card:{name}", cards=cancelled)
+            notes.append(f"已取消任務 {'、'.join(cancelled)}。")
     if cards:
         results = store.create_cards(cards, run_id=run_id, card_id=card_id)
         for card, created in zip(cards, results, strict=True):

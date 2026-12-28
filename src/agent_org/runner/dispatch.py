@@ -49,6 +49,7 @@ from agent_org.config import (
 from agent_org.index import KnowledgeIndex
 from agent_org.library import GUIDE, Library, tool_names
 from agent_org.mcp_server import mcp_command
+from agent_org.runner import handoff as earlier_results
 from agent_org.runner.merge import (
     MergeBlocked,
     MergeConflict,
@@ -100,6 +101,7 @@ _BUDGET_HOLDS = frozenset({"card_token_budget", "daily_token_budget"})
 LEASE_SECONDS = 600
 RENEW_SECONDS = 30
 REVIEW_ATTEMPTS = 3
+_ENDED = frozenset({"done", "blocked", "cancelled"})
 _SEARCH_ONLY = (
     "You can search the web in this session but not open a page. Do not present a search "
     "summary as a page you have read. If the card cannot be finished without reading a page, "
@@ -302,7 +304,7 @@ class Runner:
             yield card
         if not self.store.is_stopped():
             now = time()
-            for card in self.store.list(state="queued"):
+            for card in self.store.startable():
                 if (
                     card.get("kind", "task") == "task"
                     and card["dispatch_hold"] not in _BUDGET_HOLDS
@@ -524,16 +526,16 @@ class Runner:
         """Remove what a finished card left, unless something still uses it."""
         card = self.store.get(card_id)
         project = self.projects.get(card["project"]) if card else None
-        if card is None or project is None or card["state"] not in ("done", "blocked"):
+        if card is None or project is None or card["state"] not in _ENDED:
             return
         with card_lock(self.config.runtime_root, card_id) as locked:
             card = self.store.get(card_id)
-            if locked and card and card["state"] in ("done", "blocked"):
-                blocked = card["state"] == "blocked"
+            if locked and card and card["state"] in _ENDED:
+                done = card["state"] == "done"
                 self._cleanup(
                     self._worktree(project, card),
-                    None if blocked else self._merged_sha(card_id),
-                    save=_wip(card) if blocked else None,
+                    self._merged_sha(card_id) if done else None,
+                    save=None if done else _wip(card),
                 )
 
     def _reload_concurrency(self) -> bool:
@@ -718,6 +720,7 @@ class Runner:
             LOG.info("Card %s was interrupted and will run again", card_id)
         except InvalidTransition as error:
             LOG.info("Card %s changed while processing: %s", card_id, error)
+            self._attempt(f"Could not clean up {card_id}", partial(self._finish, card_id))
         except Exception as error:
             LOG.exception("Could not dispatch card %s", card_id)
             self._attempt(
@@ -950,9 +953,10 @@ class Runner:
             )
             return "session_busy"
         update: Session | None = None
-        interrupted = False
+        interrupted = withdrawn = False
         obstacle = None
         staged_inputs: list[dict[str, Any]] = []
+        earlier_work = ""
         try:
             baseline = worktree.prepare(sandbox_cleanup=self._sandbox_cleanup)
             if not route.read_only:
@@ -982,12 +986,13 @@ class Runner:
                 archive(worktree.path, directory / "previous-outbox")
             snapshot = "" if use_mcp else board_snapshot(self.store, self.root, role, card)
             staged_inputs = []
-            if card.get("attachments"):
+            if card.get("attachments") or card.get("depends_on"):
                 if git(worktree.path, "ls-files", "--", INPUTS_DIRECTORY).stdout:
                     raise ValueError(
                         f"這個 repo 追蹤了 Agent Org 保留的 {INPUTS_DIRECTORY} 目錄。請把它移出版本控制。"
                     )
                 staged_inputs = stage_inputs(self.store, card.get("attachments") or [], worktree.path)
+                earlier_work = earlier_results.stage(self.store, card, worktree.path)
             skills = load_skills(self.root, role)
             for skill in skills.values():
                 if skill.preload:
@@ -1010,7 +1015,7 @@ class Runner:
                 (
                     event["reason"]
                     for event in reversed(self.store.history(card_id))
-                    if event["from_state"] == "blocked"
+                    if event["from_state"] in ("blocked", "cancelled")
                     and event["to_state"] in ("queued", "in_review")
                 ),
                 None,
@@ -1022,7 +1027,7 @@ class Runner:
                     target_context,
                     human_note=human_note,
                     read_only=route.read_only,
-                    board=snapshot_section(snapshot)
+                    board=earlier_work + snapshot_section(snapshot)
                     + self.library.catalog(
                         role["id"], card["project"], f"{card['title']} {card['description']}", inline=not use_mcp,
                         can_run="run_tool" not in role["tools"]["deny"],
@@ -1057,8 +1062,8 @@ class Runner:
                 persistent_accounting=True,
                 read_only=route.read_only,
                 git_safe_dirs=(worktree.path,),
-                cancelled=self._interrupted.is_set,
-                shortenable=(instructions.rstrip(), (handoff or "").rstrip(), snapshot),
+                cancelled=self._stops(card_id, run_id),
+                shortenable=(instructions.rstrip(), (handoff or "").rstrip(), snapshot, earlier_work.rstrip()),
             )
             parent_key = route.fork_parent
             state = self.router.state
@@ -1098,7 +1103,8 @@ class Runner:
                     state.finish_fork(parent_key.provider, parent.session_id, run_id)
             # The computer may have slept past the leases, and the result needs them.
             _persist(lambda: self._renew(card))
-            interrupted = self._interrupted.is_set() and result.exit_code != 0
+            withdrawn = not _persist(lambda: self.store.holds(card_id, run_id))
+            interrupted = withdrawn or (self._interrupted.is_set() and result.exit_code != 0)
             if interrupted and saved:
                 # The CLI may have advanced its session without reporting usage.
                 update = replace(saved, usage_cumulative=None)
@@ -1140,7 +1146,7 @@ class Runner:
                 exit_code=1, stderr=_run_error(error), error=RunError.OTHER
             )
         finally:
-            if staged_inputs and not git(
+            if (staged_inputs or earlier_work) and not git(
                 worktree.path, "ls-files", "--", INPUTS_DIRECTORY, check=False
             ).stdout:
                 shutil.rmtree(worktree.path / INPUTS_DIRECTORY, ignore_errors=True)
@@ -1157,6 +1163,8 @@ class Runner:
         _write_log(directory / "stderr.log", result.stderr)
         if not interrupted:
             self._observe(route, run_id, result)
+        if withdrawn:
+            raise InvalidTransition(f"{card_id} was taken back while it ran")
         if interrupted:
             raise _Interrupted
         if (directory / "handoff.txt").is_file():
@@ -1180,6 +1188,10 @@ class Runner:
             "Could not record the provider's quota",
             lambda: self.router.observe(route, run_id, result, retry_at=time() + SWEEP_SECONDS),
         )
+
+    def _stops(self, card_id: str, run_id: str) -> Callable[[], bool]:
+        """What ends the CLI of a run early: the Runner stops, or a person takes the card back."""
+        return lambda: self._interrupted.is_set() or not self.store.holds(card_id, run_id)
 
     def _setup(self, worktree: Worktree, directory: Path) -> str | None:
         """Install the project's dependencies. What this writes is not the card's work."""
@@ -1397,7 +1409,7 @@ class Runner:
                     persistent_accounting=True,
                     read_only=route.read_only,
                     allow_outbox=False,
-                    cancelled=self._interrupted.is_set,
+                    cancelled=self._stops(card["id"], run["run_id"]),
                 ),
                 tools={"allow": [], "deny": []},
             )
@@ -1413,6 +1425,7 @@ class Runner:
             )
         if self._interrupted.is_set() and result.exit_code:
             raise _Interrupted  # The next start reviews the same submission again.
+        # The verdict on a card that was taken back still counts its tokens.
         usage = result.usage_cumulative or result.usage or Usage()
         verdict = (
             review_result(result.message or result.stdout, len(criteria))

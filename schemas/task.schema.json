@@ -19,6 +19,11 @@
     "kind": {"enum": ["task", "role_request", "human_action"], "description": "Only a task is dispatched. The others ask a person."},
     "project": {"$ref": "#/$defs/text", "description": "A registered project id."},
     "role_id": {"$ref": "#/$defs/text", "description": "An active role id."},
+    "depends_on": {
+      "$ref": "#/$defs/textList",
+      "uniqueItems": true,
+      "description": "Ids of cards that must be done first. This card starts after all of them and gets their results. Leave it out if the work can go on at the same time."
+    },
     "lane_id": {"$ref": "#/$defs/text"},
     "model_tier": {"enum": ["high", "medium", "low"]},
     "provider_pref": {

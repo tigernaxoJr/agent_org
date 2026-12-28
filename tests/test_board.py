@@ -494,7 +494,7 @@ def test_board_view_has_all_open_cards_and_the_last_finished(board, card, tmp_pa
 
     status, view = _response(board, tmp_path, "/board")
     assert status == 200
-    assert view["counts"] == {"queued": 2, "claimed": 0, "in_review": 0, "done": 53, "blocked": 1}
+    assert view["counts"] == {"queued": 2, "claimed": 0, "in_review": 0, "done": 53, "blocked": 1, "cancelled": 0}
     assert [row["id"] for row in view["cards"]["done"]] == [*rows[4:53], rows[0]]
     assert [row["id"] for row in view["cards"]["queued"]] == rows[54:]
     everything = _response(board, tmp_path, "/board?done=all")[1]

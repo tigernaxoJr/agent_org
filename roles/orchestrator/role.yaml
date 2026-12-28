@@ -1,5 +1,5 @@
 id: orchestrator
-version: "6"
+version: "7"
 status: active
 title: "執行長"
 capabilities:
@@ -16,7 +16,8 @@ routing:
 tools:
   allow:
     - read_repo
-    - write_task_card           # 開卡（看板 MCP；唯一的看板寫入管道）
+    - write_task_card           # 開卡（看板 MCP）
+    - cancel_card               # 人不要了才取消；等它的卡會一起取消
     - get_card
     - list_cards                 # 看板現況：精簡欄位，預設不含已完成的卡
     - get_skill

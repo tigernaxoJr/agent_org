@@ -26,7 +26,7 @@ from agent_org.validation import (
     validate_lesson,
 )
 
-type State = Literal["queued", "claimed", "in_review", "done", "blocked"]
+type State = Literal["queued", "claimed", "in_review", "done", "blocked", "cancelled"]
 type Card = dict[str, Any]
 type TemporaryFailure = Literal["auth", "quota", "session_busy"]
 
@@ -74,6 +74,9 @@ _USAGE_JSON_COLUMNS = ("exploration_usage", "modification_usage", *_PHASE_TOKEN_
 _TOKENS = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
              + COALESCE(output_tokens, 0)"""
 _UNFINISHED = "('queued', 'claimed', 'in_review', 'blocked')"
+# The cards that a row of ``cards`` still waits for. A cancelled one holds nothing back.
+_WAITING_FOR = f"""FROM json_each(cards.body, '$.depends_on') AS need
+    JOIN cards AS earlier ON earlier.id = need.value WHERE earlier.state IN {_UNFINISHED}"""
 
 
 class Board:
@@ -101,6 +104,7 @@ class Board:
         with self._connect() as db:
             self._enable_wal(db)
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            self._add_cancelled(db, schema)
             db.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
             cols = {row[1] for row in db.execute("PRAGMA table_info(chat_messages)").fetchall()}
             if "attachments" not in cols:
@@ -140,6 +144,28 @@ class Board:
                 if mode != "wal":
                     raise RuntimeError(f"Could not enable SQLite WAL mode: {mode}")
                 return
+
+    @staticmethod
+    def _add_cancelled(db: sqlite3.Connection, schema: str) -> None:
+        """Rebuild the cards of an older board, because SQLite cannot change a CHECK."""
+        table = db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'").fetchone()
+        if table is None or "'cancelled'" in table[0]:
+            return
+        columns = ", ".join(row["name"] for row in db.execute("PRAGMA table_info(cards)"))
+        db.executescript(f"""
+            PRAGMA foreign_keys = OFF;
+            PRAGMA legacy_alter_table = ON; -- The other tables keep referring to "cards".
+            BEGIN IMMEDIATE;
+            ALTER TABLE cards RENAME TO cards_before;
+            DROP INDEX IF EXISTS card_leases;
+            DROP INDEX IF EXISTS cards_by_state;
+            {schema}
+            INSERT INTO cards (rowid, {columns}) SELECT rowid, {columns} FROM cards_before;
+            DROP TABLE cards_before;
+            COMMIT;
+            PRAGMA legacy_alter_table = OFF;
+            PRAGMA foreign_keys = ON;
+        """)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -213,8 +239,8 @@ class Board:
         """Queue a batch in which ids only name the cards to each other.
 
         An id that is missing, malformed or taken becomes the next number, and references
-        within the batch follow it. An invalid card does not stop the others. Returns
-        {"id": ...} or {"error": ...} for each card, in order.
+        within the batch follow it, where depends_on may only name earlier cards. An invalid
+        card does not stop the others. Returns {"id": ...} or {"error": ...} for each, in order.
         """
         with self._write() as db:
             project = self._card_author(db, run_id, card_id)
@@ -225,14 +251,18 @@ class Board:
                 name = card.get("id")
                 fields = {key: value for key, value in card.items() if key != "id"}
                 actual: str | None = None
+                taken = {row["id"] for row in results if "id" in row}
                 try:
                     self._check_new_card(fields, project)
+                    if needs := fields.get("depends_on"):
+                        needs = [names.get(name) or name for name in needs]
+                        fields["depends_on"] = needs
+                        self._check_needs(db, needs, project, taken)
                 except ValidationError as error:
                     results.append({"error": card_error(error)})
                 except ValueError as error:
                     results.append({"error": str(error)})
                 else:
-                    taken = {row["id"] for row in results if "id" in row}
                     if valid_card_id(name) and name not in taken and not db.execute(
                         "SELECT 1 FROM cards WHERE id = ?", (name,)
                     ).fetchone():
@@ -309,10 +339,29 @@ class Board:
         if project is not None and card["project"] != project:
             raise ValueError(f"這次執行只能在專案 {project} 開卡")
 
+    @staticmethod
+    def _check_needs(
+        db: sqlite3.Connection, needs: Sequence[str], project: str | None, batch: Container[str] = (),
+    ) -> None:
+        """Only cards that exist can come first, so the order can never become a circle."""
+        for name in needs:
+            if name in batch:
+                continue
+            row = db.execute(
+                "SELECT state, json_extract(body, '$.project') AS project FROM cards WHERE id = ?", (name,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"depends_on 的任務 {name} 不存在。請先建立前面的任務，再建立等它的任務。")
+            if row["state"] == "cancelled":
+                raise ValueError(f"depends_on 的任務 {name} 已經取消。")
+            if project not in (None, row["project"]):
+                raise ValueError(f"depends_on 的任務 {name} 不屬於專案 {project}。")
+
     def _create_card(
         self, db: sqlite3.Connection, card: Card, project: str | None = None
     ) -> Card:
         self._check_new_card(card, project)
+        self._check_needs(db, card.get("depends_on", ()), project)
         card_id = card["id"] if "id" in card else self._next_card_id(db)
         body = json.dumps(
             {**card, "id": card_id, "retry_count": 0, "rejections": []}, ensure_ascii=False
@@ -340,6 +389,23 @@ class Board:
                 )
             return [self._card(row) for row in rows]
 
+    def startable(self) -> builtins.list[Card]:
+        """Queued cards that do not wait for another card."""
+        with self._connect() as db:
+            return [self._card(row) for row in db.execute(
+                f"""SELECT * FROM cards WHERE state = 'queued'
+                    AND NOT EXISTS (SELECT 1 {_WAITING_FOR}) ORDER BY rowid"""
+            )]
+
+    def waiting_for(self, card_id: str) -> builtins.list[str]:
+        """The unfinished cards that a card depends on."""
+        with self._connect() as db:
+            return [row[0] for row in db.execute(
+                f"""SELECT need.value FROM cards, json_each(cards.body, '$.depends_on') AS need
+                    JOIN cards AS earlier ON earlier.id = need.value
+                    WHERE cards.id = ? AND earlier.state IN {_UNFINISHED}""", (card_id,)
+            )]
+
     def recent_cards(
         self, *, state: State | None = None, project: str | None = None, limit: int = 50,
     ) -> builtins.list[Card]:
@@ -363,6 +429,7 @@ class Board:
         """What the board shows of each card, without reading the bodies.
 
         Unfinished cards come in creation order, then the last finished ones, newest last.
+        Cancelled cards are only part of the full list.
         """
         fields = """id, title, kind, state, run_id, lease_expires_at, waiting_capacity,
             capacity_reset_at, dispatch_hold, review_skipped,
@@ -371,13 +438,18 @@ class Board:
             json_extract(body, '$.retry_count') AS retry_count,
             json_array_length(body, '$.rejections') AS rejection_count,
             json_type(body, '$.lesson') IS NOT NULL AS has_lesson"""
+        waiting = f"(SELECT json_group_array(earlier.id) {_WAITING_FOR}) AS waiting_for"
         with self._connect() as db:
             db.execute("BEGIN")
             rows = db.execute(
-                f"SELECT {fields} FROM cards WHERE state IN {_UNFINISHED} ORDER BY rowid"
+                f"SELECT {fields}, {waiting} FROM cards WHERE state IN {_UNFINISHED} ORDER BY rowid"
             ).fetchall()
+            if done_limit is None:
+                rows += db.execute(
+                    f"SELECT {fields}, '[]' AS waiting_for FROM cards WHERE state = 'cancelled' ORDER BY rowid"
+                )
             rows += db.execute(
-                f"""SELECT {fields} FROM cards JOIN (
+                f"""SELECT {fields}, '[]' AS waiting_for FROM cards JOIN (
                         SELECT card_id, MAX(id) AS finished FROM transitions
                         WHERE to_state = 'done' GROUP BY card_id ORDER BY finished DESC LIMIT ?
                     ) ON card_id = id
@@ -389,6 +461,7 @@ class Board:
                 **dict(row),
                 **{key: bool(row[key]) for key in ("waiting_capacity", "review_skipped", "has_lesson")},
                 "outcome": row["state"] if row["state"] in ("done", "blocked") else None,
+                "waiting_for": json.loads(row["waiting_for"]),
             }
             for row in rows
         ]
@@ -415,7 +488,10 @@ class Board:
                                     WHERE card_id = cards.id AND to_state = 'blocked'
                                     ORDER BY transitions.id DESC LIMIT 1)
                                 WHEN dispatch_hold IS NOT NULL THEN dispatch_hold
-                                WHEN waiting_capacity THEN 'waiting_capacity' END AS reason
+                                WHEN waiting_capacity THEN 'waiting_capacity'
+                                WHEN state = 'queued' THEN (
+                                    SELECT 'waiting_for ' || group_concat(earlier.id, ', ') {_WAITING_FOR})
+                                END AS reason
                     FROM cards WHERE {where} ORDER BY state = 'queued', rowid DESC LIMIT :limit""",
                 params,
             )]
@@ -423,7 +499,8 @@ class Board:
     def card_counts(self) -> dict[str, int]:
         with self._connect() as db:
             counts = dict(db.execute("SELECT state, COUNT(*) FROM cards GROUP BY state").fetchall())
-        return {state: counts.get(state, 0) for state in ("queued", "claimed", "in_review", "done", "blocked")}
+        return {state: counts.get(state, 0) for state in (
+            "queued", "claimed", "in_review", "done", "blocked", "cancelled")}
 
     def claim(
         self,
@@ -472,13 +549,14 @@ class Board:
                 ):
                     return None
             rows = db.execute(
-                """
+                f"""
                 UPDATE cards
                 SET state = 'claimed', run_id = :run_id, lease_expires_at = :expires_at,
                     waiting_capacity = 0, capacity_reset_at = NULL, dispatch_hold = NULL
                 WHERE id = :card_id AND state = 'queued'
                   AND (waiting_capacity = 0 OR capacity_reset_at <= :now)
                   AND (SELECT stopped FROM board_settings WHERE id = 1) = 0
+                  AND NOT EXISTS (SELECT 1 {_WAITING_FOR})
                 RETURNING *
                 """,
                 {
@@ -852,16 +930,53 @@ class Board:
     def unblock(self, card_id: str) -> Card:
         return self.unblock_by_human(card_id)
 
-    def resolve_card(self, card_id: str, *, by: str) -> Card:
+    def resolve_card(self, card_id: str, *, by: str, note: str | None = None) -> Card:
         """Finish a card that asks a person for something, which the Runner never runs."""
         with self._write() as db:
             row = self._require_request(db, card_id, "queued", "blocked")
-            return self._move(db, row, "done", time(), reason=f"resolved by {by}")
+            return self._move(
+                db, row, "done", time(), reason=f"resolved by {by}" + (f"\n{note}" if note else "")
+            )
+
+    def cancel(self, card_id: str, *, by: str) -> builtins.list[str]:
+        """Take back an unfinished card and those that wait for it. Return all of their ids.
+
+        The Runner stops the CLI of a running card when it sees that the card moved on. What
+        the card has committed so far stays on its branch.
+        """
+        with self._write() as db:
+            now = time()
+            row = self._require(db, card_id, "queued", "claimed", "in_review", "blocked")
+            if row["state"] == "in_review" and db.execute(
+                "SELECT 1 FROM runs WHERE run_id = ? AND json_extract(merge_progress, '$.candidate') IS NOT NULL",
+                (row["run_id"],),
+            ).fetchone():
+                raise InvalidTransition(f"{card_id} is being merged")
+            cancelled: builtins.list[str] = []
+            rows = [row]
+            for row in rows:  # Grows while it runs.
+                if row["id"] in cancelled:
+                    continue
+                self._move(db, row, "cancelled", now, reason=f"cancelled by {by}")
+                cancelled.append(row["id"])
+                rows += db.execute(
+                    """SELECT * FROM cards WHERE state IN ('queued', 'blocked') AND EXISTS (
+                           SELECT 1 FROM json_each(cards.body, '$.depends_on') WHERE value = ?) ORDER BY rowid""",
+                    (row["id"],),
+                )
+            return cancelled
+
+    def holds(self, card_id: str, run_id: str) -> bool:
+        """Whether a run still has its card, which a person can take back at any time."""
+        with self._connect() as db:
+            return db.execute(
+                "SELECT 1 FROM cards WHERE id = ? AND run_id = ?", (card_id, run_id)
+            ).fetchone() is not None
 
     def reopen_card(self, card_id: str, *, reason: str) -> Card:
         """Ask again after a resolved request, instead of opening a second card."""
         with self._write() as db:
-            row = self._require_request(db, card_id, "done")
+            row = self._require_request(db, card_id, "done", "cancelled")
             return self._move(db, row, "queued", time(), reason=reason)
 
     def _require_request(
@@ -1078,11 +1193,12 @@ class Board:
             cards = db.execute(
                 """WITH moves AS (
                        SELECT card_id, MIN(occurred_at) AS created_at, MAX(occurred_at) AS updated_at,
-                              MAX(CASE WHEN to_state = 'done' THEN occurred_at END) AS finished_at,
+                              MAX(CASE WHEN to_state IN ('done', 'cancelled') THEN occurred_at END) AS finished_at,
                               MAX(CASE WHEN to_state = 'blocked' THEN id END) AS blocked_id
                        FROM transitions GROUP BY card_id)
                    SELECT c.id, c.title, c.description, c.kind, c.state, c.run_id, c.lease_expires_at,
                           c.waiting_capacity, c.capacity_reset_at, c.dispatch_hold, c.review_skipped,
+                          json_extract(c.body, '$.depends_on') AS depends_on,
                           json_extract(c.body, '$.project') AS project,
                           json_extract(c.body, '$.role_id') AS role_id,
                           json_extract(c.body, '$.retry_count') AS retry_count,
@@ -1577,14 +1693,14 @@ class Board:
             )
 
     def unblock_by_human(self, card_id: str, *, note: str | None = None) -> Card:
-        """Requeue a blocked card for a person, keeping retry_count and recording the note.
+        """Requeue a blocked or cancelled card, keeping retry_count and recording the note.
 
         The tokens used so far stop counting, so the card gets a full budget again. If only
         the merge failed, the card returns to review with its finished run instead.
         """
         with self._write() as db:
             now = time()
-            row = self._require(db, card_id, "blocked")
+            row = self._require(db, card_id, "blocked", "cancelled")
             db.execute(
                 f"""UPDATE cards SET budget_base = COALESCE(
                         (SELECT SUM({_TOKENS}) FROM runs WHERE card_id = cards.id), 0)

@@ -15,7 +15,7 @@ from jsonschema import ValidationError
 from agent_org import api, cortex
 from agent_org.api.projects import register_project as save_project
 from agent_org.api.schedules import prepare_schedule
-from agent_org.board import Board, Card, State
+from agent_org.board import Board, Card, InvalidTransition, State
 from agent_org.config import load_effective_projects
 from agent_org.index import Filters, Kind, KnowledgeIndex
 from agent_org.library import (
@@ -117,6 +117,20 @@ def create_server(
             raise ValueError(card_error(error)) from error
         except sqlite3.IntegrityError as error:
             raise ValueError(f"卡片 {card['id']} 已經存在。請拿掉 id，由看板配號。") from error
+
+    def cancel_card(id: str) -> dict[str, Any]:
+        """Take back an unfinished card because the person no longer wants it. Stops it if it
+        runs, and also cancels the cards that wait for it. Returns the ids of all of them.
+        Finished work is not undone.
+        """
+        try:
+            cancelled = store.cancel(id, by=role_id)
+        except KeyError:
+            return {"ok": False, "error": f"找不到任務 {id}。"}
+        except InvalidTransition:
+            return {"ok": False, "error": f"任務 {id} 已經結束，或正在合併，不能取消。"}
+        append_audit(store.path.parent, role_id, "cancel_card", f"card:{id}", cards=cancelled)
+        return {"ok": True, "cancelled": cancelled}
 
     def propose_role(spec: dict[str, Any]) -> dict[str, Any]:
         """Submit a draft for human approval. Pass role.yaml fields in spec.role and Markdown in
@@ -359,6 +373,7 @@ def create_server(
     card_schema, lesson_schema = tool_schemas()
     offered: tuple[tuple[Callable[..., object], dict[str, Schema], tuple[str, ...]], ...] = (
         (write_task_card, {"card": card_schema}, ("card",)),
+        (cancel_card, {"id": _TEXT}, ("id",)),
         (get_card, {"id": _TEXT, "card_id": {**_TEXT, "description": "Same as id."}}, ()),
         (search_history, {"query": _TEXT, "filters": _FILTERS, "k": _COUNT}, ("query",)),
         (
@@ -395,7 +410,7 @@ def create_server(
             ("id", "repo"),
         ),
     )
-    only_orchestrator = ("propose_role", "register_project")
+    only_orchestrator = ("cancel_card", "propose_role", "register_project")
     for tool, properties, required in offered:
         name = tool.__name__
         if name not in allowed or (name in only_orchestrator and role_id != "orchestrator"):
