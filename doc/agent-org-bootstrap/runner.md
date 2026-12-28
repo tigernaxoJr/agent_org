@@ -31,7 +31,7 @@ Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請�
 
 ## 提交規則
 
-職位在自己的 worktree 分支自行 commit，不 push、不 merge。CLI 沙盒無法寫入 `.git` 時，由 Runner 代為 commit，作者固定為 `Agent Org Runner`。
+職位在自己的 worktree 分支自行 commit，不 push、不 merge。CLI 沙盒無法寫入 `.git` 時，由 Runner 代為 commit，作者固定為 `Agent Org Runner`。Runner 代存成果、整合版本或建立空白專案時不簽章，仍執行 Git hook。若 hook 拒絕代存或整合，任務會直接封鎖並顯示原因，請依訊息處理後再重新開始。
 
 執行者回報 `outcome: blocked` 時，卡片直接轉 `blocked` 並附上原因，不檢查也不合併。沙盒擋下 commit 或測試不算 `blocked`：每次派工的提示都會說明這件事，執行者把檔案留在工作目錄並回報 `done` 即可。
 
@@ -52,7 +52,7 @@ Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請�
 
 ### 鎖與派工
 
-Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序取得鎖，離開時反向釋放。只有能確定 glob 不相交的卡片才可平行執行。
+Runner 依任務租約、`state.db` 的專案路徑鎖、session 租約的順序取得鎖。寫入任務的路徑鎖涵蓋執行、檢查與合併，直到這次成果完成、被退回、封鎖或須等待審查資源才釋放。只交回報的任務不取路徑鎖。只有能確定 glob 不相交的寫入任務才可平行執行。
 
 - 三種租約都是 10 分鐘，執行期間每 30 秒續租。處理卡片時持有 `locks/` 裡的作業系統鎖，行程結束就自動釋放，所以拿得到鎖代表沒有人在執行。租約到期後，要先拿到這個鎖才會回收。
 - Windows 上，指令會隨 Runner 結束。其他系統上，CLI 和檢查指令可能活得比 Runner 久，所以它們也持有卡片的鎖；結束以前，這張卡不會回收或重派。
@@ -63,9 +63,11 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 
 ### 工作目錄
 
-- 每次執行前確認 worktree 完整。建立到一半、資料夾被刪、留有 `index.lock` 或未完成的 rebase 時自動修復或重建。沒有 checkout 到的檔案不會被當成刪除；補不回來時（例如被同名檔案擋住）不啟動執行者，卡片轉 `blocked` 並列出檔案。
+- 每次執行前確認 worktree 完整。建立到一半、資料夾被刪、留有 `index.lock` 或未完成的 rebase 時自動修復或重建。建立與重建時會一併取出專案已初始化的子模組；抓不到時（沒有網路或登入）全部留空，任務照常執行。沒有 checkout 到的檔案不會被當成刪除；補不回來時（例如被同名檔案擋住）不啟動執行者，任務轉 `blocked` 並列出檔案。
+- 重新執行時，乾淨且沒有自己提交的任務分支會更新到預設分支的最新版本。只交回報的任務若留有前次的檔案，先複製到 `runs/<run_id>/uncommitted/` 再更新。
+- Git 與工作目錄之間保留檔名的原始位元組。畫面與紀錄會替換檔名中無法用 UTF-8 顯示的字元。
 - Runner 中途結束後，驗收或合併接續時要先還原 worktree。當時未提交的檔案可能是人改的，會先複製到 `runs/<run_id>/uncommitted/<n>/`，不納入卡片。
-- 卡片轉 `blocked` 前，未提交的變更會存成 `WIP` commit 留在卡片分支（不經過 hook）。存不進去時（子目錄自帶 `.git`，或有衝突還沒決定）保留 worktree，並在每次維護時再試。
+- 卡片轉 `blocked` 前，未提交的變更會存成 `WIP` commit 留在卡片分支（略過 Git 的 pre-commit 與 commit-msg hook）。存不進去時保留 worktree。正式提交被 hook 拒絕時保留未提交的內容，等人處理後再正式提交。
 - 刪除時先由程式刪檔案，再用 `git worktree remove` 移除登記。順序不能反過來，因為它會走進 junction，刪掉指向的內容。因權限問題無法刪除時，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
 - 提交結果時列出的 `artifacts` 會複製到 `runs/<run_id>/artifacts/`，不隨 worktree 消失。重建 worktree 後，缺少的 artifact 從這裡放回去再檢查。
 
@@ -75,13 +77,13 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 
 1. 卡片分支已包含預設分支最新版本時，直接 fast-forward。
 2. 否則先 rebase（分支內有 merge commit 時改用 merge）到最新版本，重跑 `setup` 與自動檢查，再 fast-forward 並標記 `done`。
-3. 衝突或重跑的檢查失敗時打回。下次執行開始時，Runner 先把預設分支合併進 worktree 但不提交，由執行者解決。二進位檔與只有一邊刪除的檔案沒有衝突標記，所以執行者沒有重新寫入、刪除或 `git add` 的檔案一律當成未解決而打回。
+3. 衝突或重跑的檢查失敗時打回。下次執行開始時，Runner 先把預設分支合併進 worktree 但不提交，由執行者解決。衝突標記只檢查 Runner 留下衝突的檔案。二進位檔與只有一邊刪除的檔案沒有衝突標記，所以執行者沒有重新寫入、刪除或 `git add` 的檔案一律當成未解決而打回。
 
 變更範圍以卡片分支與預設分支的分岔點計算，只看淨變更，所以執行者可以自行 rebase 或 merge 預設分支。
 
-目標 repo 有未提交變更、未在預設分支、有未完成的 Git 操作，或 fast-forward 會覆蓋被忽略的檔案（例如 `.env`）時，卡片轉 `blocked` 並附上 git 的原因。合併時的其他錯誤也一樣。預設分支確實包含成果後才標記 `done`；合併當下目標 repo 被切到別的分支時轉 `blocked`，並附上還原方式。這種卡解除封鎖後回到 `in_review`，直接重新驗收與合併，不重跑執行者。
+目標 repo 有未提交變更、未在預設分支、有未完成的 Git 操作，或 fast-forward 會覆蓋被忽略的檔案（例如 `.env`）時，卡片轉 `blocked` 並附上 git 的原因。合併時的其他錯誤也一樣。預設分支確實包含成果後才標記 `done`；合併當下目標 repo 被切到別的分支時轉 `blocked`，並附上還原方式。這種卡解除封鎖後回到 `in_review`，直接重新驗收與合併，不重跑執行者。快轉後會更新目標已初始化的子模組。更新失敗時，任務轉 `blocked` 並保留已套用的成果，請更新子模組後再重新開始。
 
-`projects.yaml` 的 `auto_merge` 預設為 `true`。設為 `false` 時驗收通過即完成，保留卡片分支供人合併。自動合併成功後預設移除 worktree 和分支，可用 `keep_merged_branch: true` 保留分支，或用 `keep_merged_worktree: true` 同時保留兩者。
+`projects.yaml` 的 `auto_merge` 預設為 `true`。設為 `false` 時驗收通過即完成，保留卡片分支供人合併。自動合併成功後預設移除 worktree 和分支，可用 `keep_merged_branch: true` 保留分支，或用 `keep_merged_worktree: true` 同時保留兩者。只交回報的任務完成後會刪除沒有自己提交的分支。
 
 ### 專案指令
 

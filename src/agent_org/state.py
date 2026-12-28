@@ -164,7 +164,8 @@ class RuntimeState:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time()
-            db.execute("DELETE FROM path_locks WHERE lease_expires_at <= ?", (now,))
+            # A card that goes on to its checks replaces its own claim, so nobody takes it in between.
+            db.execute("DELETE FROM path_locks WHERE lease_expires_at <= ? OR run_id = ?", (now, run_id))
             if expires_at <= now or self._paths_busy(db, project, paths, now):
                 return False
             db.execute(

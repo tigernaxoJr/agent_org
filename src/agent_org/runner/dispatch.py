@@ -60,6 +60,7 @@ from agent_org.runner import handoff as earlier_results
 from agent_org.runner.merge import (
     MergeBlocked,
     MergeConflict,
+    SubmoduleUpdateBlocked,
     fast_forward,
     project_merge_lock,
     rebase,
@@ -88,11 +89,15 @@ from agent_org.runner.verification import (
     verify_scope,
 )
 from agent_org.runner.worktree import (
+    CommitBlocked,
     Worktree,
     card_lock,
     git,
+    initialized_submodules,
     safe_component,
     short_list,
+    submodule_paths,
+    update_submodules,
 )
 from agent_org.settings import SettingsStore, role_folders
 from agent_org.state import Session
@@ -213,10 +218,10 @@ def _wip(card: Card) -> str:
 
 def _run_error(error: Exception) -> str:
     if isinstance(error, FileNotFoundError) and error.filename:
-        return f"找不到檔案 {error.filename}"
+        return f"找不到檔案 {short_list([os.fsdecode(error.filename)])}"
     if isinstance(error, subprocess.CalledProcessError):
         return _summary(error.stderr or error.stdout or str(error))
-    return _summary(str(error)) or type(error).__name__
+    return _summary(str(error).encode("utf-8", "replace").decode("utf-8")) or type(error).__name__
 
 
 def _write_log(path: Path, text: str) -> None:
@@ -401,9 +406,7 @@ class Runner:
                 self._cleanup(worktree, save=f"WIP {card_id}: left by an earlier runtime")
                 if worktree.path.exists():
                     raise ValueError(
-                        f"任務 {card_id} 的工作資料夾還留著先前的成果，系統無法將它存入版本紀錄。"
-                        f"請檢查執行資料下的 worktrees/{card_id}，再重新開始這個任務。"
-                        "請把這個資料夾移到別處，再重新開始這個任務。"
+                        f"請將執行資料下的 worktrees/{card_id} 移到別處保留先前的成果，再重新開始這個任務。"
                     )
             if worktree.branch_exists():
                 created = self.store.history(card_id)[0]["occurred_at"]
@@ -413,7 +416,8 @@ class Runner:
         return replace(worktree, branch=branch)
 
     def _cleanup(
-        self, worktree: Worktree, merged_sha: str | None = None, *, save: str | None = None
+        self, worktree: Worktree, merged_sha: str | None = None, *,
+        report_base: str | None = None, save: str | None = None, abandoned: bool = False,
     ) -> None:
         """Remove a finished card's worktree, after committing unfinished work as ``save``."""
         if merged_sha and worktree.project.keep_merged_worktree:
@@ -421,18 +425,20 @@ class Runner:
 
         def remove() -> None:
             if save:
-                worktree.save_work(save)
+                worktree.save_work(save, abandoned=abandoned)
             worktree.cleanup(sandbox_cleanup=self._sandbox_cleanup)
-            if merged_sha and not worktree.project.keep_merged_branch:
-                worktree.delete_merged_branch(merged_sha)
+            tip = report_base or (merged_sha if not worktree.project.keep_merged_branch else None)
+            if tip:
+                worktree.delete_merged_branch(tip)
 
         self._attempt(f"Worktree cleanup will be retried for {worktree.path}", remove)
 
-    def _block(self, card: Card, worktree: Worktree, reason: str) -> None:
+    def _block(self, card: Card, worktree: Worktree, reason: str, *, keep_worktree: bool = False) -> None:
         """Hand a card in review to a person. The branch keeps all of its work."""
         self.store.block_review(card["id"], card["run_id"], reason=reason)
         self._index_card(card["id"])
-        self._cleanup(worktree, save=_wip(card))
+        if not keep_worktree:
+            self._cleanup(worktree, save=_wip(card))
 
     def _role_name(self, role_id: str) -> str:
         try:
@@ -475,6 +481,30 @@ class Runner:
             done.set()
             self._running.pop(run_id, None)
             self._started.discard(run_id)
+
+    @contextmanager
+    def _path_lease(self, card: Card, project: Project, *, write: bool) -> Iterator[bool]:
+        """Keep cards for the same files waiting until the work of this one is merged.
+
+        In between, a card that only waits for its next check keeps the claim.
+        """
+        if not write:
+            yield True
+            return
+        state = self.router.state
+        card_id, run_id = card["id"], card["run_id"]
+        acquired = state.acquire_paths(
+            project.id, card_id, run_id, card["scope"]["paths"], time() + LEASE_SECONDS,
+        )
+        keep = False
+        try:
+            yield acquired
+            if acquired and not self._interrupted.is_set():
+                current = self.store.get(card_id)
+                keep = bool(current and current["state"] == "in_review" and not current["dispatch_hold"])
+        finally:
+            if acquired and not keep:
+                state.release_paths(project.id, card_id, run_id)
 
     def _reclaim(self, *, starting: bool = False) -> None:
         """Move on claimed cards that nobody runs. A running card holds its card lock."""
@@ -523,13 +553,10 @@ class Runner:
             for name in os.listdir(directory):
                 self._attempt(f"Could not check worktree {name}", partial(self._finish, name))
         for project in self.projects.values():
-            if project.auto_merge and not (
-                project.keep_merged_branch or project.keep_merged_worktree
-            ):
-                self._attempt(
-                    f"Could not list the card branches of {project.id}",
-                    partial(self._sweep_branches, project),
-                )
+            self._attempt(
+                f"Could not list the card branches of {project.id}",
+                partial(self._sweep_branches, project),
+            )
 
     def _sweep_branches(self, project: Project) -> None:
         listing = git(
@@ -541,18 +568,23 @@ class Runner:
             name = branch.removeprefix("org/")
             for card_id in dict.fromkeys((name, name.rpartition("-")[0])):
                 card = self.store.get(card_id) if card_id else None
-                if card and (card.get("branch") or f"org/{card_id}") == branch:
-                    if card["state"] == "done" and self._merged_sha(card_id) == tip:
-                        self._finish(card_id)
+                if card and card["project"] == project.id and (card.get("branch") or f"org/{card_id}") == branch:
+                    if card["state"] == "done":
+                        run = self._last_execution(card_id)
+                        report_base = run.get("base_head") if run.get("read_only") else None
+                        if report_base == tip or (
+                            run.get("merged_sha") == tip
+                            and not (project.keep_merged_branch or project.keep_merged_worktree)
+                        ):
+                            self._finish(card_id)
                     break
 
-    def _merged_sha(self, card_id: str) -> str | None:
+    def _last_execution(self, card_id: str) -> dict[str, Any]:
         return next(
             (
-                row["merged_sha"] for row in reversed(self.store.runs_for_card(card_id))
-                if row["merged_sha"]
+                row for row in reversed(self.store.runs_for_card(card_id)) if row["phase"] == "execute"
             ),
-            None,
+            {},
         )
 
     def _finish(self, card_id: str) -> None:
@@ -565,10 +597,15 @@ class Runner:
             card = self.store.get(card_id)
             if locked and card and card["state"] in _ENDED:
                 done = card["state"] == "done"
+                run = self._last_execution(card_id)
+                if not done and json.loads(run.get("merge_progress") or "{}").get("submodules_pending"):
+                    return
                 self._cleanup(
                     self._worktree(project, card),
-                    self._merged_sha(card_id) if done else None,
+                    run.get("merged_sha") if done else None,
+                    report_base=run.get("base_head") if done and run.get("read_only") else None,
                     save=None if done else _wip(card),
+                    abandoned=card["state"] == "cancelled",
                 )
 
     def _reload_concurrency(self) -> bool:
@@ -833,7 +870,10 @@ class Runner:
                 self._cleanup(worktree, save=_wip(card))
                 return True
             if card["state"] == "in_review":
-                return self._review(card, worktree, role)
+                run = self.store.get_run(card["run_id"])
+                use_paths = bool(run and not run["read_only"])
+                with self._leases(card), self._path_lease(card, project, write=use_paths) as locked:
+                    return self._review(card, worktree, role) if locked else False
             retry_at = card["capacity_reset_at"]
             if card["waiting_capacity"] and retry_at and retry_at > time():
                 history = self.store.history(card_id)
@@ -879,8 +919,11 @@ class Runner:
             )
             if claimed is None:
                 return False
-            with self._leases(claimed):
-                return self._run_claimed(claimed, worktree, role_dir, role, route, use_paths)
+            with self._leases(claimed), self._path_lease(claimed, project, write=use_paths) as locked:
+                if not locked:
+                    self.store.release_dispatch(card_id, claimed["run_id"], reason="path_busy")
+                    return False
+                return self._run_claimed(claimed, worktree, role_dir, role, route)
 
     def _run_claimed(
         self,
@@ -889,34 +932,18 @@ class Runner:
         role_dir: Path,
         role: dict[str, Any],
         route: Route,
-        use_paths: bool,
     ) -> bool:
         card_id, run_id = card["id"], card["run_id"]
-        project = worktree.project.id
-        state = self.router.state
         try:
-            if use_paths and not state.acquire_paths(
-                project,
-                card_id,
-                run_id,
-                card["scope"]["paths"],
-                card["lease_expires_at"],
-            ):
-                self.store.release_dispatch(card_id, run_id, reason="path_busy")
-                return False
             try:
-                try:
-                    worktree = self._choose_branch(card, worktree)
-                except InvalidTransition:
-                    raise
-                except ValueError as error:
-                    self.store.block(card_id, reason=str(error))
-                    self._index_card(card_id)
-                    return True
-                temporary = self._execute(card, worktree, role_dir, role, route)
-            finally:
-                if use_paths:
-                    state.release_paths(project, card_id, run_id)
+                worktree = self._choose_branch(card, worktree)
+            except InvalidTransition:
+                raise
+            except ValueError as error:
+                self.store.block(card_id, reason=str(error))
+                self._index_card(card_id)
+                return True
+            temporary = self._execute(card, worktree, role_dir, role, route)
         except Exception as error:
             if run_id in self._started and not isinstance(error, (_Interrupted, InvalidTransition)):
                 LOG.exception("Could not finish run %s of card %s", run_id, card_id)
@@ -1010,17 +1037,19 @@ class Runner:
         staged_inputs: list[dict[str, Any]] = []
         earlier_work = ""
         try:
-            baseline = worktree.prepare(sandbox_cleanup=self._sandbox_cleanup)
-            if not route.report_only:
+            earlier = [
+                row for row in self.store.runs_for_card(card_id)
+                if row["phase"] == "execute" and row["run_id"] != run_id
+            ]
+            first_base = next((row["base_head"] for row in earlier if row["base_head"]), None)
+            baseline = worktree.prepare(
+                first_base, leftovers=directory / "uncommitted" if route.report_only else None,
+                sandbox_cleanup=self._sandbox_cleanup,
+            )
+            if not route.report_only and not worktree.merged(baseline):
                 # Work committed by an earlier attempt still counts on a retry, for example
                 # when only the result submission was rejected.
-                earlier = [
-                    row for row in self.store.runs_for_card(card_id)
-                    if row["phase"] == "execute" and row["run_id"] != run_id
-                ]
-                baseline = worktree.own_base(
-                    next((row["base_head"] for row in earlier if row["base_head"]), None)
-                )
+                baseline = worktree.own_base(first_base)
                 if earlier and earlier[-1]["merge_error"]:
                     # It failed only together with the newest default branch.
                     worktree.start_merge()
@@ -1327,7 +1356,7 @@ class Runner:
                 baseline = worktree.own_base(baseline)
                 head = worktree.verify_commit(baseline)
                 own = worktree.changes(baseline, head)
-                worktree.verify_content(own, baseline)
+                worktree.verify_content(own)
                 verify_scope(own, card["scope"]["paths"])
                 passed.append("New commit verified within card scope")
             restore_artifacts(
@@ -1364,6 +1393,8 @@ class Runner:
                             passed.append(
                                 f"Command check {index}, invocation {artifact} passed"
                             )
+        except CommitBlocked:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(_run_error(error))
         if head is None:
@@ -1564,7 +1595,11 @@ class Runner:
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self._block_merge(card, worktree, f"無法重建工作目錄來檢查：{_run_error(error)}")
                 return True
-        failures, passed = self._automatic_checks(card, worktree, role, run, directory)
+        try:
+            failures, passed = self._automatic_checks(card, worktree, role, run, directory)
+        except CommitBlocked as error:
+            self._block(card, worktree, str(error), keep_worktree=True)
+            return True
         if not failures and not run["read_only"]:
             run["base_head"] = worktree.own_base(run["base_head"])
         if not failures and judged:
@@ -1595,7 +1630,7 @@ class Runner:
         else:
             self.store.review(card_id, run_id, review_skipped=not enabled)
             self._index_card(card_id)
-            self._cleanup(worktree)
+            self._cleanup(worktree, report_base=run["base_head"] if run["read_only"] else None)
         return True
 
     def _reject(self, card: Card, worktree: Worktree, failures: list[str]) -> None:
@@ -1644,6 +1679,14 @@ class Runner:
                 ),
                 None,
             )
+            if merged and progress.get("submodules_pending"):
+                try:
+                    target_head(worktree.project)
+                except MergeBlocked as error:
+                    reason = str(SubmoduleUpdateBlocked(str(error)))
+                    self.store.record_merge(card_id, run_id, progress=progress, error=reason)
+                    self._block(card, worktree, reason, keep_worktree=True)
+                    return
             if merged is None:
                 try:
                     merged = self._integrate(card, worktree, role, run, directory, progress)
@@ -1652,6 +1695,10 @@ class Runner:
                 except MergeConflict as error:
                     self.store.record_merge(card_id, run_id, error=str(error))
                     self._reject(card, worktree, [str(error)])
+                    return
+                except SubmoduleUpdateBlocked as error:
+                    self.store.record_merge(card_id, run_id, progress=progress, error=str(error))
+                    self._block(card, worktree, str(error), keep_worktree=True)
                     return
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) if isinstance(error, MergeBlocked) else (
@@ -1692,10 +1739,14 @@ class Runner:
         base = target_head(project)
         progress.pop("candidate", None)
         progress.pop("base", None)
+        progress.pop("submodules_pending", None)
         self.store.record_merge(card_id, run_id, progress=progress)
         if not worktree.contains(base):
             worktree.discard_generated()
+            modules = initialized_submodules(worktree.path)
             rebase(worktree, worktree.own_base(run["base_head"]), base)
+            if modules:
+                update_submodules(worktree.path, modules & submodule_paths(worktree.path))
             # The new base may need other dependencies.
             failure = self._setup(worktree, directory / "merge")
             failures = [failure] if failure else self._automatic_checks(
@@ -1722,6 +1773,12 @@ class Runner:
                 card_id,
             )
             return None
-        self.store.record_merge(card_id, run_id, progress={**progress, "base": base, "candidate": candidate})
-        fast_forward(worktree, candidate)
+        modules = initialized_submodules(project.repo)
+        if modules:
+            modules.intersection_update(
+                name for name, modes in worktree.changes(base, candidate).items() if modes == ("160000", "160000")
+            )
+        progress.update(base=base, candidate=candidate, submodules_pending=bool(modules))
+        self.store.record_merge(card_id, run_id, progress=progress)
+        fast_forward(worktree, candidate, modules)
         return candidate

@@ -14,7 +14,10 @@ from agent_org.runner.worktree import (
     Worktree,
     card_lock,
     git,
+    initialized_submodules,
     short_list,
+    submodule_paths,
+    update_submodules,
 )
 
 
@@ -26,10 +29,21 @@ class MergeConflict(ValueError):
     """Rebase could not integrate the card's changes."""
 
 
+class SubmoduleUpdateBlocked(MergeBlocked):
+    """The target moved, but its submodules could not be updated."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            "成果已套用，但專案的子模組更新尚未確認。請在專案資料夾修正問題，"
+            "執行 git submodule update --checkout --recursive，再重新開始這個任務。"
+            f"技術訊息：{detail}"
+        )
+
+
 @contextmanager
 def project_merge_lock(runtime: Path, project: Project) -> Iterator[None]:
     # Key by checkout so aliases for the same target also serialize.
-    key = sha256(str(project.repo.resolve()).casefold().encode()).hexdigest()
+    key = sha256(str(project.repo.resolve()).casefold().encode("utf-8", "surrogateescape")).hexdigest()
     while True:
         with card_lock(runtime / "merge", key) as acquired:
             if acquired:
@@ -53,7 +67,7 @@ def _require_default_branch(project: Project) -> None:
 
 def target_head(project: Project) -> str:
     _require_default_branch(project)
-    directory = Path(git(project.repo, "rev-parse", "--absolute-git-dir").stdout.strip())
+    directory = Path(git(project.repo, "rev-parse", "--absolute-git-dir", preserve_paths=True).stdout.strip())
     if any((directory / operation).exists() for operation in (
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -73,6 +87,7 @@ def target_head(project: Project) -> str:
         "--untracked-files=all",
         "--ignore-submodules=none",
         timeout=SLOW_GIT_SECONDS,
+        preserve_paths=True,
     ).stdout
     if dirty:
         names = [entry[3:] for entry in dirty.split("\0") if entry]
@@ -90,19 +105,19 @@ def rebase(worktree: Worktree, base: str, target: str) -> None:
     if git(worktree.path, "rev-list", "--merges", "--max-count=1", f"{base}..HEAD").stdout:
         # Rebasing would drop the merge and bring back the conflicts that it resolved.
         result = git(
-            worktree.path, *identity, "merge", "--no-edit", "--no-autostash", target,
+            worktree.path, *identity, "merge", "--no-gpg-sign", "--no-edit", "--no-autostash", target,
             check=False, timeout=SLOW_GIT_SECONDS,
         )
         abort = ("merge", "--abort")
     else:
         result = git(
-            worktree.path, *identity, "rebase", "--no-autostash", "--onto", target, base,
+            worktree.path, *identity, "rebase", "--no-gpg-sign", "--no-autostash", "--onto", target, base,
             check=False, timeout=SLOW_GIT_SECONDS,
         )
         abort = ("rebase", "--abort")
     if result.returncode == 0:
         return
-    names = git(worktree.path, "diff", "--name-only", "--diff-filter=U", "-z").stdout
+    names = git(worktree.path, "diff", "--name-only", "--diff-filter=U", "-z", preserve_paths=True).stdout
     files = [name for name in names.split("\0") if name]
     git(worktree.path, *abort, check=False, timeout=SLOW_GIT_SECONDS)
     if not files:
@@ -117,17 +132,22 @@ def rebase(worktree: Worktree, base: str, target: str) -> None:
     )
 
 
-def fast_forward(worktree: Worktree, candidate: str) -> None:
+def fast_forward(worktree: Worktree, candidate: str, modules: set[str]) -> None:
     project = worktree.project
     # `git merge` moves whichever branch is checked out, so look right before and after it.
     _require_default_branch(project)
     result = git(
-        project.repo, "merge", "--ff-only", "--no-autostash",
+        project.repo, "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash",
         # Without it, git silently replaces ignored files such as .env.
         "--no-overwrite-ignore", candidate,
         check=False, timeout=SLOW_GIT_SECONDS,
     )
     if worktree.merged(candidate):
+        try:
+            update_submodules(project.repo, modules)
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = git_reason(error) if isinstance(error, subprocess.CalledProcessError) else str(error)
+            raise SubmoduleUpdateBlocked(detail) from error
         return
     if result.returncode:
         raise MergeBlocked(
@@ -143,8 +163,8 @@ def fast_forward(worktree: Worktree, candidate: str) -> None:
     )
 
 
-def git_reason(result: subprocess.CompletedProcess[str]) -> str:
-    lines = (result.stderr or result.stdout).split("\n")
+def git_reason(result: subprocess.CompletedProcess[str] | subprocess.CalledProcessError) -> str:
+    lines = "\n".join(output for output in (result.stderr, result.stdout) if output).split("\n")
     text = " ".join(line.strip() for line in lines if not line.startswith("hint:"))
     return text.strip()[:500] or f"git 結束代碼 {result.returncode}"
 
@@ -163,7 +183,10 @@ def restore_branch(
         worktree.abort_rebase()
         if not worktree.pending():
             if worktree.head() != original:
+                modules = initialized_submodules(worktree.path)
                 git(worktree.path, "reset", "--keep", original, timeout=SLOW_GIT_SECONDS)
+                if modules:
+                    update_submodules(worktree.path, modules & submodule_paths(worktree.path))
             return
     except (ValueError, subprocess.CalledProcessError):
         pass  # Rebuild it. The commits are safe in the repository.

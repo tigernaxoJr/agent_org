@@ -174,8 +174,11 @@ def _empty_project_folder(target: Path) -> Iterator[None]:
             git(stage, "init", "--initial-branch=main")
             git(
                 stage, "-c", "user.name=Agent Org", "-c", "user.email=runner@agent-org.invalid",
-                "commit", "--allow-empty", "-m", "Initialize project",
+                "commit", "--no-gpg-sign", "--allow-empty", "-m", "Initialize project",
             )
+        except subprocess.CalledProcessError as error:
+            detail = "\n".join(output.strip() for output in (error.stdout, error.stderr) if output)
+            raise ValueError(f"無法建立專案的第一筆版本紀錄。請處理 Git 回報的問題後再試。\n{detail}") from error
         except (OSError, subprocess.SubprocessError) as error:
             raise ValueError("無法啟用本機版本控制，請確認 Agent Org 能寫入工作區。") from error
         try:

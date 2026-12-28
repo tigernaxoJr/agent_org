@@ -20,7 +20,7 @@ import yaml
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from agent_org import api
+from agent_org import api, runtime_admin
 from agent_org.adapters.base import (
     Capability,
     PhaseSplit,
@@ -662,9 +662,11 @@ def test_merge_retries_if_target_advances_during_checks(org_repo, card, monkeypa
         patch.setattr(runner, "_automatic_checks", advancing)
         runner.run_once()
     assert runner.store.get(card["id"])["state"] == "in_review"
+    assert runner.router.state.paths_busy(card["project"], card["scope"]["paths"])
     upstream = git(target, "rev-parse", "HEAD").stdout
     runner.run_once()
     assert runner.store.get(card["id"])["state"] == "done"
+    assert not runner.router.state.paths_busy(card["project"], card["scope"]["paths"])
     assert git(target, "rev-parse", "HEAD^").stdout == upstream
 
 
@@ -1154,6 +1156,24 @@ def test_read_only_cli_without_mcp_reads_the_board_and_submits_in_its_reply(org_
     assert runner.store.get(card["id"])["outcome"] == "done"
 
 
+def test_restarted_report_uses_latest_default_and_cleans_its_branch(org_repo, card):
+    _, target = org_repo
+    reply = '```org-outbox\n{"kind":"result","outcome":"done","summary":"已確認"}\n```'
+    runner, adapter = _read_only_runner(org_repo, reply)
+    adapter._recordings.appendleft(RunResult(1, stderr="Try again"))
+    runner.store.create_card({**card, "scope": {"paths": []}})
+    _run_until(runner, card["id"], "queued", passes=1)
+    runner.store.cancel(card["id"], by="fixture")
+    (adapter.requests[0].cwd / "draft.md").write_text("half a report", encoding="utf-8")
+    _commit(target, {"AGENTS.md": "最新版的專案指示"})
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert "最新版的專案指示" in adapter.requests[-1].prompt
+    assert not git(target, "branch", "--list", f"org/{card['id']}").stdout
+    [kept] = runner.config.runtime_root.glob("runs/*/uncommitted/1/draft.md")
+    assert kept.read_text(encoding="utf-8") == "half a report"
+
+
 @pytest.mark.parametrize(("tier", "runs"), [("low", True), ("medium", False)])
 def test_web_work_that_needs_sources_skips_a_cli_that_cannot_open_pages(org_repo, card, tier, runs):
     runner, adapter = _read_only_runner(org_repo, "x", tools=("web", "submit_result"))
@@ -1509,6 +1529,35 @@ def test_runner_commits_leftover_edits_for_sandboxed_executor(org_repo, card):
     assert git(target, "log", "-1", "--format=%s", branch).stdout.strip() == (
         f"org({card['id']}): {card['title']}"
     )
+
+
+@pytest.mark.parametrize("hook_name", ["pre-commit", "commit-msg"])
+def test_commit_hook_refusal_blocks_without_retry(org_repo, card, hook_name):
+    _, target = org_repo
+    hook = target / ".git" / "hooks" / hook_name
+    git(target, "config", "core.hooksPath", str(hook.parent))
+    hook.write_text("#!/bin/sh\necho 'Review these edits'\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    adapter = CommitAdapter(passing=True)
+    adapter.commit = False
+    runner = _runner(org_repo, adapter)
+    runner.store.create_card(card)
+    blocked = _run_until(runner, card["id"], "blocked", passes=1)
+    assert blocked["retry_count"] == 0
+    assert "Review these edits" in _last_reason(runner, card["id"])
+    runner.run_once()
+    checkout = adapter.requests[0].cwd
+    assert "pass" in (checkout / "source.txt").read_text(encoding="utf-8")
+    if hook_name == "commit-msg":  # Nobody submits it any more, so nothing has to pass the hook.
+        runner.store.cancel(card["id"], by="fixture")
+        runner._maintenance()
+        assert not checkout.exists()
+        assert "pass" in git(target, "show", f"org/{card['id']}:source.txt").stdout
+        return
+    hook.unlink()
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert len(adapter.requests) == 1
 
 
 def test_projects_file_beside_config_is_used(org_repo):
@@ -2033,6 +2082,174 @@ def _run_until(runner, card_id, state, *, passes=5):
 
 def _last_reason(runner, card_id):
     return runner.store.history(card_id)[-1]["reason"]
+
+
+def test_runner_never_signs_its_commit_or_rebase(org_repo, card):
+    _, target = org_repo
+    git(target, "config", "commit.gpgsign", "true")
+    git(target, "config", "gpg.program", "agent-org-no-such-signer")
+
+    def work(cwd, _):
+        (cwd / "source.txt").write_text("changed", encoding="utf-8")
+        git(target, "commit", "--no-gpg-sign", "--allow-empty", "-m", "Main advanced")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert git(target, "log", "-2", "--format=%s").stdout.splitlines()[-1] == "Main advanced"
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_clean_restarted_task_advances_to_default_branch(org_repo, card, rewrite):
+    _, target = org_repo
+    seen = []
+
+    def work(cwd, attempt):
+        seen.append((cwd / "source.txt").read_text(encoding="utf-8").strip())
+        if attempt == 1:
+            return RunResult(1, stderr="Try again")
+        _commit(cwd, {"source.txt": "changed"})
+        return None
+
+    runner, _ = _work_runner(org_repo, work, max_retries=0)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "blocked", passes=1)
+    _commit(target, {"source.txt": "upstream", "outside-scope.txt": "upstream"})
+    if rewrite:
+        git(target, "reset", "--soft", "HEAD^")
+        git(target, "commit", "--amend", "--no-edit")
+    run_base = git(target, "rev-parse", "HEAD").stdout.strip()
+    runner.store.unblock_by_human(card["id"])
+    _run_until(runner, card["id"], "done", passes=1)
+    assert seen == ["original", "upstream"]
+    assert runner.store.runs_for_card(card["id"])[-1]["base_head"] == run_base
+
+
+def test_overlapping_task_waits_for_checks_and_merge(org_repo, card, tmp_path):
+    started, release = tmp_path / "checking", tmp_path / "release"
+    seen = []
+
+    def work(cwd, _):
+        seen.append((cwd / "source.txt").read_text(encoding="utf-8").strip())
+        _commit(cwd, {"source.txt": str(len(seen))})
+
+    command = _python_command(
+        "from pathlib import Path; from time import monotonic, sleep\n"
+        f"Path({str(started)!r}).touch()\n"
+        "deadline = monotonic() + 15\n"
+        f"while not Path({str(release)!r}).exists():\n"
+        "    assert monotonic() < deadline\n"
+        "    sleep(0.02)\n"
+    )
+    runner, _ = _work_runner(org_repo, work, test=command, max_concurrency=2)
+    runner.store.create_card(card)
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(runner._process, card["id"])
+        try:
+            _wait_for(started.exists)
+            runner.store.create_card({**card, "id": "T-0002"})
+            assert runner.store.get(card["id"])["state"] == "in_review"
+            assert not runner._process("T-0002")
+        finally:
+            release.touch()
+        assert first.result(timeout=15)
+    _run_until(runner, "T-0002", "done", passes=1)
+    assert seen == ["original", "1"]
+    # Deleting a runtime refuses names that it does not know.
+    assert {path.name for path in runner.config.runtime_root.iterdir()} <= runtime_admin._ENTRIES
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows filenames use Unicode")
+def test_runner_commits_non_utf8_filename_without_changing_its_bytes(org_repo, card):
+    _, target = org_repo
+    name = os.fsdecode(b"notes-\xff\r.txt")
+
+    def work(cwd, _):
+        (cwd / name).write_text("original filename", encoding="utf-8")
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card({**card, "scope": {"paths": ["notes-*"]}})
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / name).read_text(encoding="utf-8") == "original filename"
+
+
+def test_document_can_show_conflict_marker_examples(org_repo, card):
+    _, target = org_repo
+    example = "<<<<<<< HEAD\nfirst\n=======\nsecond\n>>>>>>> main\n"
+    runner, _ = _work_runner(org_repo, lambda cwd, _: _commit(cwd, {"docs/git.md": example}))
+    runner.store.create_card({**card, "scope": {"paths": ["docs/**"]}})
+    _run_until(runner, card["id"], "done", passes=1)
+    assert (target / "docs" / "git.md").read_text(encoding="utf-8") == example
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_fast_forward_updates_initialized_submodule(org_repo, card, tmp_path, monkeypatch, available):
+    _, target = org_repo
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-b", "main")
+    git(upstream, "config", "user.name", "Submodule fixture")
+    git(upstream, "config", "user.email", "submodule@example.test")
+    git(upstream, "config", "commit.gpgsign", "false")
+    git(upstream, "config", "core.hooksPath", os.devnull)
+    _commit(upstream, {"lib.txt": "v1"})
+    git(target, "submodule", "add", str(upstream), "lib")
+    git(target, "commit", "-m", "Add submodule")
+    _commit(upstream, {"lib.txt": "v2"})
+    tip = git(upstream, "rev-parse", "HEAD").stdout.strip()
+
+    def work(cwd, attempt):
+        assert (cwd / "lib" / "lib.txt").read_text(encoding="utf-8") == ("v1" if attempt == 1 else "v2")
+        if attempt == 1:
+            git(cwd / "lib", "checkout", "--detach", tip)
+            git(cwd, "commit", "-am", "Update lib")
+            if not available:
+                upstream.rename(tmp_path / "unavailable")
+        else:
+            _commit(cwd, {"source.txt": "later task"})
+
+    runner, adapter = _work_runner(
+        org_repo, work, test=_python_command("assert open('lib/lib.txt').read() == 'v2'"),
+    )
+    runner.store.create_card({**card, "scope": {"paths": ["lib"]}})
+    if available:
+        _killed_at(runner, monkeypatch, runner.store, "complete")
+        runner._worktree(runner.projects[card["project"]], runner.store.get(card["id"])).cleanup()
+    _run_until(runner, card["id"], "done" if available else "blocked", passes=1)
+    assert git(target, "rev-parse", "HEAD:lib").stdout.strip() == tip
+    if not available:
+        assert "成果已套用，但專案的子模組更新尚未確認" in _last_reason(runner, card["id"])
+        (tmp_path / "unavailable").rename(upstream)
+        git(target, "submodule", "update", "--checkout", "--", "lib")
+        runner.store.unblock_by_human(card["id"])
+        _run_until(runner, card["id"], "done", passes=1)
+        assert adapter.attempts == 1
+    assert not git(target, "status", "--porcelain").stdout
+    runner.store.create_card({**card, "id": "T-0002"})
+    _run_until(runner, "T-0002", "done", passes=1)
+
+
+def test_a_task_runs_when_the_submodules_cannot_be_fetched(org_repo, card, tmp_path, monkeypatch):
+    _, target = org_repo
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-b", "main")
+    git(upstream, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--allow-empty", "-m", "v1")
+    git(target, "submodule", "add", str(upstream), "lib")
+    git(target, "commit", "-m", "Add submodule")
+    upstream.rename(tmp_path / "unreachable")
+
+    def work(cwd, _):
+        assert (cwd / "lib").is_dir() and not list((cwd / "lib").iterdir())
+        _commit(cwd, {"source.txt": "changed"})
+
+    runner, _ = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    assert git(target, "show", "--name-only", "--format=", "HEAD").stdout.split() == ["source.txt"]
+    assert not git(target, "status", "--porcelain").stdout
 
 
 def test_merge_keeps_ignored_files_and_continues_after_unblocking(org_repo, card):

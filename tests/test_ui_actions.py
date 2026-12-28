@@ -243,6 +243,11 @@ def test_empty_project_creation_and_optional_remote_settings(org, tmp_path, monk
     existing_file = existing / "notes.txt"
     existing_file.write_text("existing data", encoding="utf-8")
     monkeypatch.setenv("ORG_WORKSPACE_DIR", str(workspace))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "gpg.program")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "agent-org-no-such-signer")
 
     with running(org) as client:
         status, created, _ = client.post("/projects", {"id": "first", "create_empty": True})
