@@ -28,6 +28,8 @@ class Workers:
         self.locks: dict[int, asyncio.Lock] = {}
 
     def publish(self, user: dict[str, Any]) -> None:
+        if sys.platform == "win32":
+            raise NotImplementedError
         uid = user["uid"]
         policy = user["capabilities"]["cortex"]
         path = POLICIES / str(uid)
@@ -50,6 +52,8 @@ class Workers:
             db.execute("UPDATE accounts SET awake=? WHERE id=?", (awake, uid - 20000))
 
     async def start(self, user: dict[str, Any]) -> None:
+        if sys.platform == "win32":
+            raise NotImplementedError
         uid = user["uid"]
         async with self.locks.setdefault(uid, asyncio.Lock()):
             if self.accounts.lookup(user["name"]) != user or not user["active"]:

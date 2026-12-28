@@ -50,11 +50,17 @@ class _ExtendedLimits(ctypes.Structure):
 
 
 class _WindowsJob:
+    kernel: Any
+    resume: Any
+    handle: Any
+
     def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise NotImplementedError
         from ctypes import wintypes
 
-        self.kernel: Any = ctypes.WinDLL("kernel32", use_last_error=True)
-        self.resume: Any = ctypes.WinDLL("ntdll").NtResumeProcess
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.resume = ctypes.WinDLL("ntdll").NtResumeProcess
         handle = wintypes.HANDLE
         self.kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         self.kernel.CreateJobObjectW.restype = handle
@@ -81,6 +87,8 @@ class _WindowsJob:
             raise error
 
     def start(self, pid: int) -> None:
+        if sys.platform != "win32":
+            raise NotImplementedError
         process = self.kernel.OpenProcess(_PROCESS_JOB_RIGHTS, False, pid)
         if not process:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -94,6 +102,8 @@ class _WindowsJob:
             self.kernel.CloseHandle(process)
 
     def terminate(self) -> None:
+        if sys.platform != "win32":
+            raise NotImplementedError
         if not self.kernel.TerminateJobObject(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
 

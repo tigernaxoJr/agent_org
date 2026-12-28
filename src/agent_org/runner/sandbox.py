@@ -83,6 +83,8 @@ def _filter() -> bytes:
 
 
 def _confine(workdir: str, reads: list[str]) -> None:
+    if sys.platform != "linux":
+        raise NotImplementedError
     import resource
 
     for limit, value in (

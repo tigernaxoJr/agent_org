@@ -5,6 +5,7 @@ import getpass
 import json
 import os
 import re
+import sys
 import tempfile
 from functools import partial
 from hashlib import sha256
@@ -25,12 +26,18 @@ _COMPANY = {"list_project_tasks", "list_project_members", "request_human_action"
 
 def _policy() -> dict[str, Any] | None:
     # The root-owned policy survives CLI clients stripping environment variables.
-    if os.name != "posix" or not POLICIES.is_dir():
+    if sys.platform == "win32" or not POLICIES.is_dir():
         return None
     try:
         return dict(json.loads((POLICIES / str(os.getuid())).read_text()))
     except (ValueError, OSError):
         return {}
+
+
+def _tools_for_owner() -> set[str]:
+    if sys.platform == "win32":  # Only a tenant workspace has a policy.
+        raise NotImplementedError
+    return _COMPANY if os.getuid() == ENTERPRISE else _PERSONAL
 
 
 def _path(store: Board, role: str, *, create: bool = False) -> Path | None:
@@ -54,7 +61,7 @@ def _load(store: Board, role: str) -> dict[str, Any]:
                 policy = _policy()
                 if policy is None:
                     return data if "revision" not in data else {}
-                allowed = _COMPANY if os.getuid() == ENTERPRISE else _PERSONAL
+                allowed = _tools_for_owner()
                 if (policy.get("enabled") and policy.get("url") == data.get("url")
                         and data.get("revision") == policy.get("revision")
                         and set(data["tools"]) <= allowed):
@@ -123,7 +130,7 @@ def connect(store: Board, role: str, url: str, token: str, tools: list[str]) -> 
         raise ValueError("需要專用的 Cortex MCP 授權碼。")
     available = asyncio.run(_exchange(url, token))
     if policy is not None:
-        allowed = _COMPANY if os.getuid() == ENTERPRISE else _PERSONAL
+        allowed = _tools_for_owner()
         if not available or not set(available) <= allowed:
             raise ValueError("請使用符合此工作區身分的 Cortex 授權碼。")
         if not tools:
