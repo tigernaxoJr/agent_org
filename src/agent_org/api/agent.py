@@ -296,7 +296,8 @@ def openapi(origin: str) -> dict[str, Any]:
             "version": "1",
             "description": (
                 "Give work to a team of AI roles and follow it to a merged result. Create cards "
-                "directly when you know the work, or ask the orchestrator to plan it. Read a card "
+                "directly when you know the work, or ask the orchestrator to plan it. Read GET /messages "
+                "first to learn what was said and decided before you came. Read a card "
                 "with ?wait=60 instead of polling quickly. Times are Unix seconds. A person "
                 "issues the token on the settings page; every write is logged under its name. "
                 "Role approval, sign-in and runtime management are only available to a person."
