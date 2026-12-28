@@ -116,3 +116,7 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 獨立審查的 JSON 回應使用 `results` 陣列，每條包含從 1 起算的 `criterion`、判定 `status` 和理由 `reason`。
 
 `runner/config.yaml` 的 `verification.review` 預設為 `off`。`org review on|off` 將覆寫值保存在 runtime，`org status` 和網頁 UI 顯示生效設定。關閉時，自動檢查通過即可進入合併流程或直接完成。卡片完成時標記 `review_skipped: true`。重新開啟只影響尚未完成的卡片。
+
+執行前準備失敗或缺少附件時，任務直接封鎖，請排除原因或重新附加檔案後再開始。未完成任務、未結束排程及等候中的對話使用的附件不會因期限而清除。
+
+專案檢查的時間上限由 `runner/config.yaml` 的 `limits.check_timeout_seconds` 設定，預設 600 秒；逾時會封鎖任務，請調整指令或上限後重新開始。

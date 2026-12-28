@@ -40,7 +40,7 @@
 - **比對方式**：查詢依空白與標點拆成詞，任一詞符合就算找到；整句也當成一個詞，所以整句相同的通常排在前面。中文連續文字超過三個字時再切成重疊的三字片段；兩個字的詞改用子字串比對，排在三字以上的結果之後。其餘依 bm25 排序，最多回傳 `k` 筆。
 - 量測後再加 **sqlite-vec** 與本機 embedding（必須支援中文）做混合檢索；資料量很大時改用 LanceDB。
 - 文件單位：`card`（標題、目標、驗收標準、結果、打回原因）、`lesson`、`handoff`（交接摘要）、`decision`。每份帶 `source`，取完整內容時讀回原始檔案。
-- 更新：由 Runner 的無 LLM 腳本在卡片轉 `done` / `blocked`、產出 `lesson`、寫入交接摘要時增量更新；`org index rebuild` 全量重建並遞增 `index_version`。
+- 更新：由 Runner 的無 LLM 腳本在卡片轉 `done` / `blocked`、產出 `lesson`、寫入交接摘要時增量更新；Runner 維護時補上人工完成及預算封鎖的任務；`org index rebuild` 全量重建並遞增 `index_version`。
 
 ## 工具（以 MCP 提供）
 

@@ -157,3 +157,13 @@ def test_search_finds_separate_words_and_parts_of_chinese_sentences(board, card,
     assert ids("payment retry session", k=1) == ["T-0202"]
     assert ids("完全無關") == ids("kubernetes helm") == []
     assert ids("很長的查詢" * 2000) == []
+
+
+def test_maintenance_indexes_person_resolved_card(board, card, tmp_path):
+    index = KnowledgeIndex(tmp_path)
+    request = board.create_card({**card, "id": "request-1", "kind": "human_action"})
+    board.block(request["id"], reason="請處理")
+    index.update_finished(board)
+    board.resolve_card(request["id"], by="person", note="已修好")
+    index.update_finished(board)
+    assert index.search(card["title"], Filters(outcome="done"), kind="card")[1]

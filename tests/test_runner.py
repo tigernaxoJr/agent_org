@@ -311,6 +311,8 @@ def test_setup_failure_prevents_agent_launch(org_repo, card):
     directory = Path(run["artifact_path"])
     assert "installation failed" in (directory / "setup.log").read_text()
     assert "exit 7" in (directory / "stderr.log").read_text()
+    blocked = runner.store.get(card["id"])
+    assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
 
 
 def _merge_runner(org_repo, adapter, *, keep=False, keep_worktree=False):
@@ -2845,3 +2847,28 @@ def test_command_that_outlives_the_runner_keeps_the_card_lock(tmp_path):
 
         runner.stdin.close()
         _wait_for(released)
+
+
+def test_project_check_timeout_blocks_without_rejection(org_repo, card):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    runner.limits = replace(runner.limits, check_timeout_seconds=1)
+    project = runner.projects[card["project"]]
+    command = _python_command("import time; time.sleep(3)")
+    runner.projects[project.id] = replace(project, test=command, lint="")
+    runner.store.create_card(card)
+    runner.run_once()
+    blocked = runner.store.get(card["id"])
+    assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
+    reason = runner.store.history(card["id"])[-1]["reason"]
+    assert command in reason and "1 秒" in reason and "limits.check_timeout_seconds" in reason
+
+
+def test_missing_project_folder_blocks_before_executor(org_repo, card):
+    runner = _runner(org_repo, CommitAdapter(passing=True))
+    project = runner.projects[card["project"]]
+    runner.projects[project.id] = replace(project, repo=project.repo / "missing")
+    runner.store.create_card(card)
+    runner.run_once()
+    blocked = runner.store.get(card["id"])
+    assert blocked["state"] == "blocked" and blocked["retry_count"] == 0
+    assert "執行前準備失敗" in runner.store.history(card["id"])[-1]["reason"]

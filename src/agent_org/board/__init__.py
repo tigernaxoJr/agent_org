@@ -258,6 +258,7 @@ class Board:
         with self._write() as db:
             project = self._card_author(db, run_id, card_id)
             created = self._create_card(db, card, project)
+            self._check_scope(created)
             self._link_origin(db, created["id"], run_id, card_id)
             return created
 
@@ -282,6 +283,7 @@ class Board:
                 taken = {row["id"] for row in results if "id" in row}
                 try:
                     self._check_new_card(fields, project)
+                    self._check_scope(fields)
                     if needs := fields.get("depends_on"):
                         needs = [names.get(name) or name for name in needs]
                         fields["depends_on"] = needs
@@ -351,6 +353,19 @@ class Board:
                              WHERE run_id = ? AND status = 'running')""",
             (run_id, card_id, run_id),
         )
+
+    @staticmethod
+    def _check_scope(card: Card) -> None:
+        """Refuse a pattern that no file can match, before a run is spent on it.
+
+        Only for what somebody enters now: a schedule from before this check has to go on.
+        """
+        for path in card["scope"]["paths"]:
+            if path.startswith(("/", "\\", "!")) or ".." in re.split(r"[\\/]", path) or re.search("[{},]", path):
+                raise ValueError(
+                    f"scope.paths 的「{path}」不會符合任何檔案。請逐項填寫專案內的相對路徑，"
+                    "例如 src/**，不要用開頭的 /、!、..、大括號或逗號。"
+                )
 
     @staticmethod
     def _check_new_card(card: Card, project: str | None = None) -> None:
@@ -1672,6 +1687,10 @@ class Board:
                 (card_id,),
             )
             return [self._run(row) for row in rows]
+
+    def ended_cards(self) -> builtins.list[tuple[str, str]]:
+        with self._connect() as db:
+            return [tuple(row) for row in db.execute("SELECT id, state FROM cards WHERE state IN ('done', 'blocked')")]
 
     def latest_errors(self, provider: str, profile: str, limit: int) -> builtins.list[str | None]:
         """How the last finished runs of an account ended, the newest first."""

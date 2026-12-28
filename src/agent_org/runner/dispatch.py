@@ -88,7 +88,6 @@ from agent_org.runner.verification import (
     verify_scope,
 )
 from agent_org.runner.worktree import (
-    IncompleteCheckout,
     Worktree,
     card_lock,
     git,
@@ -102,7 +101,6 @@ LOG = logging.getLogger(__name__)
 POLL_SECONDS = 1
 SWEEP_SECONDS = 60
 CLEANUP_SECONDS = 6 * 3600
-CHECK_TIMEOUT = 600
 _BUDGET_HOLDS = frozenset({"card_token_budget", "daily_token_budget"})
 # A running card renews its leases, so they only need to outlast a stalled Runner.
 LEASE_SECONDS = 600
@@ -119,6 +117,10 @@ ISOLATION = frozenset({Capability.WORKSPACE_WRITE_SANDBOX, Capability.MCP_STDIO}
 
 
 _EXPECTED = (OSError, ValueError, TypeError, YAMLError, sqlite3.Error, subprocess.SubprocessError)
+
+
+class CheckTimeout(RuntimeError):
+    """A check did not end in time, which says nothing about the work."""
 
 
 class _Interrupted(Exception):
@@ -501,6 +503,7 @@ class Runner:
             "Could not check token budgets", lambda: self.store.refresh_budget_holds(self.limits)
         )
         self._attempt("Could not look for finished worktrees", self._sweep)
+        self._attempt("Could not index finished cards", lambda: self.index.update_finished(self.store))
         now = monotonic()
         if now >= self._cleanup_at:
             self._cleanup_at = now + CLEANUP_SECONDS
@@ -751,6 +754,12 @@ class Runner:
         except InvalidTransition as error:
             LOG.info("Card %s changed while processing: %s", card_id, error)
             self._attempt(f"Could not clean up {card_id}", partial(self._finish, card_id))
+        except CheckTimeout as error:
+            card = self.store.get(card_id)
+            if card and card["state"] == "in_review":
+                self.store.block_review(card_id, card["run_id"], reason=str(error))
+                self._index_card(card_id)
+                return True
         except Exception as error:
             LOG.exception("Could not dispatch card %s", card_id)
             self._attempt(
@@ -914,6 +923,14 @@ class Runner:
                 LOG.exception("Could not finish run %s of card %s", run_id, card_id)
                 self._fail_run(card, worktree, role, route, error)
                 return True
+            if isinstance(error, subprocess.TimeoutExpired):
+                self.store.release_dispatch(card_id, run_id, reason="dispatch_interrupted")
+                return False
+            if not isinstance(error, (_Interrupted, InvalidTransition)):
+                LOG.exception("Could not prepare run %s of card %s", run_id, card_id)
+                self.store.block(card_id, reason=f"執行前準備失敗：{_run_error(error)}。請排除原因後重新開始任務。")
+                self._index_card(card_id)
+                return True
             try:
                 self.store.release_dispatch(
                     card_id, run_id, reason="dispatch_interrupted"
@@ -1011,7 +1028,8 @@ class Runner:
             failure = self._setup(worktree, directory)
             # A conflict in a manifest can break setup, and the executor has to resolve it.
             if failure and not worktree.conflicts():
-                raise RuntimeError(failure)
+                obstacle = f"專案準備失敗：{failure}。請修正專案設定後重新開始任務。"
+                raise RuntimeError(obstacle)
             self.store.prepare_run(card_id, run_id, baseline)
             use_mcp = Capability.MCP_STDIO in route.capabilities
             if not use_mcp:
@@ -1175,8 +1193,10 @@ class Runner:
             RuntimeError,
             subprocess.SubprocessError,
         ) as error:
-            if isinstance(error, IncompleteCheckout):
-                obstacle = str(error)
+            if isinstance(error, subprocess.TimeoutExpired) and run_id not in self._started:
+                raise
+            if run_id not in self._started:
+                obstacle = obstacle or f"執行前準備失敗：{_run_error(error)}。請排除原因後重新開始任務。"
             result = RunResult(
                 exit_code=1, stderr=_run_error(error), error=RunError.OTHER
             )
@@ -1246,7 +1266,7 @@ class Runner:
             # Ends the whole process tree, so a server that a test left behind cannot
             # keep the output open or the worktree in use.
             result = _process.capture(
-                command, worktree.path, _process.child_env(), CHECK_TIMEOUT,
+                command, worktree.path, _process.child_env(), self.limits.check_timeout_seconds,
                 cancelled=self._interrupted.is_set,
             )
         except OSError as error:
@@ -1257,6 +1277,14 @@ class Runner:
             raise _Interrupted
         output = f"{result.stdout}\n{result.stderr}"
         _write_log(directory / f"{name}.log", output)
+        timeout = self.limits.check_timeout_seconds
+        if result.returncode == _process.TIMED_OUT and result.stderr.endswith(
+            f"\nCommand timed out after {timeout:g} seconds.\n"
+        ):
+            raise CheckTimeout(
+                f"檢查指令 {command} 超過 {timeout} 秒。請調整指令或 runner/config.yaml 的 "
+                "limits.check_timeout_seconds，然後重新開始任務。"
+            )
         if result.returncode:
             return f"{name} failed (exit {result.returncode}): {_summary(output)}"
         return None

@@ -282,6 +282,16 @@ class KnowledgeIndex:
     def update_card(self, board: Board, card_id: str) -> None:
         self._update(board, card_id)
 
+    def update_finished(self, board: Board) -> None:
+        """Add the cards that ended without the Runner, for example because a person closed them."""
+        with self._connect() as db:
+            indexed = {row["card_id"]: row["outcome"] for row in db.execute(
+                "SELECT card_id, outcome FROM documents WHERE kind = 'card'"
+            )}
+        for card_id, state in board.ended_cards():
+            if indexed.get(card_id) != state:
+                self.update_card(board, card_id)
+
     def rebuild(self, board: Board) -> int:
         return self._update(board)
 

@@ -1170,8 +1170,13 @@ def test_a_later_question_still_finds_the_file_and_the_projects(org):
         for text, ids in (("read it", [first]), ("and page 2?", []), ("the new one", [second])):
             turn = client.post("/chat", {"text": text, "attachment_ids": ids})[1]["turn"]
             assert client.events(turn)[-1] == ("done", {"status": "ok"})
+        # A file that was cleaned up meanwhile does not end the conversation.
+        attachments.attachment_file(org.store, first)[1].unlink()
+        turn = client.post("/chat", {"text": "still there?"})[1]["turn"]
+        assert client.events(turn)[-1] == ("done", {"status": "ok"})
     assert seen == [
         {"contract.txt": "v1"}, {"contract.txt": "v1"}, {"contract.txt": "v1", f"{second[:10]}-contract.txt": "v2"},
+        {"contract.txt": "v2"},
     ]
     assert "Files from earlier messages are still in .org-inputs/contract.txt" in agent.seen[1].prompt
     assert "Attached input files" not in agent.seen[1].prompt

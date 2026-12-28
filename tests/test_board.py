@@ -576,3 +576,9 @@ def test_card_summaries_put_what_needs_attention_first(board, card):
     assert total == 5 and cards[-1]["reason"] == "waiting_capacity"
     assert [row["id"] for row in board.card_summaries(state="done")[1]] == [rows[0]]
     assert len(json.dumps(board.card_summaries())) < 3000
+
+
+def test_new_card_rejects_unmatchable_scope(board, card):
+    for path in ("src/**/*.{ts,tsx}", "/src", "../src", "src/a,src/b", "!src/a"):
+        with pytest.raises(ValueError, match="scope.paths"):
+            board.create_card({**card, "id": "invalid-scope", "scope": {"paths": [path]}})

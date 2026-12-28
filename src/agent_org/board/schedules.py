@@ -80,6 +80,7 @@ class ScheduleStore:
     ) -> dict[str, Any]:
         project = template["card"]["project"]
         self.board._check_new_card(template["card"])
+        self.board._check_scope(template["card"])
         body = json.dumps(template, ensure_ascii=False, sort_keys=True)
         with self.board._write() as db:
             if run_id is not None and not db.execute(
@@ -121,6 +122,7 @@ class ScheduleStore:
                 db.execute("DELETE FROM tool_runs WHERE schedule_id = ? AND status = 'pending'", (id,))
             elif action == "edit" and template is not None:
                 self.board._check_new_card(template["card"], project)
+                self.board._check_scope(template["card"])
                 when = self._next(template, timestamp)
                 next_at = when if status == "active" else None
                 body = json.dumps(template, ensure_ascii=False, sort_keys=True)
@@ -176,6 +178,10 @@ class ScheduleStore:
                 """SELECT 1 FROM schedule_occurrences o JOIN cards c ON c.id = o.card_id
                    WHERE o.schedule_id = ? AND c.state NOT IN ('done', 'cancelled') LIMIT 1""", (schedule_id,),
             ).fetchone()
+            if outstanding is None:
+                outstanding = db.execute(
+                    "SELECT 1 FROM tool_runs WHERE schedule_id = ? AND status = 'pending' LIMIT 1", (schedule_id,),
+                ).fetchone()
             if outstanding is None and (tool := template.get("tool")):
                 # Running code takes too long for this transaction. finish_tool goes on.
                 db.execute(

@@ -158,6 +158,7 @@ class Limits:
     tokens_per_day: int
     max_concurrency: int
     max_retries: int = 3
+    check_timeout_seconds: int = 600
 
 
 @dataclass(frozen=True)
@@ -199,6 +200,7 @@ _DEFAULT_CONFIG: dict[str, object] = {
         "tokens_per_day": 1_000_000,
         "max_retries": 3,
         "max_concurrency": 2,
+        "check_timeout_seconds": 600,
     },
 }
 
@@ -264,6 +266,7 @@ def load_config(path: Path = Path("runner/config.yaml")) -> RunnerConfig:
             tokens_per_day=_integer(fields, "tokens_per_day"),
             max_concurrency=_integer(fields, "max_concurrency"),
             max_retries=_integer(fields, "max_retries", minimum=0, default=3),
+            check_timeout_seconds=_integer(fields, "check_timeout_seconds", default=600),
         ),
         quota_low_at=float(low),
         review_enabled=review is True or review == "on",

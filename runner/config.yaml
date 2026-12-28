@@ -11,3 +11,4 @@ limits:
   tokens_per_day: 1000000
   max_retries: 3
   max_concurrency: 2
+  check_timeout_seconds: 600

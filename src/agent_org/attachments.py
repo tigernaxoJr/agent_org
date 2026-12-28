@@ -244,14 +244,18 @@ def stage_inputs(store: Board, attachment_ids: list[str], worktree: Path) -> lis
     """Copy referenced attachments into <worktree>/.org-inputs/ for the agent to read."""
     if not attachment_ids:
         return []
+    sources = []
+    for attachment_id in dict.fromkeys(attachment_ids):
+        found = attachment_file(store, attachment_id)
+        if found is None:
+            meta = get_attachment(store, attachment_id)
+            raise FileNotFoundError(f"找不到附件「{meta['name'] if meta else attachment_id}」。請重新附加檔案後再試。")
+        sources.append(found)
     dest_dir = worktree.resolve() / INPUTS_DIRECTORY
     dest_dir.mkdir(parents=True, exist_ok=True)
     staged: list[dict[str, Any]] = []
     used_names: set[str] = set()
-    for attachment_id in dict.fromkeys(attachment_ids):
-        found = attachment_file(store, attachment_id)
-        if found is None:
-            continue
+    for found in sources:
         meta, source = found
         filename = meta["name"]
         if filename.casefold() in used_names:
@@ -320,6 +324,7 @@ def cleanup_expired(
     root = _attachments_root(store)
 
     with closing(_connect(store)) as db:
+        db.execute("BEGIN IMMEDIATE")
         rows = db.execute(
             """
             SELECT id, size FROM attachments
@@ -327,6 +332,14 @@ def cleanup_expired(
                 (referenced_at IS NULL AND created_at < ?)
                 OR created_at < ?
             )
+            AND NOT EXISTS (SELECT 1 FROM cards c, json_each(c.body, '$.attachments') a
+                            WHERE c.state NOT IN ('done', 'cancelled') AND a.value = attachments.id)
+            AND NOT EXISTS (SELECT 1 FROM schedules s, json_each(s.body, '$.card.attachments') a
+                            WHERE s.status != 'ended' AND a.value = attachments.id)
+            AND NOT EXISTS (SELECT 1 FROM chat_queue q, json_each(q.attachments) a
+                            WHERE a.value = attachments.id)
+            AND NOT EXISTS (SELECT 1 FROM chat_messages m, json_each(m.attachments) a
+                            WHERE m.status = 'running' AND a.value = attachments.id)
             """,
             (orphan_cutoff, retention_cutoff),
         ).fetchall()
@@ -342,6 +355,7 @@ def cleanup_expired(
             "SELECT run_id FROM runs WHERE recorded_at IS NOT NULL AND recorded_at < ?",
             (retention_cutoff,),
         ).fetchall()
+        db.execute("COMMIT")
 
     runs_root = (store.path.parent / "runs").resolve()
     for row in old_runs:

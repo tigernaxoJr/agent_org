@@ -345,3 +345,22 @@ def test_e2e_audit_regressions(tmp_path, card):
     })
     v1_view = AgentApi(store, tmp_path, actions=None, chat=None)._card(Call("agent:bot", {"id": "T-V1"}, {}, {}))
     assert v1_view["attachments"] == [saved_meta["id"]]
+
+
+def test_cleanup_keeps_live_references_and_missing_input_fails(tmp_path, card):
+    import pytest
+
+    store = Board(tmp_path / "board.db")
+    files = [attachments.save_upload(store, f"{i}.txt", b"content") for i in range(4)]
+    store.create_card({**card, "attachments": [files[0]["id"]]})
+    store.queue_chat("lane", "hello", attachments=[files[1]["id"]])
+    from test_schedules import stamp, template
+
+    spec = template({**card, "attachments": [files[2]["id"]]}, weekdays=[1])
+    store.schedules.create(spec, now=stamp("2026-12-28T18:00:00+08:00"))
+    attachments.cleanup_expired(store, now=time.time() + 40 * 86400)
+    assert all(attachments.get_attachment(store, f["id"]) for f in files[:3])
+    assert attachments.get_attachment(store, files[3]["id"]) is None
+    attachments.attachment_file(store, files[0]["id"])[1].unlink()
+    with pytest.raises(FileNotFoundError, match="0.txt"):
+        attachments.stage_inputs(store, [files[0]["id"]], tmp_path)

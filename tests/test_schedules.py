@@ -112,3 +112,15 @@ def test_expired_weekly_schedule_does_not_run_after_end_date(tmp_path, card):
     board.schedules.release_due(stamp("2026-12-29T09:00:00+08:00"), [card["project"]], [card["role_id"]])
     assert not board.list()
     assert board.schedules.get(card["project"], schedule["id"])["status"] == "ended"
+
+
+def test_tool_occurrence_waits_for_previous_tool(tmp_path, card):
+    board = Board(tmp_path / "board.db")
+    start = stamp("2026-12-28T18:00:00+08:00")
+    due = stamp("2026-12-28T19:00:00+08:00")
+    spec = template(card, weekdays=[1])
+    spec["tool"] = {"id": "test-tool"}
+    board.schedules.create(spec, now=start)
+    board.schedules.release_due(due, [card["project"]], [card["role_id"]])
+    board.schedules.release_due(due + 7 * 86400, [card["project"]], [card["role_id"]])
+    assert len(board.schedules.pending_tools()) == 1

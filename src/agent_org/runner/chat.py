@@ -449,6 +449,8 @@ class Chat:
             attachment_ids = list((turn_row or {}).get("attachments") or [])
             # A question about a file from an earlier message has to find it in the same place.
             earlier_ids = [item for row in rows if row["turn"] < turn for item in row["attachments"]]
+            # An old file may be gone by now. Only a file of this message is worth failing for.
+            earlier_ids = [item for item in earlier_ids if att.attachment_file(self.store, item)]
             staged = att.stage_inputs(self.store, [*earlier_ids, *attachment_ids], workdir)
             staged_inputs = [item for item in staged if item["id"] in attachment_ids]
             skills = load_skills(self.root, role)
