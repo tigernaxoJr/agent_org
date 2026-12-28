@@ -76,6 +76,7 @@ _PHASE_TOKEN_COLUMNS = ("explore_tokens", "modify_tokens")
 _USAGE_JSON_COLUMNS = ("exploration_usage", "modification_usage", *_PHASE_TOKEN_COLUMNS)
 _TOKENS = """COALESCE(cached_input_tokens, 0) + COALESCE(uncached_input_tokens, 0)
              + COALESCE(output_tokens, 0)"""
+MAX_TURN = 2**63 - 1  # What SQLite can hold.
 _UNFINISHED = "('queued', 'claimed', 'in_review', 'blocked')"
 # The cards that a queued row of ``cards`` still waits for. A cancelled one holds nothing back.
 _WAITING_FOR = f"""FROM json_each(cards.body, '$.depends_on') AS need
@@ -1540,9 +1541,9 @@ class Board:
                 db.execute("DELETE FROM chat_handoffs WHERE lane = ?", (lane,))
 
     def chat_rows(
-        self, lane: str, after: int = 0, limit: int | None = None
+        self, lane: str, after: int = 0, limit: int | None = None, before: int = MAX_TURN,
     ) -> builtins.list[dict[str, Any]]:
-        """Messages after a turn, oldest first, each with the cards that its run opened.
+        """Messages between two turns, oldest first, each with the cards that its run opened.
 
         limit keeps the most recent rounds, where a round is one message and its reply.
         """
@@ -1550,9 +1551,9 @@ class Board:
             db.execute("BEGIN")
             if limit is not None:
                 oldest = db.execute(
-                    """SELECT turn FROM chat_messages WHERE lane = ? AND turn > ? AND role = 'user'
+                    """SELECT turn FROM chat_messages WHERE lane = ? AND turn > ? AND turn < ? AND role = 'user'
                        ORDER BY turn DESC LIMIT 1 OFFSET ?""",
-                    (lane, after, limit - 1),
+                    (lane, after, before, limit - 1),
                 ).fetchone()
                 if oldest is not None:
                     after = oldest["turn"] - 1
@@ -1576,8 +1577,9 @@ class Board:
                     """SELECT m.*, r.provider, r.profile, r.model, r.effort, q.request_id
                        FROM chat_messages AS m JOIN interactive_runs AS r
                        ON m.run_id = r.run_id
-                       LEFT JOIN request_revisions AS q ON q.run_id = m.run_id WHERE m.lane = ? AND m.turn > ? ORDER BY m.turn""",
-                    (lane, after),
+                       LEFT JOIN request_revisions AS q ON q.run_id = m.run_id
+                       WHERE m.lane = ? AND m.turn > ? AND m.turn < ? ORDER BY m.turn""",
+                    (lane, after, before),
                 )
             ]
 

@@ -33,7 +33,10 @@
 - 上傳檔案時，請求內容就是檔案本身，檔名以百分號編碼放在 `X-Filename`，例如 `curl --data-binary @report.csv -H 'X-Filename: report.csv'`。表單（multipart）回 415。回傳的 `id` 填進開卡或訊息的 `attachments`。
 - 任務交付的檔案列在 `result.artifacts`，用 `/runs/{result.run_id}/artifacts/{路徑}` 下載。
 - 卡片只能交給 `/status` 列出的職位。執行長只安排工作，要交辦給執行長請用 `/messages`。
-- 清單有上限。`/messages` 以 `earlier`、`/attachments` 以 `truncated` 表示還有沒列出的內容。一輪對話失敗時，原因在 `error`。
+- 對話只有一條，由使用者與所有外部工具共用。`author` 是送出訊息的權杖名稱，使用者與執行長為 `null`；`reply_to` 是這則回覆所回答的輪次。
+- `/messages` 回傳原文，不做摘要。預設是最近 50 輪；還有更早的內容時，`earlier` 是讀取前一段的路徑，沒有則為 `null`。也可以用 `after`、`before`、`limit` 指定範圍。
+- 每則訊息的 `request` 是所屬工作的 ID。`POST /messages` 附上它就是接續那件工作，執行長會拿到原始需求、任務與成果。沒有附上時，執行長仍能查到先前完整的對話（見 [session.md](session.md#執行長記得多少)）。
+- `/attachments` 以 `truncated` 表示還有沒列出的檔案。一輪對話失敗時，原因在 `error`。
 - 讀取單張卡片或單輪對話時，`wait`（最多 60 秒）會等到有結果或時間到才回應，不必密集輪詢。
 - 開卡可以自帶 `id`，重送同一個 `id` 會回 409 而不會重複開卡。
 - 與網頁共用同一套檢查與寫入邏輯，操作紀錄的 `who` 是 `agent:<權杖名稱>`。

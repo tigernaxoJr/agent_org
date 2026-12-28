@@ -7,8 +7,9 @@ from urllib.parse import quote
 
 import pytest
 import yaml
-from test_ui_actions import org, running  # noqa: F401 - org is a fixture
+from test_ui_actions import ChatAgent, chatting, org, running  # noqa: F401 - org is a fixture
 
+from agent_org.adapters.base import RunResult
 from agent_org.api import agent
 from agent_org.board import RunLog
 from agent_org.cli import main
@@ -171,6 +172,15 @@ def test_pausing_dispatch_is_shared_with_the_page(api):
     assert whos == ["human-ui", "agent:claude-code"]
 
 
+def test_the_orchestrator_is_told_which_tool_sent_a_message(org):  # noqa: F811
+    agent = ChatAgent(lambda request: RunResult(0, message="ok", session_id="s1"))
+    with chatting(org, agent) as client:
+        call = Agent(client.conn.port, client.post("/tokens", {"name": "claude-code"})[1]["token"])
+        sent = call("POST", "/messages", {"text": "plan it"})[1]
+        assert call("GET", f"/messages/{sent['turn']}?wait=10")[1]["status"] == "ok"
+    assert "## User message\n\nSent by the outside tool `claude-code`" in agent.seen[0].prompt
+
+
 def test_message_is_marked_with_its_sender(api, monkeypatch):
     _, client, call = api
 
@@ -189,6 +199,16 @@ def test_message_is_marked_with_its_sender(api, monkeypatch):
     call("GET", f"/messages/{sent['turn']}?wait=10")
     recent = call("GET", "/messages?limit=1")[1]
     assert recent["earlier"] and [row["text"] for row in recent["messages"]] == ["again", "heard again"]
+    before = call("GET", recent["earlier"].removeprefix("/api/v1"))[1]
+    assert [row["text"] for row in before["messages"]] == ["plan it", "heard plan it"] and before["earlier"] is None
+    # Every message names its work, also in a page that starts with a reply, so an agent can go on with it.
+    assert {row["request"] for row in before["messages"]} == {turn["request"]} == {f"c{turn['turn']}"}
+    assert before["messages"][1]["reply_to"] == turn["turn"]
+    assert call("GET", f"/messages?after={turn['turn']}&before={sent['turn']}")[1]["messages"][0]["request"] == turn["request"]
+    follow = call("POST", "/messages", {"text": "more of it", "request": turn["request"]})[1]
+    assert call("GET", f"/messages/{follow['turn']}?wait=10")[1]["request"] == follow["request"] == turn["request"]
+    assert call("GET", "/messages?limit=1")[1]["messages"][0]["request"] == turn["request"]
+    assert call("POST", "/messages", {"text": "x", "request": "c999"})[0] == 404
     assert not call("GET", "/messages")[1]["earlier"]
     assert call("GET", "/messages/999")[0] == call("GET", "/messages/x")[0] == 404
     assert call("POST", "/messages", {"text": ""})[0] == 400

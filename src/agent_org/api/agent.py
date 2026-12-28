@@ -13,14 +13,14 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlencode
 
 from agent_org import api, attachments
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions
 from agent_org.api.http import _blocked_reason, _public_text, _rejection_reason
 from agent_org.api.tokens import token_hash
-from agent_org.board import Board, State
+from agent_org.board import MAX_TURN, Board, State
 from agent_org.runner.chat import Chat
 
 PREFIX = "/api/v1"
@@ -140,18 +140,25 @@ ROUTES = (
     ),
     Route(
         "GET", "/messages", "The conversation with the orchestrator", "messages",
-        "The most recent turns, oldest first. `earlier` says that `limit` left some out.",
+        "The conversation that the person, all agents and the orchestrator share. Returns the most recent "
+        "turns, oldest first and word for word; nothing is summarised. `earlier` is the path that reads "
+        "what came before them, or null. `author` is the token's name, or null for the person and the "
+        "orchestrator. `request` names the work that a message belongs to.",
         query={
             "after": {"type": "integer", "minimum": 0, "default": 0, "description": "Only turns after this one."},
+            "before": {"type": "integer", "minimum": 1, "description": "Only turns before this one."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TURNS, "default": 50},
         },
     ),
     Route(
         "POST", "/messages", "Ask the orchestrator in plain language", "send_message",
         "The orchestrator can break a request into cards. The person sees this message in the "
-        "same conversation, under your token's name. One turn runs at a time; 409 means wait.",
+        "same conversation, under your token's name. One turn runs at a time; 409 means wait. "
+        "To follow up on earlier work, send its `request`. The orchestrator then gets the original "
+        "request, its cards and their results. It can look up everything else that was said before.",
         body={
             "text": {**_TEXT, "maxLength": 12000},
+            "request": {**_TEXT, "description": "Follow up on this work: the `request` of an earlier message."},
             "provider": {"enum": ["codex", "claude", "agy"], "description": "Chosen automatically when omitted."},
             "attachments": _ATTACHMENTS,
             "attachment_ids": {**_TEXTS, "deprecated": True, "description": "The former name of `attachments`."},
@@ -462,17 +469,23 @@ class AgentApi:
         return self.actions.handle(f"/cards/{call.path['id']}/unblock", call.body, who=call.who)
 
     def _messages(self, call: Call) -> object:
-        history = self.chat.history(
-            self._number(call, "after", 0, 0, 2**63 - 1), self._number(call, "limit", 50, 1, MAX_TURNS),
-        )
-        return {
-            "busy": history["busy"], "earlier": history["earlier"],
-            "messages": [
-                {**row, "text": _public_text(row["text"]), "cards": self._chat_cards(row["cards"]),
-                 **({"error": _public_text(row["error"])} if row.get("error") else {})}
-                for row in history["messages"]
-            ],
-        }
+        after, limit = self._number(call, "after", 0, 0, MAX_TURN), self._number(call, "limit", 50, 1, MAX_TURNS)
+        history = self.chat.history(after, limit, self._number(call, "before", MAX_TURN, 1, MAX_TURN))
+        messages = [
+            {**row, "request": row.get("request") or f"c{row['reply_to'] or row['turn']}",
+             "text": _public_text(row["text"]), "cards": self._chat_cards(row["cards"]),
+             **({"error": _public_text(row["error"])} if row.get("error") else {})}
+            for row in history["messages"]
+        ]
+        earlier = None
+        if history["earlier"]:  # A path rather than a flag, so that an agent can go on without the reference.
+            earlier = f"{PREFIX}/messages?" + urlencode(
+                {"after": after, "before": messages[0]["turn"], "limit": limit}
+            )
+        return {"busy": history["busy"], "earlier": earlier, "messages": messages}
+
+    def _request(self, turn: int) -> str:
+        return self.store.chat_request(turn) or f"c{turn}"
 
     @staticmethod
     def _chat_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -484,7 +497,8 @@ class AgentApi:
             if "attachment_ids" in body:
                 raise ActionError(400, "attachments 與 attachment_ids 是同一個欄位，請只填 attachments。")
             body["attachment_ids"] = body.pop("attachments")
-        return self.actions.handle("/chat", body, who=call.who)
+        sent = self.actions.handle("/chat", body, who=call.who)
+        return sent | {"request": self._request(sent["turn"])}
 
     def _message(self, call: Call) -> dict[str, Any]:
         value = call.path["turn"]
@@ -498,7 +512,7 @@ class AgentApi:
 
         row = self._until(call, read, lambda current: current["status"] != "running")
         return {
-            "turn": turn, "status": row["status"], "reply": _public_text(row["reply"]),
+            "turn": turn, "request": self._request(turn), "status": row["status"], "reply": _public_text(row["reply"]),
             "error": _public_text(row["error"]),
             "cards": self._chat_cards(self.store.chat_cards(row["run_id"])),
         }

@@ -1435,7 +1435,8 @@ def test_chat_history_pages_by_round_without_reading_everything(org, monkeypatch
         assert client.get("/onboarding")[1]["steps"][2]["done"]
         turn = client.post("/chat", {"text": "next"})[1]["turn"]
         assert client.events(turn)[-1] == ("done", {"status": "ok"})
-    assert max(sizes) <= 41
+    # Only the file that holds everything said before needs every message, once a turn.
+    assert sizes.count(80) == 1 and sorted(sizes)[-2] <= 41
 
 
 def test_quiet_chat_stream_sends_pings(org, monkeypatch):
@@ -1876,3 +1877,28 @@ def test_reading_the_chat_starts_what_the_end_of_a_turn_could_not(org, monkeypat
     org.store.queue_chat(chat.lane, "later")
     # Its process is gone or about to end, because the lock is free.
     assert not chat.history()["busy"] and sent == ["later"]
+
+
+def test_a_new_session_can_look_up_everything_said_before(org):
+    files = []
+
+    def answer(request):
+        files.append((request.cwd / "conversation.md").read_text(encoding="utf-8"))
+        return RunResult(0, message="ok", session_id="s1")
+
+    agent = ChatAgent(answer)
+    lane = f"human:{getpass.getuser()}"
+    for number in range(1, 6):
+        turn, run_id = org.store.begin_chat(lane, f"決定{number}：" + "細節" * 900, "claude-code" if number == 1 else None)
+        org.store.finish_chat(lane, turn, run_id, "ok", f"收到{number}", RunLog(exit_code=0), None)
+    with chatting(org, agent) as client:
+        client.post("/chat", {"text": "照第一個決定做"})
+        for _ in range(100):
+            if files and not client.get("/chat")[1]["busy"]:
+                break
+            sleep(0.05)
+    prompt = agent.seen[0].prompt
+    assert "決定5" in prompt and "決定1" not in prompt and "[cut; in full in conversation.md]" in prompt
+    assert "conversation.md` in the working directory" in prompt and "(5 messages" in prompt
+    assert "Sent by the outside tool" not in prompt
+    assert "決定1：" + "細節" * 900 in files[0] and "claude-code" in files[0] and "照第一個決定做" not in files[0]
