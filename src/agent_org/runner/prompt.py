@@ -97,9 +97,10 @@ _FINISHING = """
 Commit your work on the card branch, then call submit_result. Your reply alone is not
 recorded as the result. A sandbox may refuse `git commit`, or not find the programs that run
 the tests. Neither one blocks the card: leave the finished files in the working directory,
-submit the outcome "done", and say in the summary what you could not run. After your turn
-the Runner commits them and runs the project's checks outside the sandbox. Submit "blocked"
-only if the work itself cannot be finished without a person.
+submit the outcome "done", and say in the summary which tests you could not run. After your
+turn the Runner commits them and runs the project's checks outside the sandbox, so do not
+report a refused commit. Submit "blocked" only if the work itself cannot be finished without
+a person.
 """
 
 
