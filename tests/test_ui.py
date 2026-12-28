@@ -1,9 +1,11 @@
 import json
 import re
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
+from shutil import which
 from socket import create_connection
 from threading import Thread
 
@@ -167,13 +169,34 @@ def test_reads_from_another_site_are_refused(org, monkeypatch):
         assert fetch(conn, "/api/v1/openapi.json", **{"Sec-Fetch-Site": "cross-site"})[0] == 200
 
 
-@pytest.mark.parametrize(("text", "public"), [
+PUBLIC_TEXT = [
     (r"see C:\Users\Mary Ann\notes\a.txt now", "see [redacted] now"),
     ("see C:/Users/Mary Ann/notes/a.txt now", "see [redacted] now"),
     (r"open \\server\team share\plan.md please", "open [redacted] please"),
     ("cat /srv/data/a /root/.x and /home/mary/b", "cat [redacted] [redacted] and [redacted]"),
     ("C:/work/app.py and src/x.py", "[redacted] and src/x.py"),
     ("https://example.org/srv/ and a/home/b stay", "https://example.org/srv/ and a/home/b stay"),
-])
-def test_public_text_hides_local_paths(text, public):
+    (r"檔案在C:\work\a.txt，另一份在/home/mary/b.txt。", "檔案在[redacted]，另一份在[redacted]。"),
+    ("加上 /login 與 /api/v1/users，忘記密碼：可以重設", "加上 /login 與 /api/v1/users，忘記密碼：可以重設"),
+    ("資料庫密碼：hunter2 不要外流\n下一行", "資料庫密碼：[redacted]\n下一行"),
+    ("API_KEY=abcd1234 和 access_token: 'xyz98765'", "API_KEY=[redacted]"),
+    ('{"password": "hunter2"}', '{"password": [redacted]'),
+    ("寄給mary@example.org，用 Bearer abc.def", "寄給[redacted]，用 [redacted]"),
+    ("組織名稱：某公司\nsession id: 12", "[redacted]\n[redacted]"),
+]
+
+
+@pytest.mark.parametrize(("text", "public"), PUBLIC_TEXT)
+def test_public_text_hides_secrets_and_local_paths(text, public):
     assert _public_text(text) == public
+
+
+@pytest.mark.skipif(which("node") is None, reason="needs Node.js")
+def test_the_browser_hides_the_same_text():
+    module = (STATIC / "lib/public-text.js").as_uri()
+    texts = json.dumps([text for text, _ in PUBLIC_TEXT])
+    script = f"import {{ publicText }} from {json.dumps(module)}; console.log(JSON.stringify({texts}.map(publicText)))"
+    shown = subprocess.run(
+        ["node", "--input-type=module", "-e", script], capture_output=True, encoding="utf-8", check=True,
+    ).stdout
+    assert json.loads(shown) == [public.replace("[redacted]", "［已遮蔽］") for _, public in PUBLIC_TEXT]

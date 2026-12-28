@@ -22,22 +22,25 @@ _IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}")
 _SECRET = re.compile(
     r"(?i)(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.|eyJ[A-Za-z0-9]{12}|AKIA[A-Z0-9]{16})"
 )
+# lib/public-text.js follows the same rules for streamed text. test_ui.py compares the two.
 _PRIVATE_TEXT = re.compile(
     r"[\w.+-]+@[\w.-]+\.[\w-]+"
     r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
     r"|(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.|eyJ[A-Za-z0-9]{12}|AKIA)[\w.-]+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|\bBearer[ \t]+\S+"
-    r"|\b(?:org(?:anization)?(?:[ _-]name)?|session[ _-]?id|config(?:uration)?[ _-]?(?:dir(?:ectory)?|path)"
-    r"|api[ _-]?key|password|(?:access[ _-]?)?token)\s*[:：=]\s*[^\r\n]+"
-    r"|(?:組織名稱|工作階段識別碼|憑證|密碼|權杖)\s*[:：=]\s*[^\r\n]+"
+    r"|(?:\b(?:org(?:anization)?(?:[ _-]name)?|session[ _-]?id|config(?:uration)?[ _-]?(?:dir(?:ectory)?|path))"
+    r"|組織名稱|工作階段識別碼)\s*[:：=][^\r\n]*"
+    # 「忘記密碼：可以重設」 is a sentence. Only something that could be a secret is hidden.
+    r"|(?P<label>(?:api[ _-]?key|password|token|憑證|密碼|權杖)[\"']?\s*[:：=]\s*)[!-~]{3}[^\r\n]*"
     # A folder name may contain spaces when a separator follows it.
     # Chinese punctuation ends a path, because no space follows it.
     r"|(?:\b[A-Z]:|(?<![\w\\])\\{2}[\w.$-]+)\\+(?:[^\\/:*?\"<>|\r\n]+\\+)*[^\s\"'<>，。；：、）」]*"
     r"|(?:\b[A-Z]:/|(?<![\w/])/(?=(?:home|Users|var|etc|tmp|opt|srv|root|mnt|media|Volumes)/))"
     r"(?:(?:home|Users)/[^\s/\"'<>]+(?: [^\s/\"'<>]+){0,2}/[^\s\"'<>，。；：、）」]*|[^\s\"'<>，。；：、）」]+)"
     r"|\bfile://[^\s\"'<>，。；：、）」]*",
-    re.IGNORECASE,
+    # ASCII: a path or an address may follow a Chinese word without a space.
+    re.IGNORECASE | re.ASCII,
 )
 _LOCAL_LINK = re.compile(
     r"!?\[([^[\]\n]*)\]\((?:file:|[a-z]:[\\/]|\\\\|[/~])[^()\s]*\)",
@@ -116,7 +119,7 @@ def _public_text(value: str | None, limit: int | None = None) -> str | None:
     if value is None:
         return None
     cleaned = _LOCAL_LINK.sub(r"\1", value)
-    return _PRIVATE_TEXT.sub("[redacted]", cleaned)[:limit]
+    return _PRIVATE_TEXT.sub(lambda match: f"{match['label'] or ''}[redacted]", cleaned)[:limit]
 
 
 _SAFE_FAILURE_PREFIXES = (
