@@ -24,7 +24,7 @@
 - **專案任務排程**：看板資料庫保存單次及每週排程。Runner 到點時用同一筆交易寫入本期紀錄、建立卡片及更新下次時間。每一期由排程 ID 與預定 UTC 時間識別。上一張排程卡或上次排程工具尚未完成時，本期略過。服務恢復後至多補一張到期卡，已過結束日期的每週排程會直接結束。排程可先執行工具，需要判斷時才開卡，執行紀錄存在 `tool_runs`（見 [runner.md](runner.md#排程工具)）。[專案任務排程](../../proposal/12-task-schedules/task-schedules.md)
 - **卡片與 session**：卡片不記錄 session id，只可帶 `lane_id`（所屬工作線，由 orchestrator 指定，可省略）。見 [session.md](session.md)。
 - **不計打回的退回**：未登入、額度用完、session 忙碌時，卡片回到 `queued`，`retry_count` 不加一（見 [providers.md](providers.md#錯誤處理)）。沒有可用的 provider 時，卡片標上 `waiting_capacity` 與最早的重置時間。
-- **路徑鎖**：同一專案下 `scope.paths` 可能相交的卡片不會同時執行，等候的卡維持 `queued`，不增加 `retry_count`。未宣告路徑的寫入卡鎖整個 repo。
+- **路徑鎖**：同一專案下 `scope.paths` 可能相交的卡片不會同時執行。鎖保留到檢查與合併結束，等候的卡維持 `queued`，不增加 `retry_count`。未宣告路徑的寫入卡鎖整個 repo。
 - **合併前置條件**：目標 repo 有未提交變更或未切在預設分支時，待合併卡直接轉為 `blocked`，記錄原因且不增加 `retry_count`。
 
 ## 卡片欄位
