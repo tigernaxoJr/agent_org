@@ -1,10 +1,17 @@
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS application
 
-# git is required for worktree isolation and branch merges;
-# nodejs/npm can be added here if you install codex or claude CLI via npm inside the container.
+# git is required for worktree isolation and branch merges.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+
+# codex and claude are npm packages. The page installs them into /home/org, so they need no
+# root and stay when this image is built again.
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && npm --version
 
 RUN useradd --uid 1000 --create-home --shell /bin/bash org \
     && mkdir -p /app /data /workspace \
@@ -23,7 +30,8 @@ USER org
 
 RUN uv sync --frozen --no-dev
 
-ENV PATH="/app/.venv/bin:/home/org/.local/bin:${PATH}" \
+ENV PATH="/app/.venv/bin:/home/org/.local/bin:/home/org/.local/npm/bin:${PATH}" \
+    npm_config_prefix="/home/org/.local/npm" \
     ORG_DATA_DIR="/data"
 
 EXPOSE 8766

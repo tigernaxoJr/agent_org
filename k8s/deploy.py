@@ -19,7 +19,7 @@ DEPLOYMENT = "deployment/agent-org"
 APP = Path("/app")
 MANIFEST = ".agent-org-source.json"
 TRANSACTION = ".agent-org-deploy"
-SOURCE_PREFIXES = ("src/agent_org/", "schemas/", "org-skills/", "runner/adapters/")
+SOURCE_PREFIXES = ("src/agent_org/", "schemas/", "org-skills/", "roles/", "runner/adapters/")
 SOURCE_FILES = {"pyproject.toml", "uv.lock", "runner/providers.yaml"}
 SOURCE_SUFFIXES = {
     ".css", ".html", ".js", ".json", ".md", ".py", ".sql", ".svg", ".txt", ".woff2",

@@ -237,7 +237,7 @@ def server(
                 path = unquote(url.path.removeprefix("/api"))
                 if listener and path == "/cortex":
                     try:
-                        cortex.change_link(store, root, body)
+                        cortex.change_link(store, root, body, config_path)
                     except ValueError as error:
                         raise ActionError(400, str(error)) from error
                     value: dict[str, Any] = {"ok": True}
@@ -452,7 +452,7 @@ def server(
                 self._download_attachment(unquote(attachment[1]), inline=inline)
                 return
             if listener and url.path == "/api/cortex":
-                self._json(200, cortex.links(store, root))
+                self._json(200, cortex.links(store, root, config_path))
                 return
             if listener and url.path == "/api/idle":
                 self._json(200, not chat.live and worker_idle(store))

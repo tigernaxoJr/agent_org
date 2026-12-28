@@ -650,23 +650,12 @@ def test_loopback_api_and_public_payloads(tmp_path, card, monkeypatch):
         "tiers: [high, medium, low]\nproviders: {codex: {tiers: {medium: {model: configured-model}}}}\n",
         encoding="utf-8",
     )
-    roles = tmp_path / "roles"
-    roles.mkdir()
-    (roles / "registry.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "roles": [
-                    {
-                        "id": card["role_id"],
-                        "version": "1",
-                        "status": "active",
-                        "title": "後端工程師 person@example.test ghp_secret",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    folder = tmp_path / "roles" / card["role_id"]
+    folder.mkdir(parents=True)
+    (folder / "role.yaml").write_text(yaml.safe_dump({
+        "title": "後端工程師 person@example.test ghp_secret", "version": "1", "status": "active",
+        "capabilities": [], "routing": {"model_tier": "medium", "preferred_cli": "codex"},
+    }), encoding="utf-8")
     store = Board(tmp_path / "board.db")
     runtime = RuntimeState(tmp_path)
     runtime.auth("codex", "default", Path(private), True)

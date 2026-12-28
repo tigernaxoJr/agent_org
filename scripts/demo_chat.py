@@ -1,6 +1,6 @@
-"""Serve synthetic onboarding and conversations on http://127.0.0.1:8766.
+"""Serve synthetic onboarding and conversations on this computer.
 
-Run with uv run python scripts/demo_chat.py --state chat [--dir DEMO_DIR].
+Run with uv run python scripts/demo_chat.py --state chat [--port PORT] [--dir DEMO_DIR].
 Every launch creates a fresh snapshot under DEMO_DIR.
 """
 
@@ -29,8 +29,6 @@ from agent_org.state import RuntimeState
 from agent_org.ui import server
 
 REPO = Path(__file__).resolve().parents[1]
-PORT = 8766
-ORIGIN = f"http://127.0.0.1:{PORT}"
 
 HISTORY = (
     (
@@ -65,7 +63,7 @@ def add_card(store: Board, run_id: str, title: str, project_id: str) -> None:
         "labels": ["demo"],
         "context": {"related_cards": [], "lessons": []},
     }
-    store.create_card(card, interactive_run=run_id)
+    store.create_card(card, run_id=run_id)
 
 
 class DemoAdapter(FakeAdapter):
@@ -165,8 +163,8 @@ def seed(directory: Path, state: str) -> tuple[Path, Board]:
     return root, store
 
 
-def start_busy_turn() -> None:
-    conn = HTTPConnection("127.0.0.1", PORT, timeout=5)
+def start_busy_turn(port: int) -> None:
+    conn = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         conn.request("GET", "/")
         page = conn.getresponse().read().decode()
@@ -174,7 +172,7 @@ def start_busy_turn() -> None:
         if token is None:
             raise RuntimeError("無法取得示範頁面的操作權杖。")
         conn.request("POST", "/api/chat", json.dumps({"text": "請彙整付款與退款的驗收情境。"}), {
-            "Origin": ORIGIN, "Content-Type": "application/json", "X-Org-Token": token[1],
+            "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json", "X-Org-Token": token[1],
         })
         response = conn.getresponse()
         response.read()
@@ -187,6 +185,7 @@ def start_busy_turn() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", choices=("empty", "onboarding", "ready", "chat", "busy"), default="chat")
+    parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--dir", type=Path, default=REPO.parent / "agent_org-ui-demo2")
     args = parser.parse_args()
     base = args.dir.resolve()
@@ -202,13 +201,13 @@ def main() -> None:
     lane = Chat(store, root, root / "runner" / "config.yaml", registry).lane
     registry.register("codex", lambda: adapter)
 
-    with server(store, root, PORT, registry=registry, launcher=lambda argv, cwd: False) as http:
+    with server(store, root, args.port, registry=registry, launcher=lambda argv, cwd: False) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
             if args.state == "busy":
-                start_busy_turn()
-            print(f"{ORIGIN}/#/chat   ·   {args.state}\n{directory}", flush=True)
+                start_busy_turn(http.server_port)
+            print(f"http://127.0.0.1:{http.server_port}/#/chat   ·   {args.state}\n{directory}", flush=True)
             thread.join()
         except KeyboardInterrupt:
             store.stop_chat(lane)

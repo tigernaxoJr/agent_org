@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from io import StringIO
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
+from threading import enumerate as threads
 from time import sleep, time
 from typing import ClassVar
 
@@ -28,7 +30,7 @@ from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api import actions as actions_module
 from agent_org.api.actions import ActionError
 from agent_org.board import Board, RunLog
-from agent_org.cli import _drain, main
+from agent_org.cli import _drain, _Stop, main
 from agent_org.config import load_config
 from agent_org.runner.chat import Chat
 from agent_org.runner.worktree import git
@@ -69,27 +71,6 @@ session:
 skills: []
 """
 
-REGISTRY = """\
-# 職位總表
-roles:
-  - id: orchestrator
-    title: "Task Orchestrator"
-    version: "1"
-    status: active
-    path: roles/orchestrator
-    capabilities: [planning, delegation, acceptance-criteria]
-    model_tier: medium
-    preferred_cli: codex
-  - id: reviewer
-    title: "Code Reviewer"
-    version: "0.1.0"
-    status: draft   # 新職位
-    path: roles/reviewer
-    capabilities: [review]
-    model_tier: medium
-    preferred_cli: codex
-"""
-
 CONFIG = """\
 # Relative paths are resolved from this file's directory.
 runtime_root: ../../runtime
@@ -123,10 +104,8 @@ def org(tmp_path, card, monkeypatch) -> Org:
         .replace("  - review", "  - planning\n  - delegation\n  - acceptance-criteria"),
         encoding="utf-8",
     )
-    (root / "roles" / "reviewer").mkdir()
-    (root / "roles" / "reviewer" / "role.yaml").write_text(ROLE, encoding="utf-8")
-    (root / "roles" / "registry.yaml").write_text(REGISTRY, encoding="utf-8")
-    (root / "runner").mkdir()
+    (root / "runner" / "roles" / "reviewer").mkdir(parents=True)
+    (root / "runner" / "roles" / "reviewer" / "role.yaml").write_text(ROLE, encoding="utf-8")
     (root / "runner" / "config.yaml").write_text(CONFIG, encoding="utf-8")
     assert validate_files(root, []) == []
     store = Board.from_config(load_config(root / "runner" / "config.yaml"))
@@ -499,13 +478,33 @@ def test_org_start_stops_dispatch_before_closing_ui(org, monkeypatch):
         response.read()
         connection.close()
         addresses.append(address)
-        raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)
+
+    def closing_when_stopped_again(*args):
+        _drain(*args)
+        signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr("agent_org.cli.Runner", Runner)
     monkeypatch.setattr("agent_org.cli.webbrowser.open", open_browser)
+    monkeypatch.setattr("agent_org.cli._drain", closing_when_stopped_again)
     assert main(["start", "--root", str(org.root), "--port", "0"]) == 130
     # Closing with Ctrl+C must not leave dispatch switched off for the next start.
     assert not org.store.is_stopped() and len(addresses) == 1
+    # The second signal must not skip the rest of the stop: a server without its socket spins forever.
+    assert "org-ui" not in {thread.name for thread in threads()}
+
+
+def test_a_third_stop_request_ends_a_stop_that_hangs(monkeypatch):
+    moments, exits, stop = iter([10, 10.1, 20, 30]), [], _Stop()
+    monkeypatch.setattr("agent_org.cli.monotonic", lambda: next(moments))
+    monkeypatch.setattr("agent_org.cli.os._exit", exits.append)
+    with stop.listening():
+        for presses in (1, 1, 2):  # The second signal belongs to the same Ctrl+C.
+            signal.raise_signal(signal.SIGINT)
+            assert stop.presses == presses
+        assert exits == []
+        signal.raise_signal(signal.SIGINT)
+    assert exits == [130]
 
 
 def test_runtime_management_reopens_ui_after_dispatch_drains(org, card, monkeypatch):
@@ -673,22 +672,18 @@ def test_page_works_on_any_published_port_but_under_no_other_name(org):
 
 
 def test_approve_role_moves_draft_to_active(org):
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
-    registry_path = org.root / "roles" / "registry.yaml"
+    role_path = org.root / "runner" / "roles" / "reviewer" / "role.yaml"
+    before = role_path.read_text(encoding="utf-8")
     with running(org) as client:
         status, body, _ = client.post("/roles/reviewer/approve")
         assert (status, body) == (
             200,
             {"ok": True, "role": "reviewer", "status": "active", "continued": False},
         )
-        assert re.search(
-            r"^status: active\s+# 草稿：等人核准$",
-            role_path.read_text(encoding="utf-8"),
-            re.MULTILINE,
+        # Only this line changes; the comment on it said that the draft waits for a person.
+        assert role_path.read_text(encoding="utf-8") == re.sub(
+            r"^status: draft.*$", 'status: "active"', before, flags=re.MULTILINE,
         )
-        registry = registry_path.read_text(encoding="utf-8")
-        assert "status: active   # 新職位" in registry
-        assert registry.startswith("# 職位總表")
         assert validate_files(org.root, []) == []
         _, roles = client.get("/roles")
         assert {row["id"]: row["status"] for row in roles} == {
@@ -708,10 +703,9 @@ def test_approve_role_moves_draft_to_active(org):
 
 
 def test_approve_role_refuses_when_validation_fails(org, tmp_path):
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    role_path = org.root / "runner" / "roles" / "reviewer" / "role.yaml"
     broken = ROLE.replace("preferred_cli: codex", "preferred_cli: agy")
     role_path.write_text(broken, encoding="utf-8")
-    registry_before = (org.root / "roles" / "registry.yaml").read_text(encoding="utf-8")
     with running(org) as client:
         status, body, raw = client.post("/roles/reviewer/approve")
     assert status == 422
@@ -721,17 +715,12 @@ def test_approve_role_refuses_when_validation_fails(org, tmp_path):
     for private in (str(tmp_path), tmp_path.as_posix(), "org-approve-"):
         assert private.encode() not in raw
     assert role_path.read_text(encoding="utf-8") == broken
-    assert (org.root / "roles" / "registry.yaml").read_text(
-        encoding="utf-8"
-    ) == registry_before
     assert audit(org) == []
 
 
 def test_role_routing_updates_in_settings_db_without_editing_yaml(org):
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
-    registry_path = org.root / "roles" / "registry.yaml"
+    role_path = org.root / "runner" / "roles" / "reviewer" / "role.yaml"
     role_before = role_path.read_bytes()
-    registry_before = registry_path.read_bytes()
     (org.root / "runner" / "providers.yaml").write_text(
         "tiers: [low, medium, high]\nproviders:\n"
         "  codex: {tiers: {low: {model: tier-low, effort: low}}}\n"
@@ -748,9 +737,7 @@ def test_role_routing_updates_in_settings_db_without_editing_yaml(org):
         })
         assert status == 200
         assert body["routing"]["model_tier"] == "low"
-        # Tracked YAML files stay untouched.
         assert role_path.read_bytes() == role_before
-        assert registry_path.read_bytes() == registry_before
         roles = {entry["id"]: entry for entry in client.get("/roles")[1]}
         assert (roles["orchestrator"]["preferred_cli"], roles["orchestrator"]["model_tier"]) == ("codex", "medium")
         assert (roles["reviewer"]["preferred_cli"], roles["reviewer"]["model_tier"]) == ("claude", "low")
@@ -781,7 +768,7 @@ def test_role_routing_updates_in_settings_db_without_editing_yaml(org):
 
 
 def test_role_instructions_are_saved_as_a_new_version(org):
-    folder = org.root / "roles" / "reviewer"
+    folder = org.root / "runner" / "roles" / "reviewer"
     (folder / "soul.md").write_text("# Reviewer\nmail person@example.test\n", encoding="utf-8")
     with running(org) as client:
         status, before = client.get("/roles/reviewer")
@@ -805,7 +792,6 @@ def test_role_instructions_are_saved_as_a_new_version(org):
         assert client.get("/roles/missing")[0] == 404
     entry = next(row for row in api.roles(org.root) if row["id"] == "reviewer")
     assert (entry["title"], entry["version"], entry["status"]) == (body["title"], "0.1.1", "active")
-    assert "# 職位總表" in (org.root / "roles" / "registry.yaml").read_text(encoding="utf-8")
     assert validate_files(org.root, []) == []
     audit = (org.store.path.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["action"] for line in audit] == ["edit_role", "approve_role"]
@@ -825,21 +811,21 @@ def test_role_instructions_are_saved_as_a_new_version(org):
     ],
 )
 def test_role_instructions_reject_invalid_updates(org, role, change):
-    files = {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")}
+    files = {path: path.read_bytes() for path in org.root.rglob("role.yaml")}
     with running(org) as client:
         revision = client.get(f"/roles/{role}")[1]["revision"]
         assert client.post(f"/roles/{role}/definition", {"soul": "new", "revision": revision, **change})[0] == 400
         assert client.post("/roles/missing/definition", {"soul": "new", "revision": revision})[0] == 404
-    assert {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")} == files
+    assert {path: path.read_bytes() for path in org.root.rglob("role.yaml")} == files
 
 
 def test_failed_role_write_restores_every_file(org, monkeypatch):
-    (org.root / "roles" / "reviewer" / "soul.md").write_text("old\n", encoding="utf-8")
-    files = {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")}
+    (org.root / "runner" / "roles" / "reviewer" / "soul.md").write_text("old\n", encoding="utf-8")
+    files = {path: path.read_bytes() for path in (org.root / "runner" / "roles").rglob("*.*")}
     write = roles_admin.atomic_write
 
     def failing(path, text):
-        if path.name == "registry.yaml":
+        if path.name == "role.yaml":
             raise OSError("disk full")
         write(path, text)
 
@@ -847,7 +833,7 @@ def test_failed_role_write_restores_every_file(org, monkeypatch):
         revision = client.get("/roles/reviewer")[1]["revision"]
         monkeypatch.setattr(roles_admin, "atomic_write", failing)
         assert client.post("/roles/reviewer/definition", {"soul": "new", "revision": revision})[0] == 409
-    assert {path: path.read_bytes() for path in (org.root / "roles").rglob("*.*")} == files
+    assert {path: path.read_bytes() for path in (org.root / "runner" / "roles").rglob("*.*")} == files
 
 
 @pytest.mark.parametrize("body", [
@@ -858,7 +844,7 @@ def test_failed_role_write_restores_every_file(org, monkeypatch):
     {"models": {"codex": {"effort": "High"}}},
 ])
 def test_role_routing_rejects_invalid_updates(org, body):
-    role_path = org.root / "roles" / "reviewer" / "role.yaml"
+    role_path = org.root / "runner" / "roles" / "reviewer" / "role.yaml"
     before = role_path.read_bytes()
     with running(org) as client:
         assert client.post("/roles/reviewer/routing", body)[0] == 400
@@ -1671,8 +1657,7 @@ def test_closing_refuses_writes_and_waits_for_the_chat_turn(org):
         client = Client(HTTPConnection("127.0.0.1", http.server_port, timeout=10))
         token = client.token()
         http.chat.live[1] = object()
-        results = []
-        draining = Thread(target=lambda: results.append(_drain(org.store, None, None, http, pressed=True)))
+        draining = Thread(target=_drain, args=(org.store, None, None, http, _Stop()))
         draining.start()
         try:
             for _ in range(100):
@@ -1691,7 +1676,7 @@ def test_closing_refuses_writes_and_waits_for_the_chat_turn(org):
             client.conn.close()
             http.shutdown()
             serving.join(timeout=5)
-    assert results == [True]
+    assert not draining.is_alive()
 
 
 def test_slow_import_holds_up_only_itself(org, monkeypatch):
@@ -1753,7 +1738,7 @@ def test_write_succeeds_when_the_audit_log_is_not_writable(org, caplog):
 def test_project_registration_checks_only_the_project_file(org, tmp_path):
     project = commit_repo(tmp_path / "product")
     path = org.root / "runner" / "projects.yaml"
-    (org.root / "roles" / "reviewer" / "role.yaml").write_text("id: broken\n", encoding="utf-8")
+    (org.root / "runner" / "roles" / "reviewer" / "role.yaml").write_text("id: broken\n", encoding="utf-8")
     with running(org) as client:
         path.write_text("projects: 3\n", encoding="utf-8")
         status, body, raw = client.post("/projects", {"id": "product", "repo": str(project)})
@@ -1788,7 +1773,7 @@ def test_login_window_has_its_own_keyboard_and_quotes_paths(tmp_path, monkeypatc
 def test_read_only_api_hides_errors_and_keeps_its_port(org, caplog):
     from agent_org.api.http import server as api_server
 
-    (org.root / "roles" / "registry.yaml").write_text("roles: 3\n", encoding="utf-8")
+    (org.root / "runner" / "providers.yaml").write_text("tiers: 3\n", encoding="utf-8")
     with api_server(org.store, org.root, 0) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
@@ -1800,7 +1785,7 @@ def test_read_only_api_hides_errors_and_keeps_its_port(org, caplog):
             api_server(org.store, org.root, http.server_port)
         http.shutdown()
         thread.join(timeout=5)
-    assert "Role registry must contain" in caplog.text
+    assert "providers.yaml must contain" in caplog.text
 
 
 def test_follow_up_reaches_the_orchestrator_with_the_earlier_work(org, card):

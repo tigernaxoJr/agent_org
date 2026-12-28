@@ -53,12 +53,6 @@ def staff(root, role_id, *projects):
     role = {**role_spec(role_id)["role"], "version": "1", "status": "active"}
     (root / "roles" / role_id).mkdir()
     (root / "roles" / role_id / "role.yaml").write_text(yaml.safe_dump(role), encoding="utf-8")
-    registry = read_yaml(root / "roles" / "registry.yaml")
-    registry["roles"].append({
-        **{key: role[key] for key in ("id", "title", "version", "status", "capabilities")},
-        **{key: role["routing"][key] for key in ("model_tier", "preferred_cli")}, "path": f"roles/{role_id}",
-    })
-    (root / "roles" / "registry.yaml").write_text(yaml.safe_dump(registry), encoding="utf-8")
     (root / "runner" / "projects.yaml").write_text(yaml.safe_dump({"projects": [
         {"id": name, "repo": f"../{name}", "default_branch": "main"} for name in projects
     ]}), encoding="utf-8")
@@ -135,8 +129,8 @@ def test_outbox_registers_project_proposes_roles_and_opens_cards(org, repo, card
         for name in ("architect", "device-engineer")
     ]
     assert notes[3].startswith("職位草稿 Bad Id 未通過驗證")
-    registry = {entry["id"]: entry for entry in read_yaml(root / "roles" / "registry.yaml")["roles"]}
-    assert registry["architect"]["status"] == registry["device-engineer"]["status"] == "draft"
+    status = {entry["id"]: entry["status"] for entry in api.roles(root)}
+    assert status["architect"] == status["device-engineer"] == "draft" and "Bad Id" not in status
     assert store.get(card["id"])["project"] == "home-prism"
     assert not outbox.exists()
 

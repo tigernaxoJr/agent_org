@@ -16,7 +16,7 @@ def check_target(root: Path, config: Path, card: dict[str, Any]) -> None:
         raise ValueError(f"沒有這個專案。已登記：{'、'.join(projects) or '無，請先登記專案'}。")
     if card.get("kind", "task") == "task" and card["role_id"] == "orchestrator":
         raise ValueError(NOT_AN_EXECUTOR)
-    active = [role["id"] for role in api.roles(root) if role.get("status") == "active"]
+    active = [role["id"] for role in api.roles(root, config) if role.get("status") == "active"]
     if card["role_id"] not in active:
         usable = "、".join(role for role in active if role != "orchestrator")
         raise ValueError(f"請選擇已啟用的執行職位。可用：{usable or '無'}。")

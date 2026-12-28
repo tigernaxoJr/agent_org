@@ -222,7 +222,7 @@ class Library:
         """Every item, with the version in use (or None) and the permissions it still lacks."""
         rows = self._rows()
         tools = {}
-        for entry in api.roles(self.root) if rows else ():
+        for entry in api.roles(self.root, self.config_path) if rows else ():
             try:
                 tools[entry["id"]] = api.role_definition(self.root, entry, config_path=self.config_path)[1]["tools"]
             except (OSError, TypeError, ValueError, ValidationError, YAMLError) as error:
@@ -320,7 +320,7 @@ class Library:
                 owner = role_id
             if existing and not leads and who != owner:
                 raise LibraryError(f"「{spec['id']}」由其他職位負責。請換一個 id，或請執行長更新。")
-            if not any(role["id"] == owner for role in api.roles(self.root)):
+            if not any(role["id"] == owner for role in api.roles(self.root, self.config_path)):
                 raise LibraryError(f"找不到職位 {owner}。")
             own = f"roles/{owner}"
             path = existing["path"] if existing else own
@@ -372,7 +372,9 @@ class Library:
         if not isinstance(path, str) or not _PATH.fullmatch(path):
             raise LibraryError("路徑須為 org、roles/<職位> 或 projects/<專案>，後面最多再加兩層資料夾。")
         kind, _, rest = path.partition("/")
-        if kind == "roles" and not any(role["id"] == rest.split("/")[0] for role in api.roles(self.root)):
+        if kind == "roles" and not any(
+            role["id"] == rest.split("/")[0] for role in api.roles(self.root, self.config_path)
+        ):
             raise LibraryError("路徑裡的職位不存在。")
         return path
 

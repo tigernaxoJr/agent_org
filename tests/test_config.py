@@ -143,7 +143,7 @@ def test_org_data_dir_uses_settings_db_without_modifying_yaml(tmp_path, monkeypa
     assert not config_path.exists()
 
 
-def test_org_data_dir_seeds_and_persists_roles_outside_repo(tmp_path, monkeypatch):
+def test_org_data_dir_keeps_new_roles_outside_repo(tmp_path, monkeypatch):
     import shutil
 
     from agent_org import api
@@ -156,16 +156,15 @@ def test_org_data_dir_seeds_and_persists_roles_outside_repo(tmp_path, monkeypatc
     org_root = tmp_path / "app"
     shutil.copytree(repo / "roles", org_root / "roles")
     shutil.copytree(repo / "org-skills", org_root / "org-skills")
-    seed_registry = (org_root / "roles" / "registry.yaml").read_bytes()
 
     data = tmp_path / "data"
     monkeypatch.setenv("ORG_DATA_DIR", str(data))
     config = load_config(org_root / "runner" / "config.yaml")
     store = Board.from_config(config)
 
-    # First access seeds <ORG_DATA_DIR>/roles from <app>/roles.
+    # The roles of the program are read where they are, so a new version of it brings new ones.
     assert [entry["id"] for entry in api.roles(org_root)] == ["orchestrator"]
-    assert (data / "roles" / "registry.yaml").is_file()
+    assert not (data / "roles").exists()
 
     # Proposing and approving a role writes only under <ORG_DATA_DIR>/roles.
     role = dict(read_yaml(repo / "roles" / "orchestrator" / "role.yaml"))
@@ -182,7 +181,6 @@ def test_org_data_dir_seeds_and_persists_roles_outside_repo(tmp_path, monkeypatc
     assert actions.approve_role("reviewer")["status"] == "active"
 
     # Repo's roles/ stays untouched; active role loads and assembles prompts from <ORG_DATA_DIR>/roles.
-    assert (org_root / "roles" / "registry.yaml").read_bytes() == seed_registry
     assert not (org_root / "roles" / "reviewer").exists()
     role_dir, active = api.role_package(org_root, "reviewer")
     assert role_dir == (data / "roles" / "reviewer").resolve()

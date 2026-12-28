@@ -21,7 +21,7 @@ description: 幫使用者搭建、啟動、使用 Agent Org，以及排除啟動
 
 每個 runtime 目錄有自己的看板、對話、執行紀錄與知識索引。切換 runtime 使用同一份 Runner 設定及專案登記。保留的 runtime 會持續占用磁碟空間。
 
-網頁的 **設定 → 執行資料** 可以建立、切換或永久刪除 runtime。先關閉另行啟動的 Runner 或 CLI 對話。網頁會等內建 Runner 已開始的任務完成，再以原網址重新連線。
+網頁的 **設定 → 資料** 可以建立、切換或永久刪除 runtime。先關閉另行啟動的 Runner 或 CLI 對話。網頁會等內建 Runner 已開始的任務完成，再以原網址重新連線。
 
 從命令列操作時，先停止使用這些 runtime 的 Runner、網頁與對話程序，再從 repo 根目錄執行下列指令。相對路徑以設定檔所在目錄為準。如果平常用 `--config` 指定設定檔，這裡也加上相同的 `--config`。
 
@@ -47,7 +47,7 @@ description: 幫使用者搭建、啟動、使用 Agent Org，以及排除啟動
 
 ## 界線
 
-- **不改 repo 內的檔案**（程式、文件、`roles/`、`org-skills/`）。唯一例外是 `doc/setup/setup.md` 明確指示可調整的設定，例如 `runner/config.yaml` 的 `runtime_root`。
+- **不改 repo 內的檔案**（程式、文件、`roles/`、`org-skills/`）。唯一例外是 `doc/setup/setup.md` 明確指示可調整的設定。
 - 不 commit、不切分支、不 push。
 - 依搭建指南的「常見問題」排除不了，就把錯誤訊息整理給使用者，說明可能需要開發者處理；不要自己動手改程式。
 - 不讀 `doc/` 其他規格、`proposal/` 或開發規則；那些是給開發者的，與執行無關。

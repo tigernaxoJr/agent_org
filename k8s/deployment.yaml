@@ -105,17 +105,23 @@ spec:
           envFrom:
             - secretRef:
                 name: agent-org-secret
+          # The first start waits until a person copies the source into /app, and then installs the
+          # dependencies. The other two probes begin when this one has succeeded, within an hour.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 720
           readinessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 5
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 15
             periodSeconds: 30
           volumeMounts:
             - name: data

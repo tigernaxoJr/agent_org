@@ -35,14 +35,8 @@ def role_files(tmp_path):
         },
         "skills": [{"path": "org-skills/git-workflow"}],
     }
-    entry = {
-        key: role[key] for key in ("id", "version", "status", "title", "capabilities")
-    }
-    entry.update(path="roles/backend-dev", model_tier="medium", preferred_cli="codex")
-    registry_path = role_dir.parent / "registry.yaml"
-    registry_path.write_text(yaml.safe_dump({"roles": [entry]}), encoding="utf-8")
     (role_dir / "role.yaml").write_text(yaml.safe_dump(role), encoding="utf-8")
-    return role, registry_path
+    return role, role_dir
 
 
 def test_validate_cli_checks_real_files(tmp_path, role_files, card, capsys):
@@ -52,22 +46,38 @@ def test_validate_cli_checks_real_files(tmp_path, role_files, card, capsys):
     assert main(args) == 0
     assert "Validation passed" in capsys.readouterr().out
 
-    _, registry_path = role_files
-    registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
-    registry["roles"][0]["path"] = "roles/incorrect-path"
-    registry_path.write_text(yaml.safe_dump(registry), encoding="utf-8")
+    _, role_dir = role_files
+    role_dir.rename(role_dir.with_name("incorrect-name"))
     card_path.write_text(
         json.dumps({**card, "model_tier": "incorrect"}), encoding="utf-8"
     )
     assert main(args) == 1
     errors = capsys.readouterr().err
-    assert "path does not match role.yaml" in errors
+    assert "id 'backend-dev' does not match the name of its folder" in errors
     assert "card.json $.model_tier" in errors
 
 
-def test_validate_cli_requires_registry(tmp_path, capsys):
+def test_validate_cli_requires_roles(tmp_path, capsys):
     assert main(["validate", "--root", str(tmp_path)]) == 1
-    assert "registry.yaml" in capsys.readouterr().err
+    assert "--root" in capsys.readouterr().err
+
+
+def test_validate_cli_checks_what_the_service_uses(tmp_path, role_files, monkeypatch, capsys):
+    """The data directory comes from .env, like for every other command."""
+    role, role_dir = role_files
+    data = tmp_path / "data"
+    monkeypatch.setenv("ORG_DATA_DIR", "")
+    monkeypatch.delenv("ORG_DATA_DIR")
+    (tmp_path / ".env").write_text(f"ORG_DATA_DIR={data.as_posix()}\n", encoding="utf-8")
+    own = data / "roles" / "backend-dev"
+    own.mkdir(parents=True)
+    (own / "role.yaml").write_text(yaml.safe_dump({**role, "title": "Mine", "version": "0.0.1"}), encoding="utf-8")
+    assert main(["validate", "--root", str(tmp_path)]) == 0
+    assert "backend-dev：程式附了新的第 0.1.0 版" in capsys.readouterr().out
+    (own / "role.yaml").write_text("id: broken\n", encoding="utf-8")
+    assert main(["validate", "--root", str(tmp_path)]) == 1
+    assert str(own) in capsys.readouterr().err
+    assert (role_dir / "role.yaml").is_file()
 
 
 @pytest.mark.parametrize(

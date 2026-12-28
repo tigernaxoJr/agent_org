@@ -10,3 +10,4 @@ dist
 proposal
 tests
 runner/settings.db*
+runner/roles

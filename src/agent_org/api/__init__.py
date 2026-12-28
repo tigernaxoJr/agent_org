@@ -3,7 +3,6 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
-from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from time import time
@@ -25,7 +24,7 @@ from agent_org.runner.providers import (
     resolve_model,
     supports_effort,
 )
-from agent_org.settings import SettingsStore, roles_dir
+from agent_org.settings import SettingsStore, role_folders, role_revision, roles_dirs
 from agent_org.state import QUOTA_RECHECK_SECONDS, provider_records
 from agent_org.validation import validate_role
 
@@ -96,11 +95,31 @@ def card_history(store: Board, card_id: str) -> dict[str, Any]:
     }
 
 
-def roles(root: Path) -> list[dict[str, Any]]:
-    registry = read_yaml(roles_dir(root) / "registry.yaml")
-    if not isinstance(registry, dict) or not isinstance(registry.get("roles"), list):
-        raise TypeError("Role registry must contain a roles list")
-    return cast(list[dict[str, Any]], registry["roles"])
+def roles(root: Path, config_path: Path | None = None) -> list[dict[str, Any]]:
+    """Every role of the org, as its role.yaml describes it, with the orchestrator first."""
+    rows = []
+    for role_id, folder in role_folders(root, config_path).items():
+        try:
+            role = cast(dict[str, Any], read_yaml(folder / "role.yaml"))
+            row = {key: role[key] for key in ("title", "capabilities", "version", "status")}
+            row |= {key: role["routing"][key] for key in ("model_tier", "preferred_cli")}
+        except (OSError, KeyError, TypeError, ValueError, YAMLError):
+            # One broken file must not hide the other roles. `org validate` says what is wrong with it.
+            row = {"title": role_id, "capabilities": [], "version": None, "status": "invalid",
+                   "model_tier": None, "preferred_cli": None}
+        rows.append({"id": role_id, **row, "path": folder})
+    return sorted(rows, key=lambda row: row["id"] != "orchestrator")
+
+
+def shipped_version(root: Path, entry: dict[str, Any], config_path: Path | None = None) -> str | None:
+    """The version that came with the program after the person changed this role, if there is one."""
+    _, shipped = roles_dirs(root, config_path)
+    path = shipped / entry["id"] / "role.yaml"
+    if entry["path"].parent == shipped or not path.is_file():
+        return None
+    version = str(cast(dict[str, Any], read_yaml(path))["version"])
+    # The first change of version 7 is saved as 7.1; see roles_admin.changed_version.
+    return None if str(entry["version"]).rpartition(".")[0] == version else version
 
 
 def _settings_store(root: Path, config_path: Path | None) -> SettingsStore:
@@ -118,15 +137,14 @@ def _apply_routing(role: dict[str, Any], override: dict[str, Any] | None) -> dic
 def role_definition(
     root: Path, entry: dict[str, Any], *, config_path: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    base = roles_dir(root)
-    path = (base.parent / entry["path"] / "role.yaml").resolve()
-    if not path.is_relative_to(base):
+    path = (entry["path"] / "role.yaml").resolve()
+    if path.parent != entry["path"]:
         raise ValueError("Role package is outside roles/")
     definition = read_yaml(path)
     validate_role(definition)
     role = cast(dict[str, Any], definition)
     if role["id"] != entry["id"]:
-        raise ValueError("Role definition does not match the registry")
+        raise ValueError(f"The role in the folder {entry['id']} has the id {role['id']}")
     override = _settings_store(root, config_path).role_routing(role["id"])
     return path, _apply_routing(role, override)
 
@@ -228,7 +246,7 @@ def role_routing(
     models, groups = load_model_catalog(root / "runner" / "providers.yaml")
     saved = _settings_store(root, config_path).all_role_routing()
     result = []
-    for entry in roles(root):
+    for entry in roles(root, config_path):
         row = dict(entry)
         result.append(row)
         try:
@@ -268,28 +286,20 @@ def role_routing(
     return result
 
 
-def role_revision(definition: str, soul: str) -> str:
-    return sha256(f"{definition}\0{soul}".encode()).hexdigest()
-
-
 def role_document(root: Path, role_id: str, *, config_path: Path | None = None) -> dict[str, Any] | None:
     """What a role is told and may do, for the person who edits or approves it."""
-    entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
+    entry = next((entry for entry in roles(root, config_path) if entry["id"] == role_id), None)
     if entry is None:
         return None
-    base = roles_dir(root)
-    folder = (base.parent / entry["path"]).resolve()
-    if not folder.is_relative_to(base):
-        raise ValueError("Role package is outside roles/")
-    definition = (folder / "role.yaml").read_text(encoding="utf-8")
+    path, _ = role_definition(root, entry, config_path=config_path)
+    definition = path.read_text(encoding="utf-8")
     role = yaml.safe_load(definition)
-    validate_role(role)
-    soul_path = folder / "soul.md"
+    soul_path = path.with_name("soul.md")
     soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
     try:
         skills = [
             {"name": skill.name, "description": skill.description, "preload": skill.preload}
-            for skill in load_skills(root, role).values()
+            for skill in load_skills(root, role, config_path).values()
         ]
     except (OSError, TypeError, ValueError, YAMLError):
         skills = None
@@ -301,23 +311,21 @@ def role_document(root: Path, role_id: str, *, config_path: Path | None = None) 
             for item in Library(root, config_path).visible(role_id, None)
         ]
     return {
-        "id": role_id, "title": role["title"], "version": role["version"], "status": entry["status"],
+        "id": role_id, "title": role["title"], "version": role["version"], "status": role["status"],
         "soul": soul, "tools": role["tools"], "skills": skills,
-        "revision": role_revision(definition, soul),
+        "revision": role_revision(definition, soul), "shipped_version": shipped_version(root, entry, config_path),
     }
 
 
 def role_package(
     root: Path, role_id: str, *, config_path: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    entry = next((entry for entry in roles(root) if entry["id"] == role_id), None)
+    entry = next((entry for entry in roles(root, config_path) if entry["id"] == role_id), None)
     if entry is None:
         raise ValueError(f"Unknown role: {role_id}")
     path, role = role_definition(root, entry, config_path=config_path)
-    if role["status"] != "active" or entry["status"] != "active":
-        raise ValueError(
-            f"Role is not active or does not match the registry: {role_id}"
-        )
+    if role["status"] != "active":
+        raise ValueError(f"Role is not active: {role_id}")
     return path.parent, role
 
 

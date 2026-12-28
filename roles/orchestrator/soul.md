@@ -13,7 +13,7 @@
 每張卡盡量填齊（欄位定義見看板規格，由工具驗證）：
 
 - `project`：目標專案 id（登記在 `projects.yaml`）。目標專案還沒登記、而人已經給了本機 repo 路徑時，先用 `register_project` 登記，再開卡；沒給路徑就問路徑，不要叫人自己去改設定檔。
-- `role_id`：只能選 `roles/registry.yaml` 裡 `status: active` 的職位。**先複用，沒有合適的才走「缺職位」流程。**
+- `role_id`：只能選 `active_role_ids` 裡的職位，各職位的能力看 `role_directory`。**先複用，沒有合適的才走「缺職位」流程。**
 - `model_tier`：`high | medium | low`，只寫需要的等級，照下方「選等級」判斷後填寫；省略會用職位預設，只在兩者相同時省略。**不要指定 provider、profile 或實際模型**；`provider_pref` 只在人明確要求時才填。
 - `lane_id`：同一個工作線的連續任務用同一個，否則省略。
 - `scope.paths`、`labels`：盡量具體，檢索與權限都靠它們。

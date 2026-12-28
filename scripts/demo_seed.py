@@ -233,10 +233,6 @@ def seed(demo: Path) -> Path:
             yaml.safe_dump(base | same | {"routing": routing}, sort_keys=False, allow_unicode=True), encoding="utf-8",
         )
         (folder / "soul.md").write_text(f"# {role['title']}\n\n照任務說明完成工作，做完用 submit_result 回報。\n", encoding="utf-8")
-    (org / "roles" / "registry.yaml").write_text(
-        yaml.safe_dump({"roles": [{**r, "path": f"roles/{r['id']}"} for r in ROLES]}, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
     shutil.copy(REPO / "runner" / "providers.yaml", org / "runner" / "providers.yaml")
     (org / "runner" / "config.yaml").write_text(
         "runtime_root: ../../runtime\nquota_low_at: 0.2\nlimits:\n"

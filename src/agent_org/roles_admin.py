@@ -13,11 +13,13 @@ from time import sleep, time
 from typing import Any
 
 import yaml
+from jsonschema import ValidationError
 
+from agent_org import api
 from agent_org.runner.prompt import load_skills
 from agent_org.runner.worktree import card_lock, safe_component
-from agent_org.settings import roles_dir
-from agent_org.validation import validate_files
+from agent_org.settings import roles_dirs
+from agent_org.validation import validate_role
 
 LOG = logging.getLogger(__name__)
 ROLE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -29,7 +31,7 @@ def role_registry_lock(runtime_root: Path) -> Iterator[bool]:
         yield acquired
 
 
-def _replace(source: str, target: Path) -> None:
+def replace_file(source: str | Path, target: Path) -> None:
     # Windows refuses to replace a file while another process reads it, which takes a moment.
     for _ in range(25):
         try:
@@ -45,7 +47,7 @@ def atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
             file.write(text)
-        _replace(temp, path)
+        replace_file(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
@@ -72,75 +74,73 @@ def next_version(previous: str) -> str:
     return f"{prefix}{separator}{int(last) + 1}"
 
 
-def registry_text(original: str, registry: dict[str, Any], index: int | None) -> str:
-    """Preserve existing block entries and comments outside the updated entry."""
-    document = yaml.compose(original)
-    if isinstance(document, yaml.MappingNode) and not document.flow_style:
-        entries = document.value[0][1]
-        if isinstance(entries, yaml.SequenceNode) and not entries.flow_style and entries.value:
-            lines = original.splitlines(keepends=True)
-            entry = registry["roles"][-1 if index is None else index]
-            indent = entries.start_mark.column
-            block = yaml.safe_dump([entry], allow_unicode=True, sort_keys=False)
-            rendered = "".join(" " * indent + line for line in block.splitlines(keepends=True))
-            if index is None:
-                return original.rstrip("\r\n") + "\n" + rendered
-            node = entries.value[index]
-            start = node.start_mark.line
-            end = node.end_mark.line
-            if end < len(lines) and lines[end][:node.end_mark.column].strip():
-                end += 1
-            # The parser includes trailing blank lines and comments in a block node.
-            while end > start and (
-                not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")
-            ):
-                end -= 1
-            return "".join(lines[:start]) + rendered + "".join(lines[end:])
-    return yaml.safe_dump(registry, allow_unicode=True, sort_keys=False)
+def changed_version(entry: dict[str, Any], own: Path) -> str:
+    """The version of a role after a change. The first change of the program's version 7 is 7.1.
+
+    The number of the program stays in front, so its own next version never has the same
+    number, and `shipped_version` can tell that a newer one has arrived.
+    """
+    return next_version(entry["version"]) if entry["path"].parent == own else f"{entry['version']}.1"
+
+
+def role_error(role_id: str, error: ValidationError) -> str:
+    return f"roles/{role_id}/role.yaml {error.json_path}: {error.message}"
 
 
 def publish(
-    changes: dict[Path, str], runtime_root: Path, role_id: str, version: str,
-    *, who: str = "orchestrator", action: str = "propose_role",
+    files: dict[str, str], folder: Path, source: Path | None, runtime_root: Path, version: str,
+    *, who: str, action: str,
 ) -> None:
-    previous = {
-        path: path.read_bytes().decode("utf-8") if path.exists() else None for path in changes
+    """Write files of a role into the person's own folder, or leave everything as it was.
+
+    Pass role.yaml last: a run that starts in between must not pair the new version with the
+    old text, and a folder without role.yaml is not a role yet.
+    """
+    first = source != folder  # Until now the role came from the program, or did not exist.
+    created = not folder.exists()
+    previous = {} if first else {
+        name: (folder / name).read_bytes().decode("utf-8") if (folder / name).exists() else None for name in files
     }
-    directory = next(iter(changes)).parent
-    created = not directory.exists()
-    if created:
-        directory.mkdir()
-    written = []
     try:
-        for path, text in changes.items():
-            atomic_write(path, text)
-            written.append(path)
-        append_audit(runtime_root, who, action, f"role:{role_id}", version=version)
+        if first:
+            (folder / "role.yaml").unlink(missing_ok=True)  # An old copy that nobody changed.
+            folder.mkdir(parents=True, exist_ok=True)
+        if first and source:
+            shutil.copytree(
+                source, folder, ignore=shutil.ignore_patterns("role.yaml"),
+                copy_function=shutil.copyfile, dirs_exist_ok=True,
+            )
+        for name, text in files.items():
+            atomic_write(folder / name, text)
+        append_audit(runtime_root, who, action, f"role:{folder.name}", version=version)
     except BaseException:
-        for path in reversed(written):
-            old = previous[path]
-            if old is None:
-                path.unlink()
-            else:
-                atomic_write(path, old)
         if created:
-            directory.rmdir()
+            shutil.rmtree(folder, ignore_errors=True)
+        elif first:
+            (folder / "role.yaml").unlink(missing_ok=True)
+        for name, old in previous.items():
+            if old is None:
+                (folder / name).unlink(missing_ok=True)
+            else:
+                atomic_write(folder / name, old)
         raise
 
 
 def propose_role(
-    spec: dict[str, Any], *, root: Path, runtime_root: Path, who: str,
+    spec: dict[str, Any], *, root: Path, runtime_root: Path, who: str, config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Propose a draft from a role.yaml mapping and a Markdown soul string."""
     if who != "orchestrator":
         raise PermissionError("Only orchestrator can propose roles")
     try:
-        return _propose(spec, root.resolve(), runtime_root)
+        return _propose(spec, root.resolve(), runtime_root, config_path)
     except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
         return {"ok": False, "errors": [str(error)]}
 
 
-def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, Any]:
+def _propose(
+    spec: dict[str, Any], root: Path, runtime_root: Path, config_path: Path | None,
+) -> dict[str, Any]:
     role = spec.get("role")
     soul = spec.get("soul")
     if spec.keys() != {"role", "soul"} or not isinstance(role, dict):
@@ -153,62 +153,29 @@ def _propose(spec: dict[str, Any], root: Path, runtime_root: Path) -> dict[str, 
     safe_component(role_id)
     if role_id == "orchestrator":
         raise ValueError("orchestrator cannot propose changes to its own role")
-    roles_root = roles_dir(root)
-    package = roles_root / role_id
-    definition_path = package / "role.yaml"
-    soul_path = package / "soul.md"
-    registry_path = roles_root / "registry.yaml"
-
+    own, _ = roles_dirs(root, config_path)
+    folder = own / role_id
     with role_registry_lock(runtime_root) as acquired:
         if not acquired:
             raise ValueError("The role registry is busy. Retry the proposal.")
-        for path in (roles_root, package, definition_path, soul_path, registry_path):
+        for path in (folder, folder / "role.yaml", folder / "soul.md"):
             if path.is_symlink() or path.resolve() != path:
                 raise ValueError("Role proposals require files at their canonical roles/ paths")
-        errors = validate_files(roles_root.parent, [])
-        if errors:
-            return {"ok": False, "errors": errors}
-        original = registry_path.read_text(encoding="utf-8")
-        registry = yaml.safe_load(original)
-        entries = registry["roles"]
-        index = next((i for i, entry in enumerate(entries) if entry["id"] == role_id), None)
-        version = "1"
-        if index is not None:
-            existing = entries[index]
-            if existing["status"] != "draft" or existing["path"] != f"roles/{role_id}":
-                raise ValueError("Only a draft at its canonical path can be updated")
-            version = next_version(existing["version"])
-        elif package.exists():
-            raise ValueError("A role directory already exists without a matching registry entry")
+        entry = next((entry for entry in api.roles(root, config_path) if entry["id"] == role_id), None)
+        if entry and entry["status"] != "draft":
+            raise ValueError("Only a draft can be updated")
+        if entry is None and folder.exists():
+            raise ValueError(f"The folder {folder} already exists without a role.yaml")
+        version = changed_version(entry, own) if entry else "1"
         role = {**role, "version": version, "status": "draft"}
         role.setdefault("skills", [])
-        definition = yaml.safe_dump(role, allow_unicode=True, sort_keys=False)
-        with tempfile.TemporaryDirectory(prefix="org-propose-") as scratch:
-            copy = Path(scratch)
-            shutil.copytree(roles_root, copy / "roles")
-            candidate = copy / "roles" / role_id
-            candidate.mkdir(exist_ok=True)
-            (candidate / "role.yaml").write_text(definition, encoding="utf-8")
-            (candidate / "soul.md").write_text(soul, encoding="utf-8")
-            routing = role.get("routing")
-            routing = routing if isinstance(routing, dict) else {}
-            entry = {
-                "id": role_id, "title": role.get("title"), "version": version,
-                "status": "draft", "path": f"roles/{role_id}", "capabilities": role.get("capabilities"),
-                "model_tier": routing.get("model_tier"), "preferred_cli": routing.get("preferred_cli"),
-            }
-            if index is None:
-                entries.append(entry)
-            else:
-                entries[index] = entry
-            registry_update = registry_text(original, registry, index)
-            (copy / "roles" / "registry.yaml").write_text(registry_update, encoding="utf-8")
-            errors = validate_files(copy, [])
-            if errors:
-                return {"ok": False, "errors": [error.replace(str(copy) + os.sep, "") for error in errors]}
-        load_skills(root, role)
+        try:
+            validate_role(role)
+        except ValidationError as error:
+            return {"ok": False, "errors": [role_error(role_id, error)]}
+        load_skills(root, role, config_path)
         publish(
-            {definition_path: definition, soul_path: soul, registry_path: registry_update},
-            runtime_root, role_id, version,
+            {"soul.md": soul, "role.yaml": yaml.safe_dump(role, allow_unicode=True, sort_keys=False)},
+            folder, entry["path"] if entry else None, runtime_root, version, who="orchestrator", action="propose_role",
         )
     return {"ok": True, "role": role_id, "status": "draft", "version": version}

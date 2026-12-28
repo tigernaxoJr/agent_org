@@ -9,7 +9,7 @@ from typing import Any
 import yaml
 
 from agent_org.board import Card
-from agent_org.settings import roles_dir
+from agent_org.settings import role_folders
 
 
 @dataclass(frozen=True)
@@ -32,13 +32,14 @@ def _read_under(root: Path, path: Path) -> str:
     return resolved.read_text(encoding="utf-8")
 
 
-def load_skills(root: Path, role: dict[str, Any]) -> dict[str, Skill]:
+def load_skills(root: Path, role: dict[str, Any], config_path: Path | None = None) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
-    roles_root = roles_dir(root)
+    folders = {Path("roles", id): folder for id, folder in role_folders(root, config_path).items()}
     for entry in role["skills"]:
         path = Path(entry["path"])
-        base = roles_root.parent if path.parts[:1] == ("roles",) else root
-        text = _read_under(base, base / path / "SKILL.md")
+        package = Path(*path.parts[:2])
+        base = folders.get(package, root)
+        text = _read_under(base, base / (path.relative_to(package) if package in folders else path) / "SKILL.md")
         opening, delimiter, body = text.partition("\n")
         header, closing, _ = body.partition("\n---\n")
         if opening != "---" or not delimiter or not closing:

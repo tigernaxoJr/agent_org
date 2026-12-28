@@ -1,4 +1,4 @@
-// 職位：registry、版本與 draft / active 狀態，附上各職位目前的工作量。
+// 職位：名冊、版本與 draft / active 狀態，附上各職位目前的工作量。
 
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
@@ -62,7 +62,7 @@ function abilities({ tools, skills }) {
 }
 
 // 工作說明：預設用讀的，按「編輯」才換成文字框。
-function soulPanel(role) {
+function soulPanel(role, useShipped) {
   const root = h("div", { class: "role-panel" }, skeleton(4));
   let saved = null;
   let title = null;
@@ -85,6 +85,9 @@ function soulPanel(role) {
         else view.replaceChildren(area.value.trim() ? renderMarkdown(area.value, { masked: true }) : h("p", { class: "field-hint" }, "還沒有工作說明。"));
       }
       root.replaceChildren(
+        ...(data.shipped_version ? [h("div", { class: "banner tone-info" }, icon("alert", 16),
+          h("span", null, `Agent Org 更新時附了這個職位的 v${data.shipped_version}。你改過這個職位，所以還是用你的版本。`),
+          button("改用附的版本", { onclick: useShipped }))] : []),
         ...(title ? [field("職稱", title)] : []),
         h("div", { class: "soul-head" }, h("h3", null, "工作說明"), toggle),
         h("p", { class: "field-hint" }, "這位員工每次開始工作前都會先讀這份說明。儲存後版本會加一，從下一次工作開始生效。"),
@@ -266,7 +269,7 @@ function roleEditor() {
       }
 
       const path = `/roles/${encodeURIComponent(role.id)}`;
-      const soul = soulPanel(role);
+      const soul = soulPanel(role, useShipped);
       const powers = h("div", { class: "role-panel" }, skeleton(4));
       const panels = { soul: soul.root, model: fields, abilities: powers };
       let routingSaved;
@@ -308,6 +311,20 @@ function roleEditor() {
         if (!soul.body() && !routingChanged()) dialog.close();
         else ask("修改還沒有儲存。", "繼續編輯", "放棄修改", "danger", () => dialog.close());
       };
+
+      function useShipped() {
+        ask("你寫的工作說明會停用。要保留的內容請先複製下來。", "先不要", "改用附的版本", "danger", async () => {
+          errorBox.replaceChildren();
+          try {
+            await post(`${path}/restore`);
+            dialog.close();
+            toast(`「${roleName(role.id)}」已改用附的版本，下一次工作開始生效。`);
+            requestRefresh();
+          } catch (error) {
+            errorBox.replaceChildren(errorBlock(error));
+          }
+        });
+      }
 
       async function save(confirmed) {
         if (saving) return;
@@ -395,7 +412,11 @@ function draftCard(role, keep, read) {
   );
 }
 
-const STATUS = { active: ["啟用", "done"], draft: ["待核准", "in_review"], unregistered: ["未登記", "blocked"] };
+const STATUS = { active: ["啟用", "done"], draft: ["待核准", "in_review"], unregistered: ["未登記", "blocked"], invalid: ["設定有誤", "blocked"] };
+const STATUS_TIP = {
+  unregistered: "看板上有這個職位的任務，但找不到這個職位的檔案",
+  invalid: "這個職位的 role.yaml 讀不出來，請執行 org validate 看原因",
+};
 
 export default {
   title: () => "職位",
@@ -424,7 +445,7 @@ export default {
     });
     return ({ roles, load, defaults }) => {
       if (!roles.length) {
-        body.replaceChildren(empty("roles", "還沒有登記任何職位", "在 roles/registry.yaml 登記職位，或請執行長提出職位草稿。"));
+        body.replaceChildren(empty("roles", "還沒有登記任何職位", "請執行長提出職位草稿，你核准後就會出現在這裡。"));
         return;
       }
       const known = new Set(roles.map((r) => r.id));
@@ -445,7 +466,7 @@ export default {
               const model = role.resolved?.[role.routing?.preferred_cli];
               return h("tr", null,
                 h("td", { class: "stack-title" }, h("span", { class: "role-cell" }, monogram(role.id, { size: 32 }), h("span", null, h("strong", null, roleName(role.id)), h("span", { class: "role-id" }, [roleName(role.id) !== role.id && role.id, role.version != null && `v${role.version}`].filter(Boolean).join(" · "))))),
-                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": role.status === "unregistered" ? "看板上有這個職位的任務，但 registry 沒有登記" : null }, h("span", { class: `dot st-${dot}` }), text)),
+                h("td", { "data-label": "狀態" }, h("span", { class: "pill", "data-tip": STATUS_TIP[role.status] ?? null }, h("span", { class: `dot st-${dot}` }), text)),
                 h("td", { "data-label": "模型" }, role.preferred_cli ? [h("div", null, mono([model?.model, model?.effort].filter(Boolean).join(" · ") || "—")), h("div", { class: "cell-sub" }, role.preferred_cli, model?.source === "override" ? "，自訂" : "，依等級")] : "—"),
                 h("td", { class: "is-wide", "data-label": "預設等級" }, label(TIER_LABEL, role.model_tier)),
                 h("td", { class: "num", "data-label": "執行中" }, work.active ? h("span", { class: "run-state" }, h("span", { class: "live-dot" }), String(work.active)) : h("span", { class: "muted" }, "0")),

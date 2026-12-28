@@ -46,6 +46,7 @@ from agent_org.runner.providers import Model, ProviderRouter
 from agent_org.runner.verification import review_result, verify_scope
 from agent_org.runner.worktree import Worktree, git
 from agent_org.schedules import schedule_template
+from agent_org.state import RuntimeState
 
 
 def _write_yaml(path, data):
@@ -96,7 +97,6 @@ def org_repo(tmp_path):
             {"path": "org-skills/dynamic"},
         ],
     }
-    entries = []
     for role_id, tools in (
         (
             "orchestrator",
@@ -121,19 +121,6 @@ def org_repo(tmp_path):
         (role_dir / "architecture.md").write_text(
             "Architecture fixture\n", encoding="utf-8"
         )
-        entries.append(
-            {
-                "id": role_id,
-                "path": f"roles/{role_id}",
-                "title": role["title"],
-                "capabilities": [],
-                "status": "active",
-                "version": "1",
-                "model_tier": "medium",
-                "preferred_cli": "codex",
-            }
-        )
-    _write_yaml(root / "roles" / "registry.yaml", {"roles": entries})
     for name, content in (
         ("preload", "Preloaded content"),
         ("dynamic", "Dynamic skill content"),
@@ -1914,8 +1901,10 @@ def test_stop_status_resume_and_chat(org_repo, card, monkeypatch, capsys):
     assert main(["stop", "--root", str(root)]) == 0
     runner.run_once()
     assert not adapter.requests
+    RuntimeState(runner.config.runtime_root).adapter_report("agy", None, "1", {"version": "unknown", "login": "unknown"})
     assert main(["status", "--root", str(root)]) == 0
-    assert "queued: 1" in capsys.readouterr().out
+    shown = capsys.readouterr().out
+    assert "queued: 1" in shown and shown.count("agy") == 1 and "agy：找不到這個 CLI" in shown
     assert main(["resume-dispatch", "--root", str(root)]) == 0
     runner.run_once()
     assert runner.store.get(card["id"])["state"] == "done"

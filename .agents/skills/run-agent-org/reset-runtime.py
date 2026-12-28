@@ -16,6 +16,7 @@ from agent_org.runtime_admin import (
     prepare_runtime,
     review_setting,
 )
+from agent_org.ui.auth import load_dotenv
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -34,6 +35,7 @@ def main() -> None:
         "--delete", action="store_true", help="Permanently delete the specified runtime"
     )
     args = parser.parse_args()
+    load_dotenv(REPO / ".env")  # ORG_DATA_DIR says where the service keeps its settings.
 
     try:
         config = args.config.resolve(strict=True)

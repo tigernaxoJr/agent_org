@@ -151,16 +151,16 @@ def connect(store: Board, role: str, url: str, token: str, tools: list[str]) -> 
         Path(file.name).unlink(missing_ok=True)
 
 
-def links(store: Board, root: Path) -> list[dict[str, Any]]:
+def links(store: Board, root: Path, config_path: Path | None = None) -> list[dict[str, Any]]:
     return [{"role": r["id"], "tools": names(store, r["id"])}
-            for r in api.roles(root) if r["status"] == "active"]
+            for r in api.roles(root, config_path) if r["status"] == "active"]
 
 
-def change_link(store: Board, root: Path, body: dict[str, Any]) -> None:
+def change_link(store: Board, root: Path, body: dict[str, Any], config_path: Path | None = None) -> None:
     role = body.get("role")
     if not isinstance(role, str) or not role:
         raise ValueError("請選擇職位。")
-    api.role_package(root, role)
+    api.role_package(root, role, config_path=config_path)
     if body.get("action") == "disconnect":
         configure(store, role, "disconnect", None, [])
         return

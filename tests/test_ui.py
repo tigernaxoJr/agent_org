@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import shutil
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -42,13 +44,12 @@ def fetch(
 
 @pytest.fixture
 def org(tmp_path, card):
-    (tmp_path / "roles").mkdir()
-    (tmp_path / "roles" / "registry.yaml").write_text(
-        yaml.safe_dump(
-            {"roles": [{"id": card["role_id"], "title": "後端工程師 ghp_secret", "version": "1", "status": "active"}]}
-        ),
-        encoding="utf-8",
-    )
+    folder = tmp_path / "roles" / card["role_id"]
+    folder.mkdir(parents=True)
+    (folder / "role.yaml").write_text(yaml.safe_dump({
+        "title": "後端工程師 ghp_secret", "version": "1", "status": "active", "capabilities": [],
+        "routing": {"model_tier": "medium", "preferred_cli": "codex"},
+    }), encoding="utf-8")
     store = Board(tmp_path / "runtime" / "board.db")
     store.create_card({**card, "title": "private title ghp_secret"})
     return store, tmp_path
@@ -93,7 +94,7 @@ def test_ui_serves_static_files_and_api(org, card):
         _, _, body = fetch(conn, "/api/roles")
         assert json.loads(body) == [{
             "id": card["role_id"], "version": "1", "status": "active", "title": "後端工程師 [redacted]",
-            "model_tier": None, "preferred_cli": None,
+            "model_tier": "medium", "preferred_cli": "codex",
         }]
 
         for path, expected in (
@@ -145,17 +146,32 @@ def test_stylesheets_only_use_local_files():
             assert (sheet.parent / target).resolve().is_file(), (sheet, target)
 
 
-def test_ui_command_rejects_bad_port(tmp_path, capsys, monkeypatch):
+def test_a_first_start_names_what_is_missing_and_what_to_do(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("agent_org.config._temp_roots", set)
+    monkeypatch.chdir(tmp_path)
+
+    def refused(*command):
+        assert main(list(command)) == 1
+        return capsys.readouterr().err
+
+    assert "--root" in refused("start", "--no-browser")  # Also where a wheel runs without the repo.
+    assert list(tmp_path.iterdir()) == []
+    (tmp_path / "roles" / "orchestrator").mkdir(parents=True)
+    (tmp_path / "roles" / "orchestrator" / "role.yaml").touch()
     (tmp_path / "runner").mkdir()
-    config = tmp_path / "runner" / "config.yaml"
-    config.write_text(
+    (tmp_path / "runner" / "config.yaml").write_text(
         f"runtime_root: {(tmp_path.parent / 'ui-runtime').as_posix()}\n"
         "limits: {tokens_per_card: 1, tokens_per_day: 1, max_concurrency: 1}\n",
         encoding="utf-8",
     )
-    assert main(["ui", "--root", str(tmp_path), "--port", "70000"]) == 1
-    assert "port must be between" in capsys.readouterr().err
+    assert "port must be between" in refused("ui", "--port", "70000")
+    board = Board(tmp_path.parent / "ui-runtime" / "board.db").path
+    board.chmod(0o444)
+    assert "可以寫入這個資料夾" in refused("status")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert "git-scm.com" in refused("start", "--no-browser")
+    assert "帳號與額度" in refused("login", "codex")
 
 
 def test_reads_from_another_site_are_refused(org, monkeypatch):
@@ -201,3 +217,14 @@ def test_the_browser_hides_the_same_text():
         ["node", "--input-type=module", "-e", script], capture_output=True, encoding="utf-8", check=True,
     ).stdout
     assert json.loads(shown) == [public.replace("[redacted]", "［已遮蔽］") for _, public in PUBLIC_TEXT]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="npm on Windows installs into a folder on PATH")
+def test_commands_find_a_cli_that_the_page_installed(tmp_path, monkeypatch):
+    program = tmp_path / ".local" / "npm" / "bin" / "codex"
+    program.parent.mkdir(parents=True)
+    program.touch(mode=0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin")
+    assert main(["validate", "--root", str(Path(__file__).resolve().parents[1])]) == 0
+    assert shutil.which("codex") == str(program)

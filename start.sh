@@ -8,7 +8,8 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-PATH="$HOME/.local/bin:$PATH"
+# The page installs codex and claude in the second folder.
+PATH="$HOME/.local/bin:$HOME/.local/npm/bin:$PATH"
 export PATH
 if ! command -v uv >/dev/null 2>&1; then
   echo "找不到 uv（Agent Org 用它安裝與執行）。"
@@ -24,7 +25,7 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 if ! command -v codex >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1 && ! command -v agy >/dev/null 2>&1; then
-  echo "提醒：找不到 codex、claude 或 agy，至少要安裝其中一家 AI CLI 才能派工。網頁仍會開啟，可以先看看介面。"
+  echo "提醒：找不到 codex、claude 或 agy，至少要安裝其中一家 AI CLI 才能派工。網頁仍會開啟，可以在「帳號與額度」安裝並登入。"
 fi
 
 echo "正在啟動 Agent Org，第一次會先安裝依賴，請稍候。關閉時按 Ctrl+C。"

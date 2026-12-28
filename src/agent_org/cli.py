@@ -5,13 +5,14 @@ import errno
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import sys
 import webbrowser
 from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPException
@@ -54,12 +55,11 @@ LOG = logging.getLogger(__name__)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="org")
     commands = parser.add_subparsers(dest="command", required=True)
-    validate = commands.add_parser(
-        "validate", help="validate roles, registry and task cards"
-    )
+    validate = commands.add_parser("validate", help="validate roles, projects and task cards")
     validate.add_argument(
         "--root", type=Path, default=Path.cwd(), help="org repo directory"
     )
+    validate.add_argument("--config", type=Path, help="Runner configuration file")
     validate.add_argument("cards", type=Path, nargs="*", help="task card JSON files")
     for command, help_text in (
         ("cortex", "connect a role to Cortex MCP"),
@@ -140,13 +140,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "start" and args.dev:
         return supervise((sys.argv[1:] if argv is None else argv)[1:])
-    if args.command == "validate":
-        errors = validate_files(args.root, args.cards)
-        if errors:
-            print("\n".join(errors), file=sys.stderr)
-            return 1
-        print("Validation passed.")
-        return 0
 
     root = args.root.resolve()
     if args.command == "mcp":
@@ -154,9 +147,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if directory is not None:
                 os.environ[name] = str(directory)
     load_dotenv(root / ".env")
+    _find_installed_clis()
     config_path = args.config or root / "runner" / "config.yaml"
+    if args.command == "validate":
+        return _validate(root, config_path, args.cards)
     guards = ExitStack()
+    config = None
     try:
+        _check_installation(root, args.command, getattr(args, "provider", None))
         config = load_config(config_path)
         if args.command in ("start", "ui"):
             if not 0 <= args.port <= 65535:
@@ -240,10 +238,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         ValidationError,
         YAMLError,
     ) as error:
-        print(f"org {args.command}: {error}", file=sys.stderr)
+        reason = str(error)
+        # The low byte is the basic code; the rest says which file it was about.
+        if config and getattr(error, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN):
+            reason = (
+                f"無法寫入「{config.runtime_root}」裡的檔案。請確認目前的帳號可以寫入這個資料夾"
+                "（用 sudo 啟動過的話，檔案會屬於 root），或用環境變數 ORG_DATA_DIR 指定其他位置。"
+            )
+        print(f"org {args.command}: {reason}", file=sys.stderr)
         return 1
     finally:
         guards.close()
+    return 0
+
+
+def _find_installed_clis() -> None:
+    """The page installs the CLIs below ~/.local, which a desktop or container may not have on PATH."""
+    if os.name == "nt" or not (home := os.environ.get("HOME")):
+        return
+    known = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    installed = (f"{home}/.local/{folder}" for folder in ("bin", "npm/bin", "node/bin"))
+    os.environ["PATH"] = os.pathsep.join([*known, *(path for path in installed if path not in known)])
+
+
+def _check_installation(root: Path, command: str, provider: str | None) -> None:
+    """Name the usual mistakes of a first start, which would otherwise end in a bare system error."""
+    role = root / "roles" / "orchestrator" / "role.yaml"
+    if not role.is_file():
+        raise ValueError(f"找不到 {role}。請先切換到 Agent Org 的資料夾再執行，或用 --root 指定那個資料夾。")
+    if command in ("start", "ui", "runner") and shutil.which("git") is None:
+        raise ValueError("找不到 git。請先安裝（https://git-scm.com/downloads），再開新的終端機視窗執行一次。")
+    if command == "login" and provider and shutil.which(provider) is None:
+        raise ValueError(
+            f"找不到 {provider}。請先啟動 Agent Org，在網頁的「帳號與額度」安裝並登入；"
+            f"自己安裝的話，請確認終端機可以執行 {provider} --version。"
+        )
+
+
+def _validate(root: Path, config_path: Path, cards: list[Path]) -> int:
+    if errors := validate_files(root, cards, config_path=config_path):
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    for entry in api.roles(root, config_path):
+        if version := api.shipped_version(root, entry, config_path):
+            print(
+                f"職位 {entry['id']}：程式附了新的第 {version} 版。你改過這個職位，所以仍使用你的版本。"
+                "要換成新版，請在網頁的「職位」打開它，按「改用附的版本」。"
+            )
+    print("Validation passed.")
     return 0
 
 
@@ -321,8 +363,12 @@ def _status(store: Board, root: Path) -> None:
             f"{run['card_id']} {run['role_id']} {provider}/{model} {run['elapsed_seconds']:.0f}s"
         )
     print(f"Capacity: {api.capacity_summary(store.path.parent, root=root)}")
-    for adapter in api.providers(store.path.parent)["adapters"]:
-        if adapter["state"] != "ok":
+    adapters = api.providers(store.path.parent)["adapters"]
+    missing = {adapter["provider"] for adapter in adapters if adapter["cli_version"] is None}
+    for provider in sorted(missing):
+        print(f"{provider}：找不到這個 CLI。要使用它，請在網頁的「帳號與額度」安裝；不使用就不用理會。")
+    for adapter in adapters:
+        if adapter["provider"] not in missing and adapter["state"] != "ok":
             print(
                 f"{adapter['provider']} {adapter['capability']}={adapter['state']}"
                 f" (CLI {adapter['cli_version'] or 'unknown'}, manifest {adapter['verified_with'] or 'unknown'})"
@@ -371,41 +417,72 @@ def _bind_ui(open_server: Callable[[], UiServer], port: int, *, retry: bool) -> 
             ) from error
 
 
+class _Stop:
+    """Counts how often a person asked to stop, with Ctrl+C, Ctrl+Break or SIGTERM.
+
+    The signals only count. An exception could appear at any line, also in the middle of the
+    orderly stop, and leave a process that neither answers nor ends.
+    """
+
+    def __init__(self) -> None:
+        self.presses = 0
+        self._last = float("-inf")
+
+    def _handle(self, _signum: int, _frame: object) -> None:
+        now = monotonic()
+        # The terminal and `uv run` can both deliver one and the same Ctrl+C.
+        if now - self._last > 0.5:
+            self.presses += 1
+        self._last = now
+        if self.presses > 2:
+            os._exit(130)
+
+    @contextmanager
+    def listening(self) -> Iterator[None]:
+        previous = {}
+        if current_thread() is main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # Windows has the last one.
+                if (number := getattr(signal, name, None)) is not None:
+                    previous[number] = signal.signal(number, self._handle)
+        try:
+            yield
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
 def _drain(
-    store: Board, runner: Runner | None, runner_thread: Thread | None, http: UiServer, *, pressed: bool,
-) -> bool:
+    store: Board, runner: Runner | None, runner_thread: Thread | None, http: UiServer, stop: _Stop,
+) -> None:
     """Let running cards and the chat turn finish. Ctrl+C a second time interrupts them.
 
     Polls instead of joining, because Windows delivers Ctrl+C only between waits.
-    Returns whether the user pressed Ctrl+C.
     """
-    presses = int(pressed)
+    interrupted = False
     notice_at: float | None = monotonic() + 1
     while True:
-        try:
-            # No chat turn can start after this, so an empty list below stays empty.
-            http.actions.close()
-            if not http.chat.live and (runner_thread is None or not runner_thread.is_alive()):
-                return presses > 0
-            # Without running work this only waits for a status check to end.
-            if notice_at is not None and monotonic() >= notice_at and (http.chat.live or store.active_runs()):
-                notice_at = None
-                print("正在等進行中的工作收尾，完成後就會關閉。再按一次 Ctrl+C 會立即中斷它們。", flush=True)
-            sleep(0.1)
-        except KeyboardInterrupt:
-            presses += 1
-            if presses == 2:
-                print("正在中斷進行中的工作，下次啟動會重新執行。", flush=True)
-                if runner is not None:
-                    runner.interrupt()
-                http.chat.interrupt()
+        # No chat turn can start after this, so an empty list below stays empty.
+        http.actions.close()
+        if not http.chat.live and (runner_thread is None or not runner_thread.is_alive()):
+            return
+        if stop.presses > 1 and not interrupted:
+            interrupted, notice_at = True, None
+            print("正在中斷進行中的工作，下次啟動會重新執行。再按一次 Ctrl+C 會強制關閉。", flush=True)
+            if runner is not None:
+                runner.interrupt()
+            http.chat.interrupt()
+        # Without running work this only waits for a status check to end.
+        if notice_at is not None and monotonic() >= notice_at and (http.chat.live or store.active_runs()):
+            notice_at = None
+            print("正在等進行中的工作收尾，完成後就會關閉。再按一次 Ctrl+C 會立即中斷它們。", flush=True)
+        sleep(0.1)
 
 
 def _ui_session(
     root: Path, config_path: Path, config: RunnerConfig, store: Board,
     registry: AdapterRegistry, runtime: RuntimeControl, port: int,
     *, host: str = "127.0.0.1", dispatch: bool, first: bool, open_browser: bool,
-    reload: Event | None,
+    reload: Event | None, stop: _Stop,
 ) -> int:
     shutdown = Event()
     closed = Event()
@@ -426,32 +503,30 @@ def _ui_session(
         ui_thread.start()
         if runner_thread is not None:
             runner_thread.start()
-        pressed = False
         try:
-            if first:
+            if first and not stop.presses:
                 address = f"http://127.0.0.1:{port}"
                 print(address, flush=True)
                 if open_browser:
                     webbrowser.open(address)
             while (
                 runtime.pending is None
+                and not stop.presses
                 and not (reload is not None and reload.is_set())
                 and ui_thread.is_alive()
                 and (runner_thread is None or runner_thread.is_alive())
             ):
                 ui_thread.join(0.25)
-        except KeyboardInterrupt:
-            pressed = True
         finally:
             # The page stays up while running work finishes; only new cards stop.
             shutdown.set()
-            pressed = _drain(store, runner, runner_thread, http, pressed=pressed)
+            _drain(store, runner, runner_thread, http, stop)
             closed.set()
             http.shutdown()
             ui_thread.join()
     if errors:
         raise errors[0]
-    if pressed:
+    if stop.presses:
         raise KeyboardInterrupt
     return port
 
@@ -475,14 +550,9 @@ def _serve_ui(
     restart = Event() if reload else None
     if restart is not None:
         Thread(target=_wait_for_supervisor, args=(restart,), daemon=True).start()
-    previous_term = None
-    if current_thread() is main_thread():
-        def _on_sigterm(_signum: int, _frame: object) -> None:
-            raise KeyboardInterrupt
-
-        previous_term = signal.signal(signal.SIGTERM, _on_sigterm)
+    stop = _Stop()
     first = True
-    try:
+    with stop.listening():
         while True:
             with runtime_lock(config.runtime_root):
                 if config.runtime_root != load_config(config_path).runtime_root:
@@ -492,7 +562,7 @@ def _serve_ui(
                     append_audit(store.path.parent, "human-ui", f"runtime_{runtime.result['action']}", "runner:runtime")
                 port = _ui_session(
                     root, config_path, config, store, registry, runtime, port,
-                    host=host, dispatch=dispatch, first=first, open_browser=open_browser, reload=restart,
+                    host=host, dispatch=dispatch, first=first, open_browser=open_browser, reload=restart, stop=stop,
                 )
                 review = store.review_enabled()
                 store.close()
@@ -522,9 +592,6 @@ def _serve_ui(
             runtime.result = {"id": identifier, "ok": failure is None, "action": operation.action}
             if failure:
                 runtime.result["error"] = failure
-    finally:
-        if previous_term is not None:
-            signal.signal(signal.SIGTERM, previous_term)
 
 
 def _chat(

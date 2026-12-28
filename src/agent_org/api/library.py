@@ -17,12 +17,12 @@ LOG = logging.getLogger(__name__)
 BUILT_IN = "org-skills"
 
 
-def _built_in(root: Path) -> list[dict[str, Any]]:
+def _built_in(root: Path, config_path: Path) -> list[dict[str, Any]]:
     """The skills that come with Agent Org. role.yaml says which roles use them."""
     used: dict[str, list[str]] = {}
-    for entry in api.roles(root):
+    for entry in api.roles(root, config_path):
         try:
-            for skill in api.role_definition(root, entry)[1]["skills"]:
+            for skill in api.role_definition(root, entry, config_path=config_path)[1]["skills"]:
                 used.setdefault(Path(skill["path"]).as_posix(), []).append(entry["id"])
         except (OSError, TypeError, ValueError, ValidationError, YAMLError) as error:
             LOG.warning("Could not read the skills of role %s: %s", entry["id"], error)
@@ -67,13 +67,13 @@ def listing(store: Board, root: Path, config_path: Path) -> list[dict[str, Any]]
     usage, schedules = store.schedules.tool_usage(), store.schedules.list()
     return [
         *(_row(item, usage, schedules) for item in Library(root, config_path).items()),
-        *({key: value for key, value in row.items() if key != "text"} for row in _built_in(root)),
+        *({key: value for key, value in row.items() if key != "text"} for row in _built_in(root, config_path)),
     ]
 
 
 def detail(store: Board, root: Path, config_path: Path, id: str) -> dict[str, Any] | None:
     if id.startswith(f"{BUILT_IN}/"):
-        return next((row for row in _built_in(root) if row["id"] == id), None)
+        return next((row for row in _built_in(root, config_path) if row["id"] == id), None)
     item = Library(root, config_path).get(id)
     if item is None:
         return None

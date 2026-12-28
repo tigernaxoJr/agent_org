@@ -143,7 +143,9 @@ def create_server(
         person: 公司設立專員, not 公司設立研究與進度追蹤. Include optional skill references in spec.role.skills.
         Status and version are assigned by the server.
         """
-        return save_role_proposal(spec, root=root, runtime_root=store.path.parent, who=role_id)
+        return save_role_proposal(
+            spec, root=root, runtime_root=store.path.parent, who=role_id, config_path=config_path,
+        )
 
     def create_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
         """Schedule work for an active execution role in a registered project.
@@ -365,7 +367,7 @@ def create_server(
         """Read a one-line summary of recorded provider capacity."""
         return api.capacity_summary(store.path.parent, root=root)
 
-    skills = load_skills(root, role) if "get_skill" in allowed else {}
+    skills = load_skills(root, role, config_path) if "get_skill" in allowed else {}
     library = Library(root, config_path)
     offered_library = set(tool_names(role_id, role["tools"]))
     visible = library.visible(role_id, project)

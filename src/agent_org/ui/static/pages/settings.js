@@ -31,6 +31,7 @@ const ACTION_LABEL = {
   resume_schedule: "恢復排程",
   end_schedule: "結束排程",
   propose_role: "提出職位草稿",
+  restore_role: "改用附的職位版本",
   propose_skill: "儲存技能或工具",
   assign_skill: "調整技能路徑",
   pause_skill: "暫停技能或工具",

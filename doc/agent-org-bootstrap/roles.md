@@ -8,7 +8,7 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 
 ### orchestrator（調度 AI）
 
-- **定位**：人類唯一對話窗口。負責拆解目標、查 `roles/registry.yaml`、建立看板任務卡、設定驗收標準。
+- **定位**：人類唯一對話窗口。負責拆解目標、查現有職位、建立看板任務卡、設定驗收標準。
 - **開卡時**：檢索相關歷史與教訓寫進卡片（[retrieval.md](retrieval.md)）；只寫需要的模型等級，不指定實際模型（[providers.md](providers.md)）。
 - **禁區**：不直接撰寫大量業務程式碼，不自行放行高風險變更，不得寫入 `roles/**`。
 - **缺職位處理**：用 `role-design` 的四題評估缺口，需要新職位時以 `propose_role` 提出草稿。
@@ -18,9 +18,9 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 ## 職位設計
 
 - **Phase 1 由人設計**：你搭配開發用的 agent，依 `org-skills/role-design/SKILL.md` 的原則產生職位包（`role.yaml`、`soul.md`）。
-- **Phase 2 提案**：只有 orchestrator 可以呼叫 `propose_role`。工具在副本上執行 `org validate` 的校驗，通過後才寫入職位包與 registry。重新提出同一草稿會遞增版本。人可在 UI 的職位頁核准，核准後才可派工。
+- **Phase 2 提案**：只有 orchestrator 可以呼叫 `propose_role`。工具先做與 `org validate` 相同的校驗，通過後才寫入職位包。重新提出同一草稿會遞增版本。人可在 UI 的職位頁核准，核准後才可派工。
 - **規則**：
-  1. 先比對 `registry.yaml`，能透過新增 skill 擴充既有職位，就不新增職位。
+  1. 先比對現有職位，能透過新增 skill 擴充既有職位，就不新增職位。
   2. 新職位必須通過 `schemas/role.schema.json` 驗證。
   3. 初始狀態為 `draft`，經人類核准後才轉為 `active` 可被派工。
 
@@ -60,6 +60,18 @@ Phase 1 的種子職位只有 orchestrator；其他職位由人依 `role-design`
 - **載入**：可用的項目以一行說明附在提示的變動部分。超過 12 項時，只列出與任務最相關的 8 項，其他用 `search_skills` 查詢。全文由 `get_skill` 取得。沒有 MCP 的 CLI 直接附上最相關的 3 份全文。
 - **途中執行**：看得到工具的職位可用 `run_tool(id, input)` 執行，結果直接回給該職位。輸入會蓋過工具的預設值，欄位說明在 `get_skill`。讀任務卡時只讀該任務所屬的專案，對話中則要指定專案。工具仍使用負責職位的權限，因此共用前要確認結果適合給範圍內的職位看。輸出上限 2 萬字。`needs_person` 不會自動開卡，由職位自己轉告。失敗時由職位自己做，不計入自動暫停，因為原因可能是輸入錯誤。沒有 MCP 的 CLI（目前是 agy）不能途中執行。
 - `get_skill`、`search_skills`、`run_tool`、`propose_skill` 每個職位都有，不用寫進 `role.yaml`，可用 `deny` 關閉。`assign_skill` 只給執行長。
+
+## 職位檔案放在哪裡
+
+| 位置 | 內容 | 誰會寫 |
+|---|---|---|
+| repo 的 `roles/<id>/` | 程式附的職位（執行長） | 只隨程式更新 |
+| `settings.db` 旁邊的 `roles/<id>/`：預設 `runner/roles/`，設了 `ORG_DATA_DIR` 就是 `<ORG_DATA_DIR>/roles/` | 你新增或修改的職位，不進版控 | 提案、核准、在網頁修改 |
+
+- 兩處合成一份名冊。有 `role.yaml` 的資料夾就是一個職位，資料夾名稱必須等於 `id`。同一個 `id` 以你的為準。
+- 修改程式附的職位時，系統會先複製一份到你的資料夾，再改那一份，版本接在原版後面：`7` 改成 `7.1`、`7.2`。
+- 程式之後附了新版，仍然使用你的版本。職位頁與 `org validate` 會提示有新版；在職位頁按「改用附的版本」才會換。你的檔案留在原資料夾，只有 `role.yaml` 改名為 `role.yaml.old`。
+- 舊版程式留下的職位不用搬：寫進 repo `roles/` 的照樣讀得到；複製到 `<ORG_DATA_DIR>/roles/` 而沒人改過的，不會蓋過程式附的新版。
 
 ## role.yaml 最小欄位規格
 
@@ -103,7 +115,7 @@ skills:
   - {path: org-skills/verification-gate}
 ```
 
-`routing.models` 以 `allowed_cli` 裡的 CLI 為鍵。每個 CLI 可設定 `model`（非空字串）或 `effort`（小寫英數與 `-`，例如 `low`、`xhigh`；可用值依 CLI 與模型而定，網頁上的選項取自 CLI 的模型清單）。覆寫優先於卡片與職位的等級對應，省略的欄位沿用等級預設。Runner 只會傳送 adapter 支援的 effort，並以選定的模型名稱比對額度群組。草稿與啟用職位都可在網頁調整路由，覆寫值存於本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`），職位版本號維持原值。
+`routing.models` 以 `allowed_cli` 裡的 CLI 為鍵。每個 CLI 可設定 `model`（非空字串）或 `effort`（小寫英數與 `-`，例如 `low`、`xhigh`；可用值依 CLI 與模型而定，網頁上的選項取自 CLI 的模型清單）。覆寫優先於卡片與職位的等級對應，省略的欄位沿用等級預設。Runner 只會傳送 adapter 支援的 effort，並以選定的模型名稱比對額度群組。草稿與啟用職位都可在網頁調整路由，覆寫值存於本機 `settings.db`（不改寫 `role.yaml`），職位版本號維持原值。
 
 `session` 區塊的語意見 [session.md](session.md)。
 

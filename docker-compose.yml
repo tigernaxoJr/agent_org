@@ -17,13 +17,16 @@ services:
       ORG_WORKSPACE_DIR: /workspace
       TZ: Asia/Taipei
     volumes:
-      # Persistent settings.db, approved roles/, and runtime directories (board.db, state.db, worktrees, logs).
+      # settings.db, your own roles/, and runtime directories (board.db, state.db, worktrees, logs).
       - agent-org-data:/data
-      # Persistent CLI logins and tool caches under /home/org (run `docker compose exec -it agent-org org login <cli>`).
+      # The CLIs that you install on the page, their logins and caches.
       - agent-org-home:/home/org
-      # Mount local Git repositories you want Agent Org to work on, then register them as /workspace/<repo>:
+      # Projects. To work on repositories of this computer, mount their folder instead (it must be
+      # writable for UID 1000), then register them as /workspace/<repo>:
       # - ./workspace:/workspace
+      - agent-org-workspace:/workspace
 
 volumes:
   agent-org-data:
   agent-org-home:
+  agent-org-workspace:

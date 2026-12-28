@@ -58,7 +58,6 @@ def spec():
 def org(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_org.config._temp_roots", set)
     root = tmp_path / "org"
-    entries = []
     for role_id in ("orchestrator", ROLE):
         role = {
             "id": role_id, "version": "1", "status": "active", "title": "Test role", "capabilities": [],
@@ -75,11 +74,6 @@ def org(tmp_path, monkeypatch):
         }
         (root / "roles" / role_id).mkdir(parents=True)
         (root / "roles" / role_id / "role.yaml").write_text(yaml.safe_dump(role), encoding="utf-8")
-        entries.append({
-            "id": role_id, "path": f"roles/{role_id}", "title": "Test role", "capabilities": [],
-            "status": "active", "version": "1", "model_tier": "medium", "preferred_cli": "codex",
-        })
-    (root / "roles" / "registry.yaml").write_text(yaml.safe_dump({"roles": entries}), encoding="utf-8")
     (root / "runner").mkdir()
     (root / "runner" / "config.yaml").write_text("runtime_root: ../../runtime\n", encoding="utf-8")
     store = Board(tmp_path / "runtime" / "board.db")

@@ -158,7 +158,9 @@ def ingest(
             except (OSError, TypeError, ValueError) as error:
                 notes.append(f"專案 {body.get('id')} 登記失敗：{error}")
         for spec in roles:
-            outcome = propose_role(spec, root=root, runtime_root=runtime, who=role["id"])
+            outcome = propose_role(
+                spec, root=root, runtime_root=runtime, who=role["id"], config_path=config,
+            )
             role_spec = spec.get("role") if isinstance(spec, dict) else None
             role_spec = role_spec if isinstance(role_spec, dict) else {}
             name = role_spec.get("id")

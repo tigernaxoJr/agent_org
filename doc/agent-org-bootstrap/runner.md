@@ -5,7 +5,7 @@
 - **憑證隔離**：不同 CLI provider（codex / claude / agy）使用獨立設定目錄或環境變數分桶，避免平行執行互蓋 token 或鎖檔。同一 provider 的多個實例**共用一個**設定目錄：session 存放在設定目錄中，若每個實例各用一個目錄，session 就只能回到原目錄 resume（實測 3 個實例平行共用無衝突）。
 - **伺服器的密碼不外流**：Runner 與網頁啟動的程式（AI CLI、專案指令、git、登入與安裝指令）拿不到伺服器自己的密碼，也就是名稱以 `ORG_` 開頭並含有 `PASSWORD`、`SECRET`、`TOKEN` 或 `KEY` 的環境變數。同一個系統使用者仍讀得到 `.env` 檔，所以多人共用時請用[多租戶模式](tenants.md)。
 - **純非互動模式**：啟動參數必須停用互動確認、設定明確 timeout。CLI 標準輸入只用來送提示詞，送完即關閉。Windows 上 CLI 隨 Runner 結束，也收不到終端機的 Ctrl+C，只由 Runner 中止。卡片執行保存 stdout/stderr，對話只將訊息與卡片關聯寫入看板資料庫。
-- **併發守門**：依 provider 設定同時執行上限，超限任務留在 `queued`。
+- **併發守門**：`max_concurrency` 限制同時執行的卡片總數（可在網頁設定調整），超限任務留在 `queued`。
 - **Workspace 隔離**：執行寫入類任務時，一律在獨立 Git worktree 或工作目錄進行，禁止多個 Agent 同時寫入同一個 working tree。
 - **職位的 cwd 一律在 runtime 目錄**：每次執行使用 `<runtime_root>/runs/<run_id>/`；寫入類任務使用 `<runtime_root>/worktrees/` 下目標 repo 的 worktree。**不在 org repo 內**，原因：
   - `roles/<職位>/` 是職位定義，不是工作目錄；職位不得讀寫自己的定義。
@@ -25,7 +25,7 @@ orchestrator 是唯一對人的職位。預設入口是網頁對話，`org chat`
 
 每輪由 Runner 組裝職位指示，提供當下登記的專案 ID 和啟用的職位 ID，接上該職位允許的看板工具，再以無頭模式執行。相同職位版本、provider、profile 和模型且快取未過期時可接續 session。切換組合、快取過期或使用者開新 session 時，從最近對話擷取交接摘要。達到壓縮輪替門檻時沿用 Runner 的摘要流程。對話用量和配額觀察與卡片執行共用記錄方式。
 
-一體啟動時，派工和 UI 共用一個行程。收到 Ctrl+C 先停派工，不再接受新的對話、開卡與其他寫入，等執行中的卡片與對話收尾再關閉伺服器；第二次 Ctrl+C 會中斷執行中的 CLI，卡片放回 `queued` 且不計打回次數。這只影響這次執行，下次啟動照常派工。`org stop` 與網頁的派工開關才會保存停止旗標，重新允許派工時清除。新增專案會在下一輪派工載入。
+一體啟動時，派工和 UI 共用一個行程。收到 Ctrl+C 先停派工，不再接受新的對話、開卡與其他寫入，等執行中的卡片與對話收尾再關閉伺服器；第二次 Ctrl+C 會中斷執行中的 CLI，卡片放回 `queued` 且不計打回次數；第三次直接結束行程。Ctrl+Break 與 `SIGTERM` 的效果相同，0.5 秒內連續收到的算同一次，因為終端機與 `uv` 可能各送一次。這只影響這次執行，下次啟動照常派工。`org stop` 與網頁的派工開關才會保存停止旗標，重新允許派工時清除。新增專案會在下一輪派工載入。
 
 Phase 1 已實作 Runner 與 orchestrator。使用者在本 repo 開 CLI 並請它讀 `AGENTS.md` 時，該 agent 的身分是開發者。
 
@@ -66,7 +66,7 @@ Runner 依卡片 lease、`state.db` 的專案路徑鎖、session lease 的順序
 - 每次執行前確認 worktree 完整。建立到一半、資料夾被刪、留有 `index.lock` 或未完成的 rebase 時自動修復或重建。沒有 checkout 到的檔案不會被當成刪除；補不回來時（例如被同名檔案擋住）不啟動執行者，卡片轉 `blocked` 並列出檔案。
 - Runner 中途結束後，驗收或合併接續時要先還原 worktree。當時未提交的檔案可能是人改的，會先複製到 `runs/<run_id>/uncommitted/<n>/`，不納入卡片。
 - 卡片轉 `blocked` 前，未提交的變更會存成 `WIP` commit 留在卡片分支（不經過 hook）。存不進去時（子目錄自帶 `.git`，或有衝突還沒決定）保留 worktree，並在每次維護時再試。
-- 刪除時先由程式刪檔案，再移除 Git 的登記，不使用會走進 junction 的 `git worktree remove`。因權限問題無法刪除時，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
+- 刪除時先由程式刪檔案，再用 `git worktree remove` 移除登記。順序不能反過來，因為它會走進 junction，刪掉指向的內容。因權限問題無法刪除時，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
 - 提交結果時列出的 `artifacts` 會複製到 `runs/<run_id>/artifacts/`，不隨 worktree 消失。重建 worktree 後，缺少的 artifact 從這裡放回去再檢查。
 
 ### 合併

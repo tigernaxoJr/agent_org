@@ -9,13 +9,12 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -44,15 +43,15 @@ from agent_org.api.requests import REQUEST_ID
 from agent_org.api.schedules import check_target, prepare_schedule
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
-from agent_org.config import load_config, load_effective_projects, read_yaml
+from agent_org.config import load_config, load_effective_projects
 from agent_org.library import Library
 from agent_org.roles_admin import (
     ROLE_ID,
     append_audit,
-    atomic_write,
-    next_version,
+    changed_version,
     publish,
-    registry_text,
+    replace_file,
+    role_error,
     role_registry_lock,
 )
 from agent_org.runner.chat import Chat, ChatBusy, ChatRefused
@@ -64,12 +63,11 @@ from agent_org.runtime_admin import (
     RuntimeRefused,
     failure_text,
 )
-from agent_org.settings import SettingsStore, roles_dir
+from agent_org.settings import SettingsStore, role_revision, roles_dirs
 from agent_org.state import provider_records
 from agent_org.validation import (
     card_error,
     validate_card,
-    validate_files,
     validate_role,
 )
 
@@ -95,6 +93,7 @@ _ACTIONS = {
     "approve_role",
     "set_role_routing",
     "edit_role",
+    "restore_role",
     "propose_role",
     "unblock_card",
     "accept_card",
@@ -138,7 +137,6 @@ _ACTIONS = {
     "pin_attachment",
     "cleanup_artifacts",
 }
-_ABSOLUTE = re.compile(r"(?:\b[A-Z]:[/\\]|(?<![\w/])/)[^\s\"'<>]*", re.IGNORECASE)
 
 # Starts `org login` in a new console window and returns True, or returns False when the
 # platform has no such window; the UI then shows the command for the person to run.
@@ -168,51 +166,19 @@ def _console_launcher(command: list[str], cwd: Path) -> bool:
     return True
 
 
-def _replace_line(text: str, pattern: str, replacement: str | Callable[[re.Match[str]], str]) -> str:
-    updated, count = re.subn(pattern, replacement, text, count=2, flags=re.MULTILINE)
-    if count != 1:
+def _rewrite(definition: str, **changes: str) -> str:
+    """Change single lines of a role.yaml and keep the rest of the text, with its comments."""
+    expected = yaml.safe_load(definition)
+    text = definition
+    for key, value in changes.items():
+        line = f"{key}: {json.dumps(value, ensure_ascii=False)}".replace("\\", r"\\")
+        text, count = re.subn(rf"^{key}:.*$", line, text, count=2, flags=re.MULTILINE)
+        if count != 1:
+            raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+        expected[key] = value
+    if yaml.safe_load(text) != expected:
         raise ActionError(409, "無法安全改寫檔案，請手動修改。")
-    return updated
-
-
-def _registry_status(text: str, role_id: str, status: str) -> str:
-    lines = text.splitlines(keepends=True)
-    start = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if re.fullmatch(
-                rf"(\s*)-\s+id:\s*[\"']?{re.escape(role_id)}[\"']?\s*(#.*)?",
-                line.rstrip("\r\n"),
-            )
-        ),
-        None,
-    )
-    if start is None:
-        raise ActionError(409, "無法安全改寫 registry，請手動修改。")
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    for i in range(start + 1, len(lines)):
-        line = lines[i].rstrip("\r\n")
-        stripped = line.strip()
-        if (
-            stripped
-            and not stripped.startswith("#")
-            and len(line) - len(line.lstrip()) <= indent
-        ):
-            break
-        if re.fullmatch(r"\s+status:\s*[\"']?draft[\"']?\s*(#.*)?", line):
-            lines[i] = re.sub(
-                r"(status:\s*)[\"']?draft[\"']?", rf"\g<1>{status}", lines[i]
-            )
-            return "".join(lines)
-    raise ActionError(409, "無法安全改寫 registry，請手動修改。")
-
-
-def _same_except(before: object, after: object, change: Callable[[Any], None]) -> None:
-    expected = json.loads(json.dumps(before))
-    change(expected)
-    if json.loads(json.dumps(after)) != expected:
-        raise ActionError(409, "無法安全改寫檔案，請手動修改。")
+    return text
 
 
 def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -353,7 +319,7 @@ class Actions:
         return {
             "schedules": self.store.schedules.list(project),
             "roles": [
-                {"id": role["id"], "title": role["title"]} for role in api.roles(self.root)
+                {"id": role["id"], "title": role["title"]} for role in api.roles(self.root, self.config_path)
                 if role["status"] == "active" and role["id"] != "orchestrator"
             ],
             "tools": [
@@ -543,6 +509,8 @@ class Actions:
                 return self.set_role_routing(parts[1], body)
             if len(parts) == 3 and parts[0] == "roles" and parts[2] == "definition":
                 return self.edit_role(parts[1], body)
+            if len(parts) == 3 and parts[0] == "roles" and parts[2] == "restore":
+                return self.restore_role(parts[1])
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "unblock":
                 return self.unblock(parts[1], body.get("note"))
             if len(parts) == 3 and parts[0] == "cards" and parts[2] == "accept":
@@ -827,12 +795,10 @@ class Actions:
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
             raise ActionError(400, "職位 ID 格式不正確。")
-        with role_registry_lock(self.store.path.parent) as acquired:
-            if not acquired:
-                raise ActionError(409, "職位總表正在更新，請稍後重試。")
+        with self._changing_roles():
             result = self._approve_role(role_id)
         # Outside the lock, because the orchestrator may propose the next role at once.
-        title = next((entry.get("title") for entry in api.roles(self.root) if entry.get("id") == role_id), role_id)
+        title = self._role_entry(role_id)["title"]
         request = None
         # Nobody waits for a draft that came with the program, so approving it is not worth a turn.
         asked = any(
@@ -854,11 +820,8 @@ class Actions:
         return self._set_role_routing(role_id, body)
 
     def _set_role_routing(self, role_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        entries = api.roles(self.root)
-        entry = next((item for item in entries if item.get("id") == role_id), None)
-        if entry is None:
-            raise ActionError(404, "registry 裡沒有這個職位。")
-        if entry.get("status") not in ("draft", "active"):
+        entry = self._role_entry(role_id)
+        if entry["status"] not in ("draft", "active"):
             raise ActionError(409, "只有草稿與啟用的職位可以調整路由。")
         try:
             _, role = api.role_definition(self.root, entry, config_path=self.config_path)
@@ -887,142 +850,82 @@ class Actions:
                 raise ActionError(400, f"職稱須為 1 至 {ROLE_TITLE_LIMIT} 個字，不能換行。")
             if role_id == "orchestrator":
                 raise ActionError(400, "執行長的職稱是固定的。")
+        with self._changing_roles():
+            return self._edit_role(role_id, title, soul, body.get("revision"))
+
+    def restore_role(self, role_id: str) -> dict[str, Any]:
+        """Use the version that comes with the program again instead of the person's older one."""
+        with self._changing_roles():
+            entry = self._role_entry(role_id)
+            version = api.shipped_version(self.root, entry, self.config_path)
+            if version is None:
+                raise ActionError(409, "這個職位沒有附新的版本。")
+            # A folder without role.yaml is not a role. The person's files stay in it.
+            replace_file(entry["path"] / "role.yaml", entry["path"] / "role.yaml.old")
+            self._audit("restore_role", f"role:{role_id}", version=version)
+        return {"ok": True, "role": role_id, "version": version}
+
+    @contextmanager
+    def _changing_roles(self) -> Iterator[None]:
         with role_registry_lock(self.store.path.parent) as acquired:
             if not acquired:
                 raise ActionError(409, "職位總表正在更新，請稍後重試。")
             try:
-                return self._edit_role(role_id, title, soul, body.get("revision"))
+                yield
             except (OSError, KeyError, TypeError, ValueError, ValidationError, yaml.YAMLError) as error:
-                LOG.exception("Could not edit role %s", role_id)
+                LOG.exception("Could not change a role")
                 raise ActionError(409, "無法安全改寫這個職位的檔案，沒有寫入任何變更。") from error
 
+    def _role_entry(self, role_id: str) -> dict[str, Any]:
+        entry = next((entry for entry in api.roles(self.root, self.config_path) if entry["id"] == role_id), None)
+        if entry is None:
+            raise ActionError(404, "找不到這個職位。")
+        return entry
+
     def _edit_role(self, role_id: str, title: str | None, soul: str, revision: object) -> dict[str, Any]:
-        current = api.role_document(self.root, role_id)
-        if current is None:
-            raise ActionError(404, "registry 裡沒有這個職位。")
-        if current["status"] not in ("draft", "active"):
+        entry = self._role_entry(role_id)
+        if entry["status"] not in ("draft", "active"):
             raise ActionError(409, "只有草稿與啟用的職位可以修改。")
-        if revision != current["revision"]:
+        current = api.role_document(self.root, role_id, config_path=self.config_path)
+        if current is None or revision != current["revision"]:
             raise ActionError(409, "這個職位在你編輯時已經更新過。請先複製你的內容，重新打開後再改。")
         title = title or current["title"]
         if (title, soul) == (current["title"], current["soul"]):
             return {"ok": True, "role": role_id, "version": current["version"], "revision": current["revision"]}
-        roles_root = roles_dir(self.root)
-        registry_path = roles_root / "registry.yaml"
-        original = registry_path.read_text(encoding="utf-8")
-        registry = yaml.safe_load(original)
-        index = next(i for i, entry in enumerate(registry["roles"]) if entry["id"] == role_id)
-        entry = registry["roles"][index]
-        folder = (roles_root.parent / entry["path"]).resolve()
-        definition = (folder / "role.yaml").read_text(encoding="utf-8")
-        version = next_version(current["version"])
-        updated = _replace_line(definition, r"^version:.*$", lambda _: f'version: "{version}"')
-        if title != current["title"]:
-            updated = _replace_line(
-                updated, r"^title:.*$", lambda _: f"title: {json.dumps(title, ensure_ascii=False)}",
-            )
-        _same_except(
-            yaml.safe_load(definition), yaml.safe_load(updated),
-            lambda value: value.update(title=title, version=version),
-        )
-        entry["version"] = version
-        if title != current["title"]:
-            entry["title"] = title
-        listing = registry_text(original, registry, index)
-        # The text goes first: a run that starts in between must not pair the new version with the old text.
-        changes = {folder / "soul.md": soul, folder / "role.yaml": updated, registry_path: listing}
-        with tempfile.TemporaryDirectory(prefix="org-role-") as scratch:
-            copy = Path(scratch)
-            shutil.copytree(roles_root, copy / "roles")
-            for path, text in changes.items():
-                (copy / path.relative_to(roles_root.parent)).write_text(text, encoding="utf-8")
-            details = [self._clean(error, copy) for error in validate_files(copy, [])]
-        if details:
-            raise ActionError(422, "修改後的職位沒有通過檢查，沒有寫入任何變更。", details)
-        publish(changes, self.store.path.parent, role_id, version, who=self.who, action="edit_role")
-        return {"ok": True, "role": role_id, "version": version, "revision": api.role_revision(updated, soul)}
+        changes = {"title": title} if title != current["title"] else {}
+        version, updated = self._publish_role(entry, changes, soul, "edit_role")
+        return {"ok": True, "role": role_id, "version": version, "revision": role_revision(updated, soul)}
 
     def _approve_role(self, role_id: str) -> dict[str, Any]:
-        roles_root = roles_dir(self.root)
-        registry_path = roles_root / "registry.yaml"
-        registry = read_yaml(registry_path)
-        entries = registry.get("roles") if isinstance(registry, dict) else None
-        entry = next(
-            (
-                e
-                for e in entries or []
-                if isinstance(e, dict) and e.get("id") == role_id
-            ),
-            None,
-        )
-        if entry is None:
-            raise ActionError(404, "registry 裡沒有這個職位。")
-        if entry.get("status") != "draft":
+        entry = self._role_entry(role_id)
+        if entry["status"] != "draft":
             raise ActionError(409, "只有草稿職位可以核准。")
-        role_path = (roles_root.parent / str(entry.get("path", "")) / "role.yaml").resolve()
-        if not role_path.is_relative_to(roles_root) or not role_path.is_file():
-            raise ActionError(409, "找不到這個職位的 role.yaml。")
-        role_text = role_path.read_text(encoding="utf-8")
-        registry_text = registry_path.read_text(encoding="utf-8")
-        new_role = _replace_line(
-            role_text,
-            r"^(status:\s*)[\"']?draft[\"']?(?=\s*(?:#.*)?$)",
-            r"\g<1>active",
-        )
-        new_registry = _registry_status(registry_text, role_id, "active")
-        _same_except(
-            read_yaml(role_path),
-            yaml.safe_load(new_role),
-            lambda value: value.update(status="active"),
-        )
-
-        def activate(value: Any) -> None:
-            for item in value["roles"]:
-                if item.get("id") == role_id:
-                    item["status"] = "active"
-
-        _same_except(registry, yaml.safe_load(new_registry), activate)
-
-        self._write_role_pair(
-            role_path, role_text, new_role, registry_path, new_registry,
-            "核准後的職位定義沒有通過 org validate，未寫入。",
-        )
-        self._audit("approve_role", f"role:{role_id}", version=entry.get("version"))
+        self._publish_role(entry, {"status": "active"}, None, "approve_role")
         return {"ok": True, "role": role_id, "status": "active"}
 
-    def _write_role_pair(
-        self, role_path: Path, role_text: str, new_role: str, registry_path: Path,
-        new_registry: str, invalid: str,
-    ) -> None:
-        roles_root = roles_dir(self.root)
-        relative = role_path.relative_to(roles_root.parent)
-        with tempfile.TemporaryDirectory(prefix="org-role-") as scratch:
-            copy = Path(scratch)
-            shutil.copytree(roles_root, copy / "roles")
-            (copy / relative).write_text(new_role, encoding="utf-8")
-            (copy / "roles" / "registry.yaml").write_text(
-                new_registry, encoding="utf-8"
-            )
-            errors = validate_files(copy, [])
-            details = [self._clean(error, copy) for error in errors]
-        if details:
-            raise ActionError(422, invalid, details)
-        atomic_write(role_path, new_role)
+    def _publish_role(
+        self, entry: dict[str, Any], changes: dict[str, str], soul: str | None, action: str,
+    ) -> tuple[str, str]:
+        """Save a changed role in the person's own folder. Returns its version and its role.yaml."""
+        own, _ = roles_dirs(self.root, self.config_path)
+        version = entry["version"]
+        # An approved draft is what the person read, so it keeps its number unless it moves to the own folder.
+        if soul is not None or entry["path"].parent != own:
+            version = changed_version(entry, own)
+        definition = (entry["path"] / "role.yaml").read_text(encoding="utf-8")
+        updated = _rewrite(definition, **changes, **({"version": version} if version != entry["version"] else {}))
         try:
-            atomic_write(registry_path, new_registry)
-        except BaseException:
-            atomic_write(role_path, role_text)
-            raise
-
-    def _clean(self, error: str, base: Path) -> str:
-        for prefix in (
-            str(base),
-            base.as_posix(),
-            str(self.root),
-            self.root.as_posix(),
-        ):
-            error = error.replace(prefix + os.sep, "").replace(prefix + "/", "")
-        return _ABSOLUTE.sub("[path]", error.replace("\\", "/"))[:300]
+            validate_role(yaml.safe_load(updated))
+        except ValidationError as error:
+            raise ActionError(
+                422, "這個職位的設定沒有通過檢查，沒有寫入任何變更。修正 role.yaml 後可以先用 org validate 檢查。",
+                [role_error(entry["id"], error)[:300]],
+            ) from error
+        files = {"role.yaml": updated} if soul is None else {"soul.md": soul, "role.yaml": updated}
+        publish(
+            files, own / entry["id"], entry["path"], self.store.path.parent, version, who=self.who, action=action,
+        )
+        return version, updated
 
     def unblock(self, card_id: str, note: object) -> dict[str, Any]:
         if not _CARD_ID.fullmatch(card_id):

@@ -12,7 +12,7 @@ Phase 1 由人搭配開發 agent 使用本 skill；之後 role-architect 職位�
 
 **寫程式不是職位。** agent 天生會寫程式，每個執行職位需要改程式時都自己改（在自己的 worktree、經 Runner 驗收）。職位依**職責**劃分（負責哪個領域、交付什麼），不要設「開發者」「工程師」這類只代表寫程式能力的職位。
 
-先比對 `roles/registry.yaml`。以下四題**至少一題答「是」**才新增職位；全部答「否」就改為替既有職位加 skill。
+先比對現有職位（`role_directory`）。以下四題**至少一題答「是」**才新增職位；全部答「否」就改為替既有職位加 skill。
 
 | 問題 | 答「是」的例子 |
 |---|---|
@@ -67,7 +67,7 @@ soul 只回答三件事，其餘都是多餘的：
 
 ## 新職位檢查清單
 
-- [ ] 已查 `registry.yaml`，沒有能加 skill 解決的既有職位
+- [ ] 已比對現有職位，沒有能加 skill 解決的
 - [ ] 四題至少一題答「是」，理由寫在 `role_request` 或提交說明
 - [ ] 不是能寫成腳本的工作
 - [ ] soul.md 有輸入、輸出、完成條件、邊界，且約 100 行內
@@ -77,7 +77,6 @@ soul 只回答三件事，其餘都是多餘的：
 - [ ] `session` 區塊已設（`max_idle_seconds`、`auto_compact_tokens`）
 - [ ] `title` 是職稱，唸起來像一個人的頭銜（「公司設立專員」），不是任務或職責清單（「公司設立研究與進度追蹤」）
 - [ ] `status: draft`、`version` 已填；schema 驗證通過
-- [ ] 已加入 `registry.yaml`（狀態 `draft`）
 - [ ] 已寫 `verify` 區塊，能自動檢查的條件放在 `checks`，不放入 `rubric`
 
 ## role.yaml 範本

@@ -1,6 +1,24 @@
+import os
+
 import pytest
 
+from agent_org.adapters.registry import PROVIDERS
 from agent_org.board import Board
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_installed_cli(tmp_path_factory):
+    """Hide the CLIs of this computer, because a test must never act with a person's account."""
+    folder = tmp_path_factory.mktemp("clis")
+    for name in PROVIDERS:
+        if os.name == "nt":
+            (folder / f"{name}.cmd").write_text("@exit /b 127\n", encoding="utf-8")
+        else:
+            (folder / name).write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+            (folder / name).chmod(0o755)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", os.pathsep.join((str(folder), os.environ["PATH"])))
+        yield
 
 
 @pytest.fixture

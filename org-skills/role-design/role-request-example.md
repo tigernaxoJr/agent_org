@@ -16,5 +16,5 @@ context:
 acceptance:
   - "roles/code-reviewer/ 的 role.yaml 通過 schemas/role.schema.json"
   - "tools.deny 含 write_repo、write_roles、destructive_shell"
-  - "registry.yaml 登記為 draft"
+  - "以 draft 提出，等人核准"
 ```

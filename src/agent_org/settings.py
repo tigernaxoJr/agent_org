@@ -5,17 +5,16 @@ registered projects, role routing overrides) out of git-tracked YAML templates a
 separate from individual runtime directories so runtimes can be switched or deleted
 without losing configuration.
 
-Set ``ORG_DATA_DIR`` (for example ``/data`` in Docker) to store ``settings.db`` and
-the default runtime under one mountable directory.
+Set ``ORG_DATA_DIR`` (for example ``/data`` in Docker) to store ``settings.db``, the
+person's own roles and the default runtime under one mountable directory.
 """
 
 import json
 import os
-import shutil
 import sqlite3
-import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -61,31 +60,49 @@ def settings_path(config_path: Path) -> Path:
     return config_path.resolve().parent / "settings.db"
 
 
-def roles_dir(root: Path) -> Path:
-    """Return the active roles directory.
+def roles_dirs(root: Path, config_path: Path | None = None) -> tuple[Path, Path]:
+    """The directory of the person's own roles, beside settings.db, and that of the program.
 
-    When ``ORG_DATA_DIR`` is set, roles live in ``<ORG_DATA_DIR>/roles`` (seeded once
-    from ``<root>/roles`` when missing) so container rebuilds preserve approved roles.
+    Only the first one is ever written, so an update of the program can replace the second.
     """
-    base = data_dir()
-    if base is None:
-        return (root / "roles").resolve()
-    target = (base / "roles").resolve()
-    seed = (root / "roles").resolve()
-    if not target.exists() and seed.is_dir():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        staged = Path(tempfile.mkdtemp(prefix=".roles-seed-", dir=target.parent))
-        try:
-            shutil.copytree(seed, staged, dirs_exist_ok=True)
-            try:
-                staged.rename(target)
-            except OSError:
-                if not target.is_dir():
-                    raise
-        finally:
-            if staged.exists():
-                shutil.rmtree(staged, ignore_errors=True)
-    return target
+    own = settings_path(config_path or root / "runner" / "config.yaml").with_name("roles")
+    return own.resolve(), (root / "roles").resolve()
+
+
+def role_revision(definition: str, soul: str) -> str:
+    return sha256(f"{definition}\0{soul}".encode()).hexdigest()
+
+
+# Earlier versions copied the program's roles into ORG_DATA_DIR once and never updated them.
+# These are the revisions they can have copied. The list is complete: nothing is copied any more.
+_COPIED = (
+    "7ed7663eb2a7938e", "9108534b4bb42225", "442a9c20163634b2", "7675a824c46f67d3", "474fffbcb49fc84f",
+)
+
+
+def _is_copy(folder: Path, shipped: Path) -> bool:
+    """Whether nobody changed this copy of a role of the program."""
+    try:
+        if {path.name for path in folder.iterdir()} != {"role.yaml", "soul.md"}:
+            return False
+        copy, current = (
+            role_revision(*((base / name).read_text(encoding="utf-8") for name in ("role.yaml", "soul.md")))
+            for base in (folder, shipped)
+        )
+    except (OSError, ValueError):
+        return False
+    return copy == current or copy.startswith(_COPIED)
+
+
+def role_folders(root: Path, config_path: Path | None = None) -> dict[str, Path]:
+    """The folder of every role by its id. The person's own version of a role comes first."""
+    own, shipped = roles_dirs(root, config_path)
+    folders = {path.parent.name: path.parent for path in sorted(shipped.glob("*/role.yaml"))}
+    for path in sorted(own.glob("*/role.yaml")):
+        folder = path.parent
+        if folder.name not in folders or not _is_copy(folder, folders[folder.name]):
+            folders[folder.name] = folder
+    return folders
 
 
 class SettingsStore:

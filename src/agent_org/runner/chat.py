@@ -342,7 +342,7 @@ class Chat:
         return load_effective_projects(self.root, self.config_path)
 
     def _context(self, *, include_schedules: bool = False) -> str:
-        roles = api.roles(self.root)
+        roles = api.roles(self.root, self.config_path)
         return json.dumps({
             "current_local_time": datetime.now().astimezone().isoformat(timespec="minutes"),
             "default_schedule_timezone": os.environ.get("TZ") or None,
@@ -453,7 +453,7 @@ class Chat:
             earlier_ids = [item for item in earlier_ids if att.attachment_file(self.store, item)]
             staged = att.stage_inputs(self.store, [*earlier_ids, *attachment_ids], workdir)
             staged_inputs = [item for item in staged if item["id"] in attachment_ids]
-            skills = load_skills(self.root, role)
+            skills = load_skills(self.root, role, self.config_path)
             for skill in skills.values():
                 if skill.preload:
                     self.store.record_skill(_ROLE, run_id, skill.log_entry(), card_id=None)

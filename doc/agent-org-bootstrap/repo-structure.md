@@ -4,7 +4,7 @@
 
 分成三塊：**org repo** 放有版控的程式與預設定義，**本機設定（`settings.db`）** 放這台機器或容器透過 UI／API 調整的設定，**runtime 目錄**放執行期狀態。三者分開，是為了：
 
-- 搬卡、寫 session 表、調整 UI 設定或登記本機專案都不會在 git 裡產生變動。
+- 搬卡、寫 session 表、調整 UI 設定、登記本機專案或核准職位都不會在 git 裡產生變動，更新程式時不會衝突。
 - 刪除或切換 runtime 不會遺失已登記的專案清單、並發上限或職位路由覆寫。
 - 職位執行時的 cwd 不在 org repo 內，不會讀到或改到職位定義與 repo 的 `AGENTS.md`（見 [runner.md](runner.md)）。
 
@@ -15,10 +15,17 @@
 ├── AGENTS.md                    # 給在本 repo 工作的 agent：只放共用規則，並依任務指向下列其一；職位執行時不會讀到
 ├── .agents/skills/              # 給在本 repo 工作的 agent（不是給職位），放在跨供應商的標準 skill 目錄；執行與開發分開，避免交叉汙染
 │   ├── run-agent-org/SKILL.md   # 搭建、啟動、排除啟動問題；不改 repo
+│   ├── operate-agent-org/SKILL.md  # 透過 API 交辦工作、查進度
 │   └── develop-agent-org/SKILL.md  # 開發規則：提案、文件結構、測試、Git
+├── src/agent_org/               # 程式
+├── tests/                       # 測試
+├── scripts/                     # 展示用的假資料與假對話
+├── k8s/、Dockerfile、docker-compose*.yml  # 容器與叢集部署
 ├── doc/                         # 規格文件：doc/<名稱>/<名稱>.md（精簡主檔）+ 細節檔
 │   ├── agent-org-bootstrap/     # 架構與啟動規格
-│   └── phase1-plan/             # Phase 1 實作計畫（checklist）
+│   ├── setup/                   # 安裝與排除問題
+│   ├── e2e-audit/               # 端到端檢查的情境與結果
+│   └── phase1-plan/、phase2-plan/  # 各階段實作計畫（checklist）
 ├── proposal/                    # 修訂提案：proposal/<編號-名稱>/<名稱>.md + 相關資料（實驗腳本等）
 ├── schemas/                     # 組織層級的契約（不屬於任何職位）
 │   ├── role.schema.json         # 職位包格式
@@ -30,8 +37,8 @@
 │   │   └── SKILL.md
 │   └── verification-gate/
 │       └── SKILL.md
-├── roles/                       # 職位定義（職務說明書，不是工作目錄）
-│   ├── registry.yaml            # 職位總表（名稱、能力標籤、預設 CLI/模型、版本、狀態）
+├── roles/                       # 程式附的職位定義（職務說明書，不是工作目錄）
+│   ├── registry.yaml            # 舊的職位總表，已不使用；內容不可更動，否則改過它的舊安裝無法 git pull
 │   └── orchestrator/            # 種子職位：調度 AI（唯一對人窗口）
 │       ├── role.yaml
 │       ├── soul.md
@@ -40,10 +47,10 @@
     ├── config.yaml              # 預設並發上限、timeout、額度門檻、預設 runtime 目錄路徑
     ├── projects.yaml            # 預設專案清單範本（UI／API 登記的專案存於 settings.db）
     ├── providers.yaml           # 模型目錄（政策）：允許的模型、等級對應（見 providers.md）
-    ├── adapters/                # 供應商差異只放這裡（見 cli-adapters.md）
-    │   ├── <cli>.yaml           # 能力 manifest：指令、解析方式、驗證版本
-    │   └── tests/               # 契約測試
-    └── README.md
+    ├── roles/                   # 你新增或修改的職位（執行時建立，不進版控，見 roles.md）
+    └── adapters/                # 供應商差異只放這裡（見 cli-adapters.md）
+        ├── <cli>.yaml           # 能力 manifest：指令、解析方式、驗證版本
+        └── tests/               # 契約測試
 ```
 
 ## 本機設定資料庫（`settings.db`，不進版控）
@@ -57,8 +64,9 @@
 
 位置規則：
 
-- 設定環境變數 `ORG_DATA_DIR`（例如 Docker 掛載 `/data`）時，位於 `<ORG_DATA_DIR>/settings.db`，預設 runtime 為 `<ORG_DATA_DIR>/runtime`（此時即使沒有 `config.yaml` 也可啟動），可寫職位目錄也會自動初始化於 `<ORG_DATA_DIR>/roles`（由 repo 的 `roles/` 複製種子職位），重建容器不遺失核准的新職位。
-- 未設定 `ORG_DATA_DIR` 時，位於 `--config` 同目錄的 `settings.db`（預設為 `runner/settings.db`，已由 `.gitignore` 忽略）。
+- 設定環境變數 `ORG_DATA_DIR`（例如 Docker 掛載 `/data`）時，位於 `<ORG_DATA_DIR>/settings.db`，預設 runtime 為 `<ORG_DATA_DIR>/runtime`（此時即使沒有 `config.yaml` 也可啟動），你新增或修改的職位位於 `<ORG_DATA_DIR>/roles`，重建容器不會遺失。
+- 未設定 `ORG_DATA_DIR` 時，位於 `--config` 同目錄的 `settings.db` 與 `roles/`（預設在 `runner/`，已由 `.gitignore` 忽略）。
+- 職位的兩個來源怎麼合併、更新時以誰為準，見 [roles.md](roles.md#職位檔案放在哪裡)。
 
 ## Runtime 目錄（repo 外，路徑由 `settings.db`、`ORG_DATA_DIR` 或 `runner/config.yaml` 決定，不進版控）
 
@@ -70,12 +78,13 @@
 ├── index/knowledge.db           # 知識檢索索引（衍生資料；可整個刪除重建）
 ├── runs/<run_id>/               # 每次執行的工作目錄（職位的 cwd）與 run log
 ├── artifacts/                   # 職位產出與交接摘要
+├── attachments/                 # 人在對話與工作中附上的檔案
 └── worktrees/                   # 目標 repo 的 worktree（寫入類任務）
 ```
 
 另有 `audit.jsonl` 和各種鎖用的小目錄（`locks/`、`chat/`、`merge/`、`projects/`、`role-admin/`）。使用中的鎖檔 `.<runtime 名稱>.lock` 放在 runtime 旁邊，因此上層目錄要能寫入；刪除 runtime 後它會留下，可以重複使用。
 
-刪除 runtime 時只接受上列項目，有其他內容就拒絕；在 runtime 裡新增檔案或目錄時，要一併加進 `runtime_admin.py` 的清單。worktree 先由程式刪檔案，再用 `git worktree prune` 移除登記，因為 Git for Windows 會連 junction 指向的內容一起刪掉。
+刪除 runtime 時只接受上列項目，有其他內容就拒絕；在 runtime 裡新增檔案或目錄時，要一併加進 `runtime_admin.py` 的清單。worktree 先由程式刪檔案，再用 `git worktree remove --force --force` 移除登記，因為 Git for Windows 會連 junction 指向的內容一起刪掉。
 
 ## 文件慣例
 

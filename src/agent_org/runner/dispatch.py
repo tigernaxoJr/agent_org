@@ -94,7 +94,7 @@ from agent_org.runner.worktree import (
     safe_component,
     short_list,
 )
-from agent_org.settings import SettingsStore, roles_dir
+from agent_org.settings import SettingsStore, role_folders
 from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
@@ -436,7 +436,7 @@ class Runner:
 
     def _role_name(self, role_id: str) -> str:
         try:
-            entries = api.roles(self.root)
+            entries = api.roles(self.root, self.config_path)
             return next(
                 (str(row["title"]) for row in entries if isinstance(row, dict) and row.get("id") == role_id and row.get("title")),
                 role_id,
@@ -621,13 +621,10 @@ class Runner:
         return True
 
     def _read_roles_stamp(self) -> tuple[tuple[str, int], ...]:
-        base = roles_dir(self.root)
-        if not base.is_dir():
-            return ()
         stamps: list[tuple[str, int]] = []
-        for path in sorted(base.rglob("*.yaml")):
+        for folder in role_folders(self.root, self.config_path).values():
             try:
-                stamps.append((str(path.relative_to(base)), path.stat().st_mtime_ns))
+                stamps.append((str(folder), (folder / "role.yaml").stat().st_mtime_ns))
             except OSError:
                 continue
         return tuple(stamps)
@@ -642,7 +639,9 @@ class Runner:
     def _release_schedules(self) -> None:
         now = time()
         if self.store.schedules.needs_release(now):
-            roles = {role["id"] for role in api.roles(self.root) if role["status"] == "active"}
+            roles = {
+                role["id"] for role in api.roles(self.root, self.config_path) if role["status"] == "active"
+            }
             self.store.schedules.release_due(now, self.projects, roles)
 
     def _run_tools(self) -> None:
@@ -817,7 +816,7 @@ class Runner:
                     self.root, card["role_id"], config_path=self.config_path,
                 )
                 # A missing file would fail every attempt in the same way.
-                fixed_prefix(self.root, role_dir, load_skills(self.root, role))
+                fixed_prefix(self.root, role_dir, load_skills(self.root, role, self.config_path))
             except (
                 OSError,
                 TypeError,
@@ -1047,7 +1046,7 @@ class Runner:
                     )
                 staged_inputs = stage_inputs(self.store, card.get("attachments") or [], worktree.path)
                 earlier_work = earlier_results.stage(self.store, card, worktree.path)
-            skills = load_skills(self.root, role)
+            skills = load_skills(self.root, role, self.config_path)
             for skill in skills.values():
                 if skill.preload:
                     self.store.record_skill(

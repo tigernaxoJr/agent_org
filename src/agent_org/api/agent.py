@@ -395,7 +395,7 @@ class AgentApi:
             "projects": [project["id"] for project in self.actions.projects()],
             "roles": [
                 {"id": role["id"], "title": role.get("title"), "capabilities": role.get("capabilities", [])}
-                for role in api.roles(self.root)
+                for role in api.roles(self.root, self.actions.config_path)
                 if role.get("status") == "active" and role["id"] != "orchestrator"  # Takes messages, not cards.
             ],
             "capacity": api.capacity_summary(self.store.path.parent, root=self.root),

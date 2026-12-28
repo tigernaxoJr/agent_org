@@ -46,11 +46,12 @@ def request(
 
 @pytest.fixture
 def org(tmp_path, card):
-    (tmp_path / "roles").mkdir()
-    (tmp_path / "roles" / "registry.yaml").write_text(
-        yaml.safe_dump({"roles": [{"id": card["role_id"], "version": "1", "status": "active"}]}),
-        encoding="utf-8",
-    )
+    folder = tmp_path / "roles" / card["role_id"]
+    folder.mkdir(parents=True)
+    (folder / "role.yaml").write_text(yaml.safe_dump({
+        "title": "Role", "version": "1", "status": "active", "capabilities": [],
+        "routing": {"model_tier": "medium", "preferred_cli": "codex"},
+    }), encoding="utf-8")
     return Board(tmp_path / "runtime" / "board.db"), tmp_path
 
 
