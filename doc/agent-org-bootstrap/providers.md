@@ -40,7 +40,7 @@
 
 1. profile 標為 `expired`。
 2. 卡片放回 `queued`，**不算打回**。
-3. 開一張「需要人類：重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
+3. 開一張「重新登入 <provider>/<profile>」的卡，並在 UI 與 `org status` 提醒。
 
 主動探測確認登入失效時也會開卡。同一 provider/profile 共用一張 `human_action` 卡：探測到登入恢復就自動完成，再次失效時重新開啟同一張。探測沒有明確結果時沿用上次的登入狀態。
 

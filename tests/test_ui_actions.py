@@ -431,7 +431,10 @@ def test_chat_busy_resume_new_stop_and_sse(org, card):
         live_history = client.get("/chat")[1]
         assert live_history["busy"]
         assert live_history["provider"] == live_route
-        assert client.post("/chat", {"text": "overlap"})[0] == 409
+        queued = client.post("/chat", {"text": "overlap"})
+        assert queued[0] == 202 and [row["text"] for row in client.get("/chat")[1]["queued"]] == ["overlap"]
+        assert client.post("/chat/unqueue", {"id": queued[1]["queued"]})[0] == 200
+        assert client.post("/chat/unqueue", {"id": queued[1]["queued"]})[0] == 409
         assert client.post("/chat/new")[0] == 409
         events = client.events(turn, release=release)
         assert events[0][0] == "route"
@@ -658,7 +661,7 @@ def test_approve_role_moves_draft_to_active(org):
         status, body, _ = client.post("/roles/reviewer/approve")
         assert (status, body) == (
             200,
-            {"ok": True, "role": "reviewer", "status": "active"},
+            {"ok": True, "role": "reviewer", "status": "active", "continued": True},
         )
         assert re.search(
             r"^status: active\s+# 草稿：等人核准$",
@@ -886,7 +889,9 @@ def test_blocked_reason_is_shown_without_private_paths(org, card):
 def test_person_finishes_a_request_card(org, card):
     org.store.create_card({**card, "id": "ask", "kind": "human_action"})
     with running(org) as client:
-        assert client.post("/cards/ask/resolve")[:2] == (200, {"ok": True, "card": "ask", "state": "done"})
+        assert client.post("/cards/ask/resolve")[:2] == (
+            200, {"ok": True, "card": "ask", "state": "done", "waiting": 0, "continued": False},
+        )
         assert client.post("/cards/ask/resolve")[0] == 409
         assert client.post(f"/cards/{card['id']}/resolve")[0] == 409  # Only checks finish a task.
         assert client.post("/cards/nope/resolve")[0] == 404
@@ -1212,6 +1217,73 @@ def chatting(org, agent):
     registry.register("codex", lambda: agent)
     with running(org, registry) as client:
         yield client
+
+
+def test_work_goes_on_after_the_person_has_done_their_part(org, card):
+    def answer(request):
+        started.set()
+        assert release.wait(8)
+        return RunResult(0, message="reply", session_id="s1")
+
+    def texts(client):
+        return [row["text"].split("\n")[0] for row in client.get("/chat")[1]["messages"] if row["role"] == "user"]
+
+    started, release = Event(), Event()
+    agent = ChatAgent(answer)
+    lane = f"human:{getpass.getuser()}"
+    ask = {key: value for key, value in card.items() if key != "id"}
+    turn, run_id = org.store.begin_chat(lane, "串接金流")
+    key = org.store.create_card({**ask, "kind": "human_action", "title": "申請金鑰"}, run_id=run_id)["id"]
+    role = org.store.create_card(
+        {**ask, "kind": "role_request", "title": "新增 reviewer 職位"}, run_id=run_id,
+    )["id"]
+    first = org.store.create_card({**ask, "kind": "human_action", "title": "開通帳號"}, run_id=run_id)["id"]
+    org.store.create_card({**ask, "depends_on": [first]}, run_id=run_id)
+    org.store.finish_chat(lane, turn, run_id, "ok", "好", RunLog(exit_code=0), None)
+
+    with chatting(org, agent) as client:
+        # A task waits for this one, so nobody has to plan what follows.
+        done = client.post(f"/cards/{first}/resolve")[1]
+        assert (done["waiting"], done["continued"]) == (1, False)
+        assert client.post(f"/cards/{key}/resolve", {"note": "放在 .env"})[1]["continued"]
+        assert started.wait(5)
+        assert client.post("/chat", {"text": "順便改標題"})[1].keys() == {"queued"}
+        assert client.post("/roles/reviewer/approve")[1]["continued"]
+        assert org.store.get(role)["state"] == "done"
+        assert len(client.get("/chat")[1]["queued"]) == 2
+        release.set()
+        for _ in range(100):
+            if len(texts(client)) == 4 and not client.get("/chat")[1]["busy"]:
+                break
+            sleep(0.05)
+        assert texts(client) == [
+            "串接金流", "「申請金鑰」我處理好了。", "順便改標題",
+            "職位「Code Reviewer」（reviewer）已經核准啟用。請接著安排原本在等這個職位的工作；沒有的話，簡短告訴我就好。",
+        ]
+        request = client.get(f"/requests/c{turn}")[1]
+        assert request["messages"][0]["turn"] == turn
+        assert sum(row["role"] == "user" for row in request["messages"]) == 3  # Not the unrelated one.
+    assert "放在 .env" in agent.seen[0].prompt and "申請金鑰" in agent.seen[0].prompt
+
+
+def test_waiting_messages_start_with_the_next_server_and_failed_ones_can_be_sent_again(org):
+    results = [RunResult(1, stderr="broken"), RunResult(0, message="好了", session_id="s1")]
+    agent = ChatAgent(lambda request: results.pop(0))
+    lane = f"human:{getpass.getuser()}"
+    org.store.queue_chat(lane, "關機前寫的", provider="codex")
+    with chatting(org, agent) as client:
+        for _ in range(100):
+            history = client.get("/chat")[1]
+            if history["messages"] and not history["busy"]:
+                break
+            sleep(0.05)
+        [failed] = history["messages"]
+        assert failed["text"] == "關機前寫的" and failed["error"] and not history["queued"]
+        again = client.post("/chat/retry", {"turn": failed["turn"]})[1]["turn"]
+        assert client.events(again)[-1] == ("done", {"status": "ok"})
+        assert [row["id"] for row in client.get("/requests")[1]["requests"]] == ["tT-0123"]  # Nothing is open.
+        assert client.post("/chat/retry", {"turn": again})[0] == 409
+        assert client.post("/chat/retry", {"turn": 999})[0] == 404
 
 
 def test_chat_continues_after_its_server_was_killed(org):

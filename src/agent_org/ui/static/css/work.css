@@ -76,10 +76,11 @@ body[data-page="board"] .subnav { max-width: 1800px; }
 .ask + .ask { border-top: 1px solid var(--border); padding-top: 14px; }
 .ask-title { font-weight: 500; }
 .ask-why { padding: 10px 14px; border-radius: var(--radius); background: var(--bad-bg); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-why.is-talk { background: var(--brand-bg); white-space: normal; max-height: 340px; overflow-y: auto; font-size: 14.5px; }
 .ask .note-input { min-height: 60px; }
 .ask-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 16px; }
 .ask-foot .link { color: var(--text-2); }
-.ask-foot > .act-floating { margin: 0 auto 0 -14px; }
+.ask-foot > .act:first-child:not(:last-child) { margin: 0 auto 0 -14px; }
 .ask-foot > .act-floating > .act-confirm { left: 14px; right: auto; }
 
 .state-icon { display: inline-grid; place-items: center; flex: none; color: var(--st-queued); }
@@ -111,7 +112,7 @@ body[data-page="board"] .subnav { max-width: 1800px; }
 .work-title-row .act { flex: none; margin: -3px -14px 0 auto; }
 .act-list { margin: 6px 0; padding-left: 18px; }
 .work-text { max-width: 76ch; margin-top: 8px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(270px, 340px); gap: 32px; align-items: start; }
+.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(270px, 340px); gap: 32px; align-items: start; margin-top: 24px; }
 .is-solo .work-grid { grid-template-columns: minmax(0, 1fr); max-width: 900px; }
 .is-solo .work-grid > aside { display: none; }
 
@@ -127,6 +128,9 @@ body[data-page="board"] .subnav { max-width: 1800px; }
 .stages .is-now > span { background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 4px var(--brand-bg); }
 .stages .is-stuck > span { background: var(--st-blocked); color: var(--on-bad); box-shadow: 0 0 0 4px var(--bad-bg); }
 
+.work-ask:not(:empty) { margin-bottom: 12px; }
+.work-empty { padding: 18px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); color: var(--text-2); }
+.work-empty .link { margin-left: 8px; }
 .task-list { display: grid; gap: 12px; }
 .task { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); }
 .task.is-asking { border-color: color-mix(in srgb, var(--st-blocked) 32%, var(--border)); }

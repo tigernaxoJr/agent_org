@@ -9,7 +9,7 @@ import subprocess
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from agent_org.api.http import _card, _public_text, _rejection_reason
 from agent_org.board import Board
@@ -27,9 +27,30 @@ _PASSED = {"pass", "passed", "ok", "done", "success", "true"}
 _FAILED = {"fail", "failed", "error", "false"}
 
 
-def _group(store: Board) -> list[dict[str, Any]]:
-    """Every request with its raw rows, newest first."""
-    data = store.request_data()
+def _question(text: str | None) -> bool:
+    """Whether a reply ends by asking something, judged by its last lines."""
+    # ponytail: a question mark is only a hint; the person can dismiss the reply.
+    lines = (text or "").strip().splitlines()[-3:]
+    return any("？" in line or line.rstrip(" *_`」』）)\"'").endswith("?") for line in lines)
+
+
+def _open_reply(turn: dict[str, Any] | None, opened: set[str], seen: float) -> dict[str, Any] | None:
+    """What the orchestrator's last answer still needs from the person, if anything."""
+    if turn is None or turn["at"] <= seen:
+        return None
+    if turn["status"] == "error":
+        return {"turn": turn["turn"], "failed": True, "text": turn["error"]}
+    if turn["status"] == "ok" and turn["run_id"] not in opened and _question(turn["reply"]):
+        return {"turn": turn["turn"], "failed": False, "text": turn["reply"]}
+    return None
+
+
+def _group(store: Board, turn: int | None = None) -> list[dict[str, Any]]:
+    """Every request with its raw rows, newest first.
+
+    A message without cards counts while it is answered or asks the person something.
+    """
+    data = store.request_data(turn)
     states = {card["id"]: card["state"] for card in data["cards"]}
     turns = {row["run_id"]: row for row in data["turns"]}
     groups: dict[str, dict[str, Any]] = {}
@@ -49,31 +70,36 @@ def _group(store: Board) -> list[dict[str, Any]]:
             first = data["parents"][first]
         key = owner.get(first, f"t{first}")
         groups.setdefault(key, {"id": key, "cards": [], "turns": []})["cards"].append(card)
-    for turn in data["turns"]:
-        if group := groups.get(turn["request_id"] or f"c{turn['turn']}"):
-            group["turns"].append(turn)
+    opened = {link["run_id"] for link in data["links"]}
+    for row in data["turns"]:
+        key = row["request_id"] or f"c{row['turn']}"
+        groups.setdefault(key, {"id": key, "cards": [], "turns": []})["turns"].append(row)
     for group in groups.values():
         cards = group["cards"]
-        root = next((turn for turn in group["turns"] if f"c{turn['turn']}" == group["id"]), None)
-        text = root["text"] if root else cards[0]["title"]
+        root = next((row for row in group["turns"] if f"c{row['turn']}" == group["id"]), None)
+        text = root["text"] if root else cards[0]["title"] if cards else group["turns"][0]["text"]
         group["text"] = text
         group["title"] = next((line.strip() for line in text.splitlines() if line.strip()), text).rstrip("。.")
-        group["at"] = root["at"] if root else cards[0]["created_at"]
+        group["at"] = root["at"] if root else cards[0]["created_at"] if cards else group["turns"][0]["at"]
         group["accepted_at"] = accepted = data["accepted"].get(group["id"])
         # What was cancelled is neither done nor missing, unless nothing else is left.
         kept = [card for card in cards if card["state"] != "cancelled"]
         done = [card for card in kept if card["state"] == "done"]
         finished = max((card["finished_at"] or 0 for card in done or cards), default=0) or None
         group["finished_at"] = finished if len(done) == len(kept) else None
+        busy = any(row["status"] == "running" for row in group["turns"])
+        group["reply"] = None if busy else _open_reply(
+            group["turns"][-1] if group["turns"] else None, opened, accepted or cutoff,
+        )
         group["done"], group["total"] = len(done), len(kept)
         group["updated_at"] = max(
-            [card["updated_at"] or 0 for card in cards] + [turn["at"] for turn in group["turns"]]
+            [card["updated_at"] or 0 for card in cards] + [row["at"] for row in group["turns"]]
         )
-        if any(needs_person(card) for card in cards):
+        if group["reply"] or any(needs_person(card) for card in cards):
             group["status"] = "needs_you"
-        elif len(done) < len(kept) or any(turn["status"] == "running" for turn in group["turns"]):
+        elif len(done) < len(kept) or busy:
             group["status"] = "running"
-        elif not done:
+        elif cards and not done:
             group["status"] = "cancelled"
         elif (finished or 0) > (accepted or cutoff):
             group["status"] = "to_review"
@@ -113,6 +139,7 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
             "id", "at", "status", "updated_at", "finished_at", "accepted_at", "done", "total",
         )},
         "title": _public_text(group["title"], 120),
+        "reply": {**group["reply"], "text": _public_text(group["reply"]["text"], 1500)} if group["reply"] else None,
         "origin": "chat" if group["id"].startswith("c") else "card",
         "projects": sorted({card["project"] for card in cards if card["project"]}),
         "cards": cards,
@@ -123,6 +150,8 @@ def listing(store: Board, *, everything: bool = False) -> dict[str, Any]:
     kept = []
     counts = Counter[str]()
     for group in _group(store):
+        if not group["cards"] and group["status"] == "accepted":
+            continue  # Only talk: nothing was made and nothing is open.
         counts[group["status"]] += 1
         closed = group["status"] in ("accepted", "cancelled")
         if everything or not closed or counts[group["status"]] <= _CLOSED_LIMIT:
@@ -131,7 +160,16 @@ def listing(store: Board, *, everything: bool = False) -> dict[str, Any]:
 
 
 def find(store: Board, request_id: str) -> dict[str, Any] | None:
-    return next((group for group in _group(store) if group["id"] == request_id), None)
+    turn = int(request_id[1:]) if request_id.startswith("c") else None
+    return next((group for group in _group(store, turn) if group["id"] == request_id), None)
+
+
+def of_card(store: Board, card_id: str) -> str | None:
+    """The request that a card belongs to."""
+    return next((
+        cast(str, group["id"]) for group in _group(store)
+        if any(card["id"] == card_id for card in group["cards"])
+    ), None)
 
 
 def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[str, Any] | None:

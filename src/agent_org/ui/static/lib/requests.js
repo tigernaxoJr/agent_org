@@ -2,8 +2,10 @@
 
 import { action, button, errorBlock, keeper, requestRefresh, toast } from "./actions.js";
 import { post } from "./api.js";
+import { keepDraft } from "./composer.js";
 import { cls, h, icon } from "./dom.js";
 import { HOLD_LABEL, label, STATE_LABEL } from "./format.js";
+import { renderMarkdown } from "./markdown.js";
 import { publicText } from "./public-text.js";
 import { monogram, rel, stateIcon } from "./ui.js";
 import { roleName } from "./roles.js";
@@ -66,8 +68,11 @@ export function nowText(request) {
   const cards = request.cards;
   if (request.status === "needs_you") {
     const count = cards.filter(needsPerson).length;
+    if (!count) return request.reply?.failed ? "這次安排沒有完成" : "執行長在等你回答";
     return count > 1 ? `${count} 個任務停下來等你` : "停下來等你回覆";
   }
+  const dropped = cards.filter((card) => card.state === "cancelled").length;
+  if (request.status === "to_review" && dropped) return `完成 ${request.total} 個、取消 ${dropped} 個，等你看成果`;
   if (request.status === "to_review") return request.total > 1 ? `${request.total} 個任務都完成了` : "完成了，等你看成果";
   if (request.status === "accepted") return request.total > 1 ? `${request.total} 個任務` : null;
   if (request.status === "cancelled") return cards.length > 1 ? `${cards.length} 個任務都取消了` : null;
@@ -76,7 +81,7 @@ export function nowText(request) {
   if (active) return `${active.role_id ? roleName(active.role_id) : "AI 員工"}${active.state === "in_review" ? "的成果正在檢查" : "正在處理"}${request.total > 1 ? `：${active.title ?? active.id}` : ""}`;
   const waiting = cards.find((card) => card.state === "queued" && !card.waiting_for?.length) ?? cards.find((card) => card.state === "queued");
   if (waiting) return waitReason(waiting, cards) ?? "排隊中，等 AI 員工接手";
-  return "執行長正在安排修改";
+  return cards.length ? "執行長正在安排修改" : "執行長正在安排任務";
 }
 
 export function requestRow(request, { showProject = false } = {}) {
@@ -107,10 +112,10 @@ function buildPanel(card, showTitle, href) {
   const cancel = cancelTask(card, () => siblings.get(card.id), "不做了");
   if (ASKS.has(card.kind)) {
     const role = card.kind === "role_request";
-    const answer = role ? null : h("textarea", {
+    const answer = role ? null : keepDraft(h("textarea", {
       class: "note-input", rows: 2, maxlength: NOTE_LIMIT, "aria-label": `給「${card.title ?? card.id}」的回覆`, "data-key": `ask:${card.id}`,
       placeholder: "結果或回覆，會交給 AI（選填，不要填密碼）",
-    });
+    }), `ask:${card.id}`);
     return h("div", { class: "ask" }, head,
       h("p", { class: "ask-why" }, card.description || (role ? "這件工作缺少合適的職位，需要你決定要不要新增。" : "這一步只有你能做。完成後回來按下方按鈕。")),
       answer,
@@ -118,14 +123,19 @@ function buildPanel(card, showTitle, href) {
         role ? h("a", { class: "btn btn-quiet", href: "#/roles" }, icon("roles", 15), "查看職位") : null,
         action({
           text: role ? "已經決定了，結案" : "我處理好了", iconName: "check", tone: "primary",
-          run: () => post(`/cards/${encodeURIComponent(card.id)}/resolve`, answer ? { note: answer.value.trim() } : {}),
-          success: () => "已結案，謝謝。",
+          run: async () => {
+            const result = await post(`/cards/${encodeURIComponent(card.id)}/resolve`, answer ? { note: answer.value.trim() } : {});
+            if (answer) answer.value = "";
+            answer?.saveDraft();
+            return result;
+          },
+          success: ({ waiting, continued }) => (waiting ? `已完成，接著開始等它的 ${waiting} 個任務。` : continued ? "已完成，執行長會接著安排。" : "已結案，謝謝。"),
         })));
   }
-  const area = h("textarea", {
+  const area = keepDraft(h("textarea", {
     class: "note-input", rows: 2, maxlength: NOTE_LIMIT, "aria-label": `給「${card.title ?? card.id}」的指示`, "data-key": `ask:${card.id}`,
     placeholder: card.can_accept ? "要修改就寫下怎麼改" : "接下來怎麼做？例如：改用測試環境的資料（選填）",
-  });
+  }), `ask:${card.id}`);
   const error = h("div", { hidden: true });
   // 成果做完了、只是審查沒有把握時，不寫指示就再審查一次，不會重做。
   const [plain, written] = card.can_accept ? ["再審查一次", "照這樣修改"] : ["重新開始", "回覆並重新開始"];
@@ -136,6 +146,7 @@ function buildPanel(card, showTitle, href) {
       const result = await post(`/cards/${encodeURIComponent(card.id)}/unblock`, { note: area.value.trim() });
       toast(result.state === "in_review" ? "正在重新檢查成果。" : "已交代，任務會重新開始。");
       area.value = "";
+      area.saveDraft();
       requestRefresh();
     } catch (failure) {
       error.replaceChildren(errorBlock(failure));
@@ -145,11 +156,49 @@ function buildPanel(card, showTitle, href) {
     }
   } });
   const label = send.querySelector("span");
-  area.addEventListener("input", () => (label.textContent = area.value.trim() ? written : plain));
+  const name = () => (label.textContent = area.value.trim() ? written : plain);
+  area.addEventListener("input", name);
+  name();
   return h("div", { class: "ask" }, head,
     h("p", { class: "ask-why" }, card.blocked_reason || "沒有記錄原因，可以打開任務看最後一次執行。"),
     area, error,
     h("div", { class: "ask-foot" }, cancel, h("a", { class: "link small", href: card.can_accept ? href : cardHref(card) }, card.can_accept && href !== cardHref(card) ? "看成果" : "看執行經過"), send, card.can_accept ? passAction(card) : null));
+}
+
+// 執行長問了問題，或這次安排沒有完成：同樣就地回答，不必去找是哪一段對話。
+export function replyPanel(request) {
+  const { turn, failed, text } = request.reply;
+  return keepPanel(`${request.id}|reply|${turn}`, () => {
+    const dismiss = action({
+      text: failed ? "不用了" : "不用回答", tone: "ghost",
+      run: () => post("/requests/accept", { ids: [request.id] }),
+      success: () => "好，這件不再提醒你。",
+    });
+    if (failed) {
+      return h("div", { class: "ask" },
+        h("p", { class: "ask-why" }, text ?? "執行長這次沒有完成，請再試一次。"),
+        h("div", { class: "ask-foot" }, dismiss, h("a", { class: "link small", href: "#/chat" }, "看對話"),
+          action({ text: "再試一次", iconName: "undo", tone: "primary", run: () => post("/chat/retry", { turn }), success: () => "已重新交給執行長。" })));
+    }
+    const area = keepDraft(h("textarea", { class: "note-input", rows: 2, maxlength: 12000, "aria-label": "回答執行長", "data-key": `reply:${request.id}`, placeholder: "你的回答" }), `reply:${request.id}:${turn}`);
+    const send = action({
+      text: "回答", iconName: "send", tone: "primary",
+      async run() {
+        if (!area.value.trim()) {
+          area.focus();
+          throw new Error("先寫下你的回答。");
+        }
+        const result = await post("/chat", { text: area.value, request: request.id });
+        area.value = "";
+        area.saveDraft();
+        return result;
+      },
+      success: ({ queued }) => (queued ? "執行長正在回覆另一則訊息，你的回答排在下一個。" : "已交給執行長。"),
+    });
+    return h("div", { class: "ask" },
+      h("div", { class: "ask-why is-talk md" }, renderMarkdown(text ?? "")),
+      area, h("div", { class: "ask-foot" }, dismiss, h("a", { class: "link small", href: "#/chat" }, "看完整對話"), send));
+  });
 }
 
 export function passAction(card) {
@@ -169,7 +218,7 @@ export function cancelAction({ text, title, okText, path, body = {}, names }) {
       body: () => {
         const list = names();
         return [
-          h("p", null, list.length > 1 ? `會取消這 ${list.length} 個任務，執行中的會停下來：` : "執行中的工作會停下來，已經存下的進度會保留。"),
+          h("p", null, list.length > 1 ? `會取消這 ${list.length} 個任務，執行中的會停下來：` : list.length ? "執行中的工作會停下來，已經存下的進度會保留。" : "執行長會停止這次安排。"),
           list.length > 1 ? h("ul", { class: "act-list" }, list.slice(0, 6).map((name) => h("li", null, name)), list.length > 6 ? h("li", null, `還有 ${list.length - 6} 個`) : null) : null,
           h("p", null, "已完成的成果不受影響，之後也可以重新開始。"),
         ];

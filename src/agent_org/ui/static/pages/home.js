@@ -1,28 +1,17 @@
 // 工作台：先交辦，再依「該你做什麼」排列。每件工作只出現在一個地方。
 
 import { action, errorBlock, requestRefresh, toast } from "../lib/actions.js";
-import { get, post, viewId } from "../lib/api.js";
-import { attachmentPicker } from "../lib/attachments.js";
+import { get, post } from "../lib/api.js";
 import { art } from "../lib/art.js";
 import { attentionItems } from "../lib/attention.js";
+import { composer } from "../lib/composer.js";
 import { h, icon } from "../lib/dom.js";
 import { keyedList } from "../lib/keyed.js";
-import { acceptRequests, askPanel, needsPerson, requestRow, requestTitle, STATUS, workHref } from "../lib/requests.js";
+import { acceptRequests, askPanel, needsPerson, replyPanel, requestRow, requestTitle, STATUS, workHref } from "../lib/requests.js";
 import { rel } from "../lib/ui.js";
 
-const DRAFT = "agent-org-home-draft" + viewId;
 const RECENT = 4;
 const EXAMPLES = [["edit", "幫登入頁加上忘記密碼"], ["flask", "找出測試變慢的原因並修好"], ["book", "整理 README，讓新人看得懂"]];
-
-function draft(value) {
-  try {
-    if (value === undefined) return sessionStorage.getItem(DRAFT) ?? "";
-    sessionStorage.setItem(DRAFT, value);
-  } catch {
-    // 沒有儲存空間時只是不保留草稿。
-  }
-  return "";
-}
 
 function group(status, title, hint, extra) {
   const count = h("span", { class: "group-count" });
@@ -34,11 +23,12 @@ function group(status, title, hint, extra) {
 
 function needsItem(request) {
   const cards = request.cards.filter(needsPerson);
-  const single = request.total === 1;
+  const single = request.total === 1 && !request.reply;
   return h("article", { class: "need" },
     h("header", { class: "need-head" },
       h("a", { class: "need-title", href: workHref(request) }, requestTitle(request)),
       h("span", { class: "req-time" }, rel(request.updated_at ?? request.at))),
+    request.reply ? replyPanel(request) : null,
     cards.map((card) => askPanel(card, { showTitle: !single, cards: request.cards, href: workHref(request) })));
 }
 
@@ -58,67 +48,47 @@ export default {
     };
   },
   mount(view) {
-    const area = h("textarea", {
-      class: "composer-input", rows: 2, maxlength: 12000, "aria-label": "交辦新工作", "data-key": "home:input",
+    const box = composer({
+      key: "home", label: "交辦新工作", rows: 2, onChange: changed, onError: failed,
       placeholder: "用平常說話的方式描述，例如「幫登入頁加上忘記密碼」",
     });
-    area.value = draft();
+    const { area, picker } = box;
     const send = h("button", { type: "submit", class: "btn btn-primary home-send" }, icon("send", 15), h("span", null, "交辦"));
     const feedback = h("div", { hidden: true });
-    const examples = h("div", { class: "examples", hidden: true }, h("span", null, "試試看"), EXAMPLES.map(([name, text]) => h("button", { type: "button", onclick: () => {
-      area.value = text;
-      changed();
-      area.focus();
-    } }, icon(name, 15), text)));
-    const picker = attachmentPicker({
-      onError: (error) => {
-        feedback.replaceChildren(errorBlock(error));
-        feedback.hidden = false;
-      },
-    });
+    const examples = h("div", { class: "examples", hidden: true }, h("span", null, "試試看"), EXAMPLES.map(([name, text]) =>
+      h("button", { type: "button", onclick: () => box.fill(text) }, icon(name, 15), text)));
     const form = h("form", { class: "composer home-composer", onsubmit: submit }, picker.bar, area, picker.input,
       h("div", { class: "composer-tools" }, picker.button, h("span", { class: "home-note" }, "執行長會拆成任務，交給合適的 AI 員工"), send));
+    picker.accept(form);
     form.addEventListener("click", (event) => event.target === form && area.focus());
     let sending = false;
 
     function changed() {
-      draft(area.value);
-      area.style.setProperty("height", "auto");
-      area.style.setProperty("height", `${Math.min(area.scrollHeight, 220)}px`);
-      send.disabled = sending || !area.value.trim();
+      send.disabled = sending || !box.ready;
+    }
+    function failed(error) {
+      feedback.hidden = !error;
+      feedback.replaceChildren(...(error ? [errorBlock(error)] : []));
     }
 
     async function submit(event) {
       event.preventDefault();
-      if (sending || !area.value.trim()) return;
+      if (sending || !box.ready) return;
       sending = true;
       changed();
-      feedback.hidden = true;
+      failed(null);
       try {
-        const attachmentIds = picker.ids();
-        await post("/chat", {
-          text: area.value,
-          ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
-        });
-        area.value = "";
-        picker.clear();
-        draft("");
+        const { queued } = await post("/chat", box.body());
+        box.clear();
+        if (queued) toast("執行長正在回覆另一則訊息，這件排在下一個。");
         location.hash = "/chat";
       } catch (error) {
-        feedback.replaceChildren(errorBlock(error), error.status === 409 ? h("a", { class: "link small", href: "#/chat" }, "到對話看目前的回覆") : "");
-        feedback.hidden = false;
+        failed(error);
       } finally {
         sending = false;
         changed();
       }
     }
-
-    area.addEventListener("input", changed);
-    area.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      form.requestSubmit();
-    });
 
     const paused = h("div", { class: "banner tone-warn", hidden: true }, icon("alert", 16),
       h("span", null, "目前暫停派工：進行中的任務會做完，但不會開始新的任務。"),
@@ -150,7 +120,6 @@ export default {
       h("header", { class: "home-head" }, h("h1", null, "今天要完成什麼？")),
       form, feedback, examples, setup, paused,
       needs.root, issues.root, review.root, running.root, clear, recent.root));
-    requestAnimationFrame(changed);
 
     function show(section, items, id, render, total = items.length) {
       section.root.hidden = !items.length;

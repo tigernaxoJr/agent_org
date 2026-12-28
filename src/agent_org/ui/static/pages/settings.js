@@ -43,6 +43,7 @@ const ACTION_LABEL = {
   cancel_request: "取消工作",
   chat_send: "送出訊息",
   chat_stop: "停止回覆",
+  chat_unqueue: "收回排隊的訊息",
   chat_new: "開新對話",
   create_card: "建立任務",
   resolve: "標為已處理",

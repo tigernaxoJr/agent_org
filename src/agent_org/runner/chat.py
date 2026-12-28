@@ -37,7 +37,7 @@ from agent_org.state import Session
 
 LOG = logging.getLogger(__name__)
 _ROLE = "orchestrator"
-_ERROR = "這次對話沒有完成，請再送一次。"
+_ERROR = "執行長這次沒有完成，請再試一次。"
 _RUN_ERRORS = {
     RunError.AUTH: "{account} 的登入已失效。請到帳號頁重新登入，再送一次。",
     RunError.QUOTA: "{account} 的額度用完了。請改用其他服務，或等額度恢復後再送一次。",
@@ -130,6 +130,7 @@ class Chat:
         username = re.sub(r"[^a-zA-Z0-9_-]", "_", user)[:64]
         self.workdir = store.path.parent / "runs" / f"human-{username}"
         self.live: dict[int, _Stream] = {}
+        self._closed = False
 
     def _lock(self) -> AbstractContextManager[bool]:
         return card_lock(self.store.path.parent / "chat", self.lock_id)
@@ -151,6 +152,12 @@ class Chat:
             "busy": busy,
             "provider": _route_details(latest) if latest and latest["provider"] != "unknown" else None,
             "earlier": earlier,
+            "queued": [
+                {**{key: row[key] for key in ("id", "text", "at")},
+                 **({"request": row["request_id"]} if row["request_id"] else {}),
+                 **({"attachments": items} if (items := self._attachment_views(row["attachments"])) else {})}
+                for row in self.store.queued_chats(self.lane)
+            ],
             "messages": [
                 {**{key: row[key] for key in ("turn", "role", "text", "at", "author")},
                  **(_route_details(row) if row["role"] == "orchestrator" else {}),
@@ -207,11 +214,7 @@ class Chat:
             self.store.recover_chat(self.lane)
             self.store.chat_handoff(self.lane, self._handoff(self._finished_rounds()))
 
-    def submit(
-        self, text: object, provider: object = None, *, profile: str | None = None,
-        author: str | None = None, request: str | None = None,
-        attachments: list[str] | None = None,
-    ) -> int:
+    def _check(self, text: object, provider: object) -> None:
         if not isinstance(text, str) or not text.strip() or len(text) > 12000 or "\0" in text:
             raise ChatRefused("訊息要有 1 到 12000 個字。")
         _, role = api.role_package(self.root, _ROLE, config_path=self.config_path)
@@ -219,11 +222,64 @@ class Chat:
             provider not in PROVIDERS or provider not in role["routing"]["allowed_cli"]
         ):
             raise ChatRefused("執行長的職位設定不允許使用這個服務，請改選其他服務。")
+
+    def send(
+        self, text: object, provider: object = None, *, request: str | None = None,
+        attachments: list[str] | None = None,
+    ) -> dict[str, int]:
+        """Start a turn, or keep the message until the turns before it have ended."""
+        self._check(text, provider)
+        if not self.store.queued_chats(self.lane):
+            try:
+                return {"turn": self.submit(text, provider, request=request, attachments=attachments)}
+            except ChatBusy:
+                pass
+        queued = self.store.queue_chat(
+            self.lane, cast(str, text), provider=cast("str | None", provider), request=request,
+            attachments=attachments,
+        )
+        self.resume()  # The running turn may have ended just now.
+        return {"queued": queued}
+
+    def resume(self) -> None:
+        """Start the first waiting message, unless a turn is running. It never raises."""
+        while not self._closed and (waiting := self.store.queued_chats(self.lane)):
+            row = waiting[0]
+            provider = row["provider"]
+            try:
+                try:
+                    self._check(row["text"], provider)
+                except ChatRefused:  # The service it asked for is not allowed any more.
+                    provider = None
+                self.submit(
+                    row["text"], provider, request=row["request_id"],
+                    attachments=row["attachments"], queued=row["id"],
+                )
+                return
+            except ChatBusy:
+                return
+            except LookupError:
+                continue  # Someone else has just started it or taken it back.
+            except Exception:  # The next message, or the next start, tries again.
+                LOG.exception("Could not start the next message")
+                return
+
+    def close(self) -> None:
+        """Start no more waiting messages. They stay for the next start."""
+        self._closed = True
+
+    def submit(
+        self, text: object, provider: object = None, *, profile: str | None = None,
+        author: str | None = None, request: str | None = None,
+        attachments: list[str] | None = None, queued: int | None = None,
+    ) -> int:
+        self._check(text, provider)
+        assert isinstance(text, str)
         with ExitStack() as stack:
             if not stack.enter_context(self._lock()):
                 raise ChatBusy("已有一輪對話進行中，請等它完成或停止它。")
             turn, run_id = self.store.begin_chat(
-                self.lane, text, author, request, attachments=attachments,
+                self.lane, text, author, request, attachments=attachments, queued=queued,
             )
             stream = _Stream()
             self.live[turn] = stream
@@ -272,6 +328,7 @@ class Chat:
             with stream.ready:
                 self.live.pop(turn, None)
                 stream.ready.notify_all()
+            self.resume()
 
     def interrupt(self) -> None:
         """Stop the running turn, if there is one."""

@@ -1,7 +1,7 @@
-// 共用附件上傳與顯示元件（對話、工作台、單件工作共用）。
+// 附件的上傳與顯示（對話、工作台、單件工作共用）。
 
 import { upload } from "./api.js";
-import { h, icon } from "./dom.js";
+import { cls, h, icon } from "./dom.js";
 
 const PREVIEW_EXT = /\.(?:txt|md|csv|json|png|jpe?g|webp|pdf)$/i;
 
@@ -11,104 +11,94 @@ export function attachmentHref(id, { inline = false } = {}) {
 
 export function attachmentChips(list) {
   if (!list?.length) return null;
-  return h(
-    "div",
-    { class: "composer-tools" },
-    ...list.map((item) => {
-      const preview = PREVIEW_EXT.test(item.name ?? "");
-      return h(
-        "a",
-        {
-          class: "chip link small",
-          href: attachmentHref(item.id, { inline: preview }),
-          target: preview ? "_blank" : null,
-          rel: preview ? "noopener noreferrer" : null,
-          download: preview ? null : item.name,
-        },
-        icon("file", 13),
-        h("span", { class: "mono" }, item.name ?? item.id),
-      );
-    }),
-  );
+  return h("div", { class: "files" }, list.map((item) => {
+    const preview = PREVIEW_EXT.test(item.name ?? "");
+    return h("a", {
+      class: "file-chip", href: attachmentHref(item.id, { inline: preview }),
+      target: preview ? "_blank" : null, rel: preview ? "noopener noreferrer" : null, download: preview ? null : item.name,
+    }, icon("file", 14), h("span", null, item.name ?? item.id));
+  }));
 }
 
-export function attachmentPicker({ onError = () => {}, isDisposed = () => false, loadStaged = false } = {}) {
-  let pending = [];
-  const bar = h("div", { class: "composer-tools", hidden: true });
+// 檔案可以用按鈕選、拖進輸入框或直接貼上。
+export function attachmentPicker({ files = [], onError = () => {}, onChange = () => {} } = {}) {
+  let entries = files.map((meta) => ({ name: meta.name, meta }));
+  const bar = h("div", { class: "files composer-files", hidden: true, "aria-label": "要附上的檔案" });
   const input = h("input", { type: "file", multiple: true, hidden: true });
-  const button = h(
-    "button",
-    { type: "button", class: "btn btn-ghost small", "aria-label": "附加檔案", onclick: () => input.click() },
-    icon("file", 15),
-    h("span", null, "附加"),
-  );
+  const button = h("button", { type: "button", class: "btn btn-ghost composer-attach", "aria-label": "附加檔案", "data-tip": "附加檔案，也可以拖進來或貼上", onclick: () => input.click() },
+    icon("file", 15), h("span", null, "附加"));
 
   function draw() {
-    bar.hidden = pending.length === 0;
-    bar.replaceChildren(
-      ...pending.map((item) =>
-        h(
-          "span",
-          { class: "chip" },
-          h("span", { class: "mono" }, item.name),
-          h(
-            "button",
-            {
-              type: "button",
-              class: "btn btn-ghost small",
-              "aria-label": `移除 ${item.name}`,
-              onclick: () => {
-                pending = pending.filter((entry) => entry.id !== item.id);
-                draw();
-              },
-            },
-            icon("close", 12),
-          ),
-        ),
-      ),
-    );
+    bar.hidden = !entries.length;
+    bar.replaceChildren(...entries.map((entry) => h("span", { class: cls("file-chip", !entry.meta && "is-loading") },
+      entry.meta ? icon("file", 14) : h("span", { class: "live-dot", role: "img", "aria-label": "上傳中" }),
+      h("span", null, entry.name),
+      h("button", { type: "button", class: "file-remove", "aria-label": `移除 ${entry.name}`, onclick: () => {
+        entries = entries.filter((other) => other !== entry);
+        change();
+      } }, icon("close", 13)))));
+  }
+  function change() {
+    draw();
+    onChange();
   }
 
-  if (loadStaged) {
-    try {
-      const staged = sessionStorage.getItem("org-pending-attachment");
-      if (staged) {
-        sessionStorage.removeItem("org-pending-attachment");
-        const parsed = JSON.parse(staged);
-        if (parsed?.id && parsed?.name) {
-          pending = [parsed];
-          draw();
-        }
-      }
-    } catch {
-      // 忽略瀏覽器儲存限制。
-    }
-  }
-
-  input.addEventListener("change", async () => {
-    const files = [...(input.files ?? [])];
-    input.value = "";
-    for (const file of files) {
+  async function add(list) {
+    // 一次全部列出來，才看得到還有哪些在上傳；依序送，不塞滿連線。
+    const added = [...list].map((file) => ({ name: file.name || "貼上的檔案", file }));
+    if (!added.length) return;
+    entries = [...entries, ...added];
+    change();
+    for (const entry of added) {
+      if (!entries.includes(entry)) continue; // 等待時已經移除。
       try {
-        const meta = await upload(file);
-        if (isDisposed()) return;
-        pending = [...pending, meta];
-        draw();
+        entry.meta = await upload(entry.file);
+        entry.name = entry.meta.name;
       } catch (error) {
+        entries = entries.filter((other) => other !== entry);
         onError(error);
       }
+      change();
     }
+  }
+
+  input.addEventListener("change", () => {
+    add(input.files ?? []).catch(onError);
+    input.value = "";
   });
+  draw();
 
   return {
-    bar,
-    input,
-    button,
-    ids: () => pending.map((item) => item.id),
-    items: () => pending.slice(),
-    clear() {
-      pending = [];
-      draw();
+    bar, input, button,
+    items: () => entries.filter((entry) => entry.meta).map(({ meta: { id, name, mime, size } }) => ({ id, name, mime, size })),
+    uploading: () => entries.some((entry) => !entry.meta),
+    set(list) {
+      entries = list.map((meta) => ({ name: meta.name, meta }));
+      change();
+    },
+    // 把整個輸入區變成可以放檔案的地方。
+    accept(form) {
+      const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes("Files");
+      form.addEventListener("dragover", (event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        form.classList.add("is-drop");
+      });
+      form.addEventListener("dragleave", (event) => {
+        if (!form.contains(event.relatedTarget)) form.classList.remove("is-drop");
+      });
+      form.addEventListener("drop", (event) => {
+        form.classList.remove("is-drop");
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        add(event.dataTransfer.files).catch(onError);
+      });
+      form.addEventListener("paste", (event) => {
+        const files = event.clipboardData?.files;
+        if (!files?.length) return;
+        event.preventDefault();
+        add(files).catch(onError);
+      });
     },
   };
 }

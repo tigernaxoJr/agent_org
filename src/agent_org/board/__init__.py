@@ -3,6 +3,7 @@
 import builtins
 import json
 import math
+import re
 import sqlite3
 from collections.abc import Container, Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -983,12 +984,30 @@ class Board:
                     continue
                 self._move(db, row, "cancelled", now, reason=f"cancelled by {by}")
                 cancelled.append(row["id"])
-                rows += db.execute(
-                    """SELECT * FROM cards WHERE state IN ('queued', 'blocked') AND EXISTS (
-                           SELECT 1 FROM json_each(cards.body, '$.depends_on') WHERE value = ?) ORDER BY rowid""",
-                    (row["id"],),
-                )
+                rows += self._dependents(db, row["id"])
             return cancelled
+
+    @staticmethod
+    def _dependents(db: sqlite3.Connection, card_id: str) -> builtins.list[sqlite3.Row]:
+        return db.execute(
+            """SELECT * FROM cards WHERE state IN ('queued', 'blocked') AND EXISTS (
+                   SELECT 1 FROM json_each(cards.body, '$.depends_on') WHERE value = ?) ORDER BY rowid""",
+            (card_id,),
+        ).fetchall()
+
+    def dependents(self, card_id: str) -> builtins.list[str]:
+        """The cards that have not started and name this one in depends_on."""
+        with self._connect() as db:
+            return [row["id"] for row in self._dependents(db, card_id)]
+
+    def open_role_requests(self, role_id: str) -> builtins.list[str]:
+        """Unanswered cards that ask a person for this role."""
+        name = re.compile(rf"(?<![a-z0-9-]){re.escape(role_id)}(?![a-z0-9-])")
+        with self._connect() as db:
+            return [row["id"] for row in db.execute(
+                """SELECT id, title, description FROM cards
+                   WHERE kind = 'role_request' AND state IN ('queued', 'blocked') ORDER BY rowid"""
+            ) if name.search(f"{row['title']}\n{row['description']}")]
 
     def holds(self, card_id: str, run_id: str) -> bool:
         """Whether a run still has its card, which a person can take back at any time."""
@@ -1242,8 +1261,11 @@ class Board:
                 db.execute("UPDATE api_tokens SET last_used_at = ? WHERE hash = ?", (now, digest))
         return cast(str, row["name"])
 
-    def request_data(self) -> dict[str, Any]:
-        """What the views of requests need, read at one moment in a fixed number of queries."""
+    def request_data(self, turn: int | None = None) -> dict[str, Any]:
+        """What the views of requests need, read at one moment in a fixed number of queries.
+
+        Of the messages without cards only the latest is included, and the given turn.
+        """
         with self._connect() as db:
             db.execute("BEGIN")
             cards = db.execute(
@@ -1282,10 +1304,16 @@ class Board:
                     "SELECT card_id, parent_id FROM card_parents"
                 ).fetchall()),
                 "turns": [dict(row) for row in db.execute(
-                    """SELECT m.turn, m.run_id, m.text, m.at, m.status, r.request_id
-                       FROM chat_messages AS m LEFT JOIN request_revisions AS r USING (run_id)
+                    """WITH latest AS (SELECT MAX(turn) AS turn FROM chat_messages WHERE role = 'user')
+                       SELECT m.turn, m.run_id, m.text, m.at, m.status, m.error, r.request_id,
+                              substr(reply.text, -1500) AS reply
+                       FROM chat_messages AS m JOIN latest
+                       LEFT JOIN request_revisions AS r ON r.run_id = m.run_id
+                       LEFT JOIN chat_messages AS reply ON reply.reply_to = m.turn AND m.turn = latest.turn
                        WHERE m.role = 'user' AND (r.request_id IS NOT NULL
-                         OR m.run_id IN (SELECT run_id FROM chat_cards)) ORDER BY m.turn"""
+                         OR m.run_id IN (SELECT run_id FROM chat_cards)
+                         OR 'c' || m.turn IN (SELECT request_id FROM request_revisions)
+                         OR m.turn IN (latest.turn, ?)) ORDER BY m.turn""", (turn,)
                 )],
                 "accepted": dict(db.execute(
                     "SELECT request_id, accepted_at FROM request_acceptances"
@@ -1334,10 +1362,16 @@ class Board:
         author: str | None = None,
         request: str | None = None,
         attachments: Sequence[str] | None = None,
+        queued: int | None = None,
     ) -> tuple[int, str]:
-        """Start a turn while holding the OS lock for this lane."""
+        """Start a turn while holding the OS lock for this lane.
+
+        queued is the waiting message that this turn sends. LookupError if it is gone.
+        """
         encoded_attachments = json.dumps(list(attachments or []))
         with self._write() as db:
+            if queued is not None and not db.execute("DELETE FROM chat_queue WHERE id = ?", (queued,)).rowcount:
+                raise LookupError("The waiting message was taken back")
             self._recover_chat(db, lane)
             run_id = uuid4().hex
             now = time()
@@ -1354,6 +1388,38 @@ class Board:
             if request is not None:
                 db.execute("INSERT INTO request_revisions VALUES (?, ?)", (run_id, request))
             return turn, run_id
+
+    def queue_chat(
+        self, lane: str, text: str, *, provider: str | None = None, request: str | None = None,
+        attachments: Sequence[str] | None = None,
+    ) -> int:
+        """Keep a message until the turn that is running has ended."""
+        with self._write() as db:
+            return cast(int, db.execute(
+                """INSERT INTO chat_queue (lane, text, at, provider, request_id, attachments)
+                   VALUES (?, ?, ?, ?, ?, ?) RETURNING id""",
+                (lane, text, time(), provider, request, json.dumps(list(attachments or []))),
+            ).fetchone()[0])
+
+    def queued_chats(self, lane: str) -> builtins.list[dict[str, Any]]:
+        with self._connect() as db:
+            return [
+                {**dict(row), "attachments": json.loads(row["attachments"])}
+                for row in db.execute("SELECT * FROM chat_queue WHERE lane = ? ORDER BY id", (lane,))
+            ]
+
+    def unqueue_chat(self, lane: str, queued: int) -> bool:
+        """Take a waiting message back. False if it has already started."""
+        with self._write() as db:
+            return bool(db.execute(
+                "DELETE FROM chat_queue WHERE lane = ? AND id = ?", (lane, queued)
+            ).rowcount)
+
+    def chat_running_since(self) -> float | None:
+        """When the turn that the orchestrator works on began."""
+        with self._connect() as db:
+            row = db.execute("SELECT MIN(at) FROM chat_messages WHERE status = 'running'").fetchone()
+            return cast("float | None", row[0])
 
     @staticmethod
     def _recover_chat(db: sqlite3.Connection, lane: str) -> None:

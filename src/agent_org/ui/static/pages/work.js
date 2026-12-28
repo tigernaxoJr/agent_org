@@ -2,14 +2,15 @@
 
 import { errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
-import { attachmentChips, attachmentPicker } from "../lib/attachments.js";
+import { attachmentChips } from "../lib/attachments.js";
 import { art } from "../lib/art.js";
+import { composer, readDraft, saveDraft } from "../lib/composer.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { keyedList } from "../lib/keyed.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { projectFilter } from "../lib/project-filter.js";
 import { publicText } from "../lib/public-text.js";
-import { acceptRequests, askPanel, cancelAction, cancelTask, cardHref, needsPerson, nowText, requestRow, requestTitle, restoreAction, STATUS, STATUS_ORDER, statusMark, taskWho, unfinished, waitReason } from "../lib/requests.js";
+import { acceptRequests, askPanel, cancelAction, cancelTask, cardHref, needsPerson, nowText, replyPanel, requestRow, requestTitle, restoreAction, STATUS, STATUS_ORDER, statusMark, taskWho, unfinished, waitReason } from "../lib/requests.js";
 import { pageHead, rel, segmented } from "../lib/ui.js";
 import { roleName } from "../lib/roles.js";
 
@@ -80,9 +81,9 @@ function mountList(root, route) {
 
 const STAGES = [["edit", "交辦"], ["gear", "執行"], ["review", "驗收"], ["done", "完成"]];
 
-function stages(status) {
-  if (status === "cancelled") return null;
-  const at = { needs_you: 1, running: 1, to_review: 2, accepted: 4 }[status];
+function stages(status, planned) {
+  if (status === "cancelled" || (status === "accepted" && !planned)) return null;
+  const at = planned ? { needs_you: 1, running: 1, to_review: 2, accepted: 4 }[status] : 0;
   return h("ol", { class: "stages", "aria-label": "目前進度" }, STAGES.map(([name, text], i) =>
     h("li", { class: cls(i < at && "is-done", i === at && "is-now", i === at && status === "needs_you" && "is-stuck"), "aria-current": i === at ? "step" : null },
       h("span", null, icon(i < at ? "check" : i === at && status === "needs_you" ? "reply" : name, 15)), text)));
@@ -142,7 +143,8 @@ function artifacts(result) {
     button.disabled = true;
     try {
       const meta = await post("/attachments/from-artifact", { run_id: result.run_id, path });
-      sessionStorage.setItem("org-pending-attachment", JSON.stringify(meta));
+      const draft = readDraft("chat");
+      saveDraft("chat", { text: draft.text, files: [...(draft.files ?? []), meta] });
       location.hash = "#/chat";
     } catch (error) {
       button.disabled = false;
@@ -217,35 +219,38 @@ const ASK_TEXT = {
 function mountWork(root, route) {
   const back = h("a", { class: "back", href: route.from?.name === "work" && !route.from.param ? "#/work" : "#/home" }, icon("arrow", 15), route.from?.name === "work" && !route.from.param ? "所有工作" : "工作台");
   const head = h("header", { class: "work-head" });
+  const ask = h("div", { class: "work-ask" });
   const tasks = h("div", { class: "task-list" });
   const talks = h("div", { class: "talks" });
   const talkCount = h("span", { class: "section-meta" });
+  const drawAsk = keyedList(ask);
   const drawTasks = keyedList(tasks);
   const drawTalks = keyedList(talks);
-  const area = h("textarea", { class: "composer-input", rows: 1, maxlength: 12000, "aria-label": "要求修改或補充" });
+  const box = composer({ key: `work:${route.param}`, label: "要求修改或補充", maxHeight: 160, onChange: controls, onError: (error) => fail(error) });
+  const { area, picker } = box;
   const change = h("button", { type: "submit", class: "btn btn-quiet" }, icon("edit", 15), h("span", null, "要求修改"));
   const accept = h("button", { type: "button", class: "btn btn-primary", onclick: acceptWork }, icon("check", 15), h("span", null, "接受成果"));
   const feedback = h("div", { hidden: true });
-  const picker = attachmentPicker({ onError: (error) => fail(error) });
   const form = h("form", { class: "composer verdict-bar", onsubmit: send }, picker.bar, area, picker.input,
     h("div", { class: "composer-tools" }, picker.button, h("span", { class: "home-note" }), change, accept));
+  picker.accept(form);
   // 驗收時直接顯示；其他時候收成一顆按鈕，免得跟任務裡的回覆框混淆。
   let wantsForm = false;
   const opener = h("button", { type: "button", class: "btn btn-quiet dock-open", onclick: () => {
     wantsForm = true;
     controls();
+    box.fit();
     area.focus();
   } }, icon("edit", 15), h("span", null, "補充或改變方向"));
   const note = form.querySelector(".home-note");
   const layout = h("div", { class: "work-page" }, head,
     h("div", { class: "work-grid" },
-      h("section", { "aria-label": "任務與成果" }, tasks),
+      h("section", { "aria-label": "任務與成果" }, ask, tasks),
       h("aside", { "aria-label": "對話" }, h("div", { class: "section-head" }, h("h2", null, "這件工作的對話"), talkCount), talks)),
     h("div", { class: "verdict-dock" }, feedback, opener, form));
   root.append(back, layout);
   let work = null;
   let busy = false;
-  let replying = false;
   let solo; // 開頁時任務少就全部攤開；之後不因任務變多而收起正在看的內容。
   const opened = new Map();
   // 只建立一次：每 5 秒的更新不能把展開中的確認收起來。
@@ -257,17 +262,17 @@ function mountWork(root, route) {
   root.append(missing);
 
   function controls() {
-    const text = area.value.trim();
-    form.hidden = !(work?.status === "to_review" || wantsForm || text);
-    opener.hidden = !form.hidden || replying;
-    area.style.setProperty("height", "auto");
-    area.style.setProperty("height", `${Math.min(area.scrollHeight, 160)}px`);
-    accept.hidden = work?.status !== "to_review" || Boolean(text);
-    change.hidden = work?.status === "to_review" && !text;
-    change.className = cls("btn", text ? "btn-primary" : "btn-quiet");
-    area.disabled = busy || replying;
-    change.disabled = busy || replying || !text;
-    accept.disabled = busy || replying;
+    if (!work) return;
+    const review = work.status === "to_review";
+    const written = Boolean(box.text || picker.items().length || picker.uploading());
+    form.hidden = !(review || wantsForm || written);
+    opener.hidden = !form.hidden || Boolean(work.reply); // 執行長的提問已經有自己的回答欄。
+    accept.hidden = !review || written;
+    change.hidden = review && !written;
+    change.className = cls("btn", written ? "btn-primary" : "btn-quiet");
+    area.disabled = busy;
+    change.disabled = busy || !box.ready;
+    accept.disabled = busy;
   }
   function fail(error) {
     feedback.hidden = !error;
@@ -295,26 +300,14 @@ function mountWork(root, route) {
   }
   function send(event) {
     event.preventDefault();
-    if (busy || replying || !area.value.trim()) return;
+    if (busy || !box.ready) return;
     attempt(async () => {
-      const attachmentIds = picker.ids();
-      await post("/chat", {
-        text: area.value,
-        request: work.id,
-        ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
-      });
-      area.value = "";
-      picker.clear();
+      const { queued } = await post("/chat", { ...box.body(), request: work.id });
+      box.clear();
       wantsForm = false;
-      toast("已交給執行長安排。");
+      toast(queued ? "執行長正在回覆另一則訊息，這則排在下一個。" : "已交給執行長安排。");
     });
   }
-  area.addEventListener("input", controls);
-  area.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-    event.preventDefault();
-    form.requestSubmit();
-  });
 
   const update = (next) => {
     layout.hidden = false;
@@ -326,10 +319,15 @@ function mountWork(root, route) {
     const text = first.length > 121 ? work.text.trim() : rest.join("\n").trim();
     swap(head,
       h("div", { class: "work-title-row" }, h("h1", null, requestTitle(work)), statusMark(work.status),
-        ["running", "needs_you"].includes(work.status) ? cancel : null),
+        work.cards.some(unfinished) || (work.status === "running" && !work.cards.length) ? cancel : null),
       text ? h("p", { class: "work-text" }, publicText(text)) : null,
       h("div", { class: "card-facts" }, nowText(work) ? h("span", null, nowText(work)) : null, work.projects?.length ? h("span", null, work.projects.join("、")) : null, h("span", null, "交辦於 ", rel(work.at))),
-      stages(work.status));
+      stages(work.status, work.cards.length > 0));
+    // 沒有任務時說明現在在哪一步；執行長的提問排在任務前面。
+    drawAsk(work.reply ? [work.reply] : work.cards.length ? [] : [{ status: work.status }], (row) => String(row.turn ?? "empty"), (row) => row.turn
+      ? h("div", { class: "need" }, replyPanel(work))
+      : h("p", { class: "work-empty" }, row.status === "running"
+        ? ["執行長正在了解你的需求，任務排好後會列在這裡。", h("a", { class: "link", href: "#/chat" }, "看即時回覆")] : "這則訊息沒有開出任務，內容在對話裡。"));
     const cards = [...work.cards].sort((a, b) => PLACE(a) - PLACE(b));
     solo ??= cards.length <= 2;
     // 只有一個任務時，取消它就是取消整件工作，不必再放一顆按鈕。
@@ -341,13 +339,13 @@ function mountWork(root, route) {
     })), ({ card }) => card.id, (item) => taskItem(item, solo, opened));
     const rows = work.messages ?? [];
     const last = rows.at(-1);
-    replying = last?.role === "user" && last.status === "running";
+    const replying = last?.role === "user" && last.status === "running";
     drawTalks([...rows, ...(replying ? [{ waiting: true, at: last.at }] : [])], (row) => row.turn ?? "waiting", (row) => row.waiting
       ? h("div", { class: "msg-waiting", role: "status" }, h("span", { class: "live-dot" }), "執行長正在安排", h("span", { class: "mono", "data-started": Math.round(row.at) }, "")) : message(row));
     layout.classList.toggle("is-solo", !rows.length);
     talkCount.textContent = rows.length ? `${rows.length} 則` : "";
     const [placeholder, label] = ASK_TEXT[work.status] ?? ASK_TEXT.running;
-    area.placeholder = replying ? "執行長回覆後可以繼續補充" : placeholder;
+    area.placeholder = replying ? "執行長正在安排，補充的內容會排在這次之後" : placeholder;
     change.lastChild.textContent = label;
     opener.lastChild.textContent = work.status === "accepted" ? "要求修改" : "補充或改變方向";
     note.textContent = work.status === "to_review" ? "接受只代表你看過了，不會再更動檔案" : "";

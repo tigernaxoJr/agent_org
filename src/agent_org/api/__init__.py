@@ -70,6 +70,7 @@ def board(store: Board, *, done_limit: int | None = 50) -> dict[str, Any]:
         "cards": groups,
         "counts": store.card_counts(),
         "active_runs": active_runs(store),
+        "chat_since": store.chat_running_since(),
         "stopped": store.is_stopped(),
         "review_enabled": store.review_enabled(),
     }

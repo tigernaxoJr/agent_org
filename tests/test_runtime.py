@@ -242,7 +242,7 @@ def test_profile_login_version_downgrade_and_capacity_routing(
     } == {"backup": "expired", "default": "ok"}
     [request] = store.list(state="queued")
     assert request["kind"] == "human_action"
-    assert request["title"] == "需要人類：重新登入 codex/backup"
+    assert request["title"] == "重新登入 codex/backup"
 
     def report():
         return {row["capability"]: row["state"] for row in api.providers(runtime)["adapters"]}
@@ -439,7 +439,7 @@ def test_expired_profile_from_probe_creates_one_login_card(tmp_path):
     router.refresh()
     router.refresh()
     [request] = store.list(state="queued")
-    assert request["title"] == "需要人類：重新登入 codex/backup"
+    assert request["title"] == "重新登入 codex/backup"
 
 
 def test_login_rejects_named_profile_without_config_dir(tmp_path):

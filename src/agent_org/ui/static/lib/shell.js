@@ -95,8 +95,9 @@ function crewRows(board, roles) {
   const working = runs.map((run) => {
     const task = cards.get(run.card_id)?.title ?? run.card_id;
     const prefix = run.phase === "review" ? "審查：" : run.state === "in_review" ? "檢查中：" : "";
-    return { role: run.role_id, state: run.state, card: run.card_id, task: prefix + task, started: Math.round(run.started_at) };
+    return { role: run.role_id, state: run.state, href: `#/history/${encodeURIComponent(run.card_id)}`, task: prefix + task, started: Math.round(run.started_at) };
   });
+  if (board?.chat_since) working.unshift({ role: "orchestrator", state: "claimed", href: "#/chat", task: "回覆你的訊息", started: Math.round(board.chat_since) });
   const busy = new Set(working.map((row) => row.role));
   const idle = (roles ?? []).filter((role) => role.status === "active" && !busy.has(role.id)).map((role) => ({ role: role.id }));
   return [...working, ...idle];
@@ -105,20 +106,20 @@ function crewRows(board, roles) {
 // 點員工進他的設定；正在做的任務另有自己的連結。
 function crewRow(row) {
   const name = roleName(row.role);
-  return h("div", { class: cls("crew", !row.card && "is-idle") },
+  return h("div", { class: cls("crew", !row.href && "is-idle") },
     monogram(row.role, { state: row.state ?? "idle" }),
     h("div", null,
       h("div", { class: "crew-line" },
-        h("a", { class: "crew-name", href: `#/roles/${encodeURIComponent(row.role)}`, "data-key": `crew-role:${row.card ?? row.role}`, "aria-label": `${name}的設定` }, name),
-        row.card
+        h("a", { class: "crew-name", href: `#/roles/${encodeURIComponent(row.role)}`, "data-key": `crew-role:${row.href ?? row.role}`, "aria-label": `${name}的設定` }, name),
+        row.href
           ? h("span", { class: "crew-time", "data-started": row.started, "data-unit": "minute" }, roughDuration(Date.now() / 1000 - row.started))
           : h("span", { class: "crew-time" }, "待命")),
-      row.card ? h("a", { class: "crew-task", href: `#/history/${encodeURIComponent(row.card)}`, "data-key": `crew:${row.card}`, "data-tip": row.task }, row.task) : null),
+      row.href ? h("a", { class: "crew-task", href: row.href, "data-key": `crew:${row.href}`, "data-tip": row.task }, row.task) : null),
   );
 }
 
 function roster(rows) {
-  const working = rows.filter((row) => row.card).length;
+  const working = rows.filter((row) => row.href).length;
   const hidden = rows.length - CREW_LIMIT;
   return [
     h("div", { class: "roster-head" }, h("strong", null, "AI 員工"), h("span", null, working ? `${working} 件進行中` : "目前都在待命")),

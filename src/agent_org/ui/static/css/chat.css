@@ -154,6 +154,22 @@ body[data-page="chat"] #view > .empty { padding-top: 24dvh; }
 .composer-input { display: block; width: 100%; min-height: 50px; max-height: 220px; padding: 14px 18px 6px; border: 0; background: none; resize: none; font-size: 15px; line-height: 1.7; }
 .composer-input:focus-visible { outline: none; }
 .composer-input::placeholder { color: var(--text-3); }
+.composer.is-drop { border-color: var(--accent); border-style: dashed; background: var(--brand-bg); }
+.composer-files { padding: 12px 14px 0; }
+.composer-attach { height: 30px; padding: 0 8px; font-size: 13px; }
+.files { display: flex; flex-wrap: wrap; gap: 6px; }
+.files[hidden] { display: none; }
+.file-chip { display: inline-flex; align-items: center; gap: 6px; max-width: min(280px, 100%); min-height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 13px; }
+.file-chip > .icon { flex: none; color: var(--text-3); }
+.file-chip > span:not(.live-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip.is-loading { color: var(--text-3); }
+a.file-chip:hover { border-color: var(--border-strong); }
+.file-remove { display: grid; place-items: center; flex: none; width: 24px; height: 24px; margin-right: -7px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--text-3); }
+.file-remove:hover { background: var(--surface-3); color: var(--text); }
+.msg.is-user .files { justify-content: flex-end; margin-top: 6px; }
+.msg-queue { display: contents; }
+.msg.is-queued .msg-bubble { opacity: 0.62; }
+.msg-opened .act { margin-top: 6px; }
 .composer-tools { display: flex; align-items: center; gap: 10px; padding: 4px 8px 8px 10px; }
 .composer-select { height: 30px; padding: 0 4px 0 8px; border: 0; border-radius: 6px; background: none; font-size: 13px; color: var(--text-2); cursor: pointer; }
 .composer-select option { background: var(--surface); color: var(--text); }

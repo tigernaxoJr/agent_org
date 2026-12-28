@@ -1,12 +1,14 @@
 // 對話：與執行長交代工作。首次使用時先帶使用者完成登入與登記專案。
 
-import { action, button, errorBlock, keeper, requestRefresh } from "../lib/actions.js";
+import { action, button, errorBlock, keeper, requestRefresh, toast } from "../lib/actions.js";
 import { get, post, viewId } from "../lib/api.js";
-import { attachmentChips, attachmentPicker } from "../lib/attachments.js";
+import { attachmentChips } from "../lib/attachments.js";
+import { composer } from "../lib/composer.js";
 import { cls, h, icon } from "../lib/dom.js";
 import { full, STATES, STATE_LABEL } from "../lib/format.js";
 import { maskedText, renderMarkdown } from "../lib/markdown.js";
 import { publicText } from "../lib/public-text.js";
+import { cancelAction, unfinished } from "../lib/requests.js";
 import { monogram, stateIcon } from "../lib/ui.js";
 import { loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
@@ -16,7 +18,6 @@ const PROVIDER_LABELS = { codex: "Codex", claude: "Claude", agy: "Antigravity" }
 const PROVIDER_NOTES = { codex: "OpenAI", claude: "Anthropic 的 Claude Code", agy: "Google" };
 const NO_REPLY = "這輪已停止或沒有完成";
 const STARTERS = ["盤點目前的工作，建議下一步", "我有一個新功能想做，先幫我拆成任務", "哪些任務卡住了？原因是什麼？"];
-const DRAFT = "agent-org-chat-draft" + viewId;
 const NEAR_BOTTOM = 32;
 const PAGE_TURNS = 50;
 const FAR_FROM_BOTTOM = 160;
@@ -132,24 +133,6 @@ function onboarding() {
   };
 }
 
-// 打到一半的訊息留在這個分頁，換頁或服務重新啟動造成的重新載入都不會弄丟。
-function readDraft() {
-  try {
-    return sessionStorage.getItem(DRAFT) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function saveDraft(text) {
-  try {
-    if (text) sessionStorage.setItem(DRAFT, text);
-    else sessionStorage.removeItem(DRAFT);
-  } catch {
-    // 沒有儲存空間時只是不保留草稿。
-  }
-}
-
 // ---------- 訊息 ----------
 
 function copyButton(getText) {
@@ -168,16 +151,19 @@ function copyButton(getText) {
   }, icon("copy", 13), label);
 }
 
-function userRow(message, onRestore) {
+function userRow(message, onRestore, onRetry) {
   const mark = icon("alert", 14);
   const note = h("span", null);
-  const restore = h("button", { type: "button", class: "msg-tool", onclick: () => onRestore(message.text) }, icon("undo", 13), h("span", null, "放回輸入框"));
-  const failed = h("div", { class: "msg-failed", hidden: true, role: "status" }, mark, note, restore);
+  const retry = h("button", { type: "button", class: "msg-tool", onclick: () => onRetry(message.turn) }, icon("undo", 13), h("span", null, "再試一次"));
+  const restore = h("button", { type: "button", class: "msg-tool", onclick: () => onRestore(message.text, message.attachments ?? []) }, icon("edit", 13), h("span", null, "放回輸入框修改"));
+  const opened = h("div", { class: "msg-opened" });
+  const failed = h("div", { class: "msg-failed", hidden: true, role: "status" }, mark, note, retry, restore);
+  let cardKey;
   return {
     root: h("article", { class: "msg is-user", "aria-label": message.author ?? "你" },
       h("p", { class: "msg-bubble" }, publicText(message.text)),
       attachmentChips(message.attachments),
-      failed,
+      failed, opened,
       h("div", { class: "msg-foot" },
         message.author ? h("span", { class: "msg-author" }, h("span", { class: "mono" }, message.author), " 透過 API 送出") : null,
         h("time", { datetime: new Date(message.at * 1000).toISOString(), "data-tip": full(message.at) }, timeFormat.format(message.at * 1000))),
@@ -185,10 +171,21 @@ function userRow(message, onRestore) {
     update() {},
     // reason 為 null 表示這輪有回覆或仍在進行。
     // 有原因的是失敗，用錯誤色標示；自己停止的不是。
-    setFailed(reason, canRestore, isError) {
+    setFailed(reason, canRestore, isError, value, isLast) {
       failed.hidden = !reason;
       failed.classList.toggle("is-error", isError);
       restore.hidden = !canRestore;
+      retry.hidden = !isLast;
+      // 停下來之前已經開的任務不會自己停，讓人就地一起取消。
+      const cards = reason && value.request ? value.cards.filter((card) => unfinished(card)) : [];
+      const key = cards.map((card) => card.id).join();
+      if (key !== cardKey) {
+        cardKey = key;
+        opened.replaceChildren(cards.length ? cancelAction({
+          text: `已開的 ${cards.length} 個任務仍會執行，全部取消`, title: "取消已開的任務？", okText: "取消任務",
+          path: "/requests/cancel", body: { id: value.request }, names: () => cards.map((card) => publicText(card.title) || card.id),
+        }) : "");
+      }
       if (reason && note.textContent !== reason) note.textContent = reason;
     },
   };
@@ -280,7 +277,7 @@ export default {
       h("p", null, "用平常說話的方式描述就好，例如「幫登入頁加上忘記密碼」。執行長會安排其餘的事。"),
       h("ol", { class: "flow" }, [["你說需求", "不用寫規格"], ["AI 分工執行", "拆成任務，交給合適的職位"], ["檢查後交付", "通過檢查才算完成"]].map(([title, note], i) =>
         h("li", null, h("span", { class: "flow-mark" }, String(i + 1)), h("strong", null, title), h("span", null, note)))),
-      h("div", { class: "starters" }, STARTERS.map((text) => h("button", { type: "button", class: "starter", onclick: () => fill(text) }, text, icon("arrow", 15)))),
+      h("div", { class: "starters" }, STARTERS.map((text) => h("button", { type: "button", class: "starter", onclick: () => box.fill(text) }, text, icon("arrow", 15)))),
     );
     const earlier = h("div", { class: "chat-earlier", hidden: true }, button("顯示更早的訊息", {
       tone: "ghost",
@@ -293,15 +290,11 @@ export default {
     messages.append(column);
     const latestButton = h("button", { type: "button", class: "to-latest", hidden: true, onclick: () => scrollToEnd(true) }, icon("down", 15), "跳到最新");
 
-    const area = h("textarea", {
-      class: "composer-input", rows: 1, maxlength: 12000,
-      "aria-label": "訊息", "aria-describedby": "chat-keyboard", placeholder: "描述你想完成的事",
+    const box = composer({
+      key: "chat", label: "訊息", placeholder: "描述你想完成的事", onChange: () => controls(), onError: (error) => setFeedback(error),
     });
-    const picker = attachmentPicker({
-      onError: (error) => setFeedback(error),
-      isDisposed: () => disposed,
-      loadStaged: true,
-    });
+    const { area, picker } = box;
+    area.setAttribute("aria-describedby", "chat-keyboard");
     const provider = h("select", { class: "composer-select", "aria-label": "使用的服務" }, h("option", { value: "" }, "自動選擇"));
     const routePreview = h("span", { class: "composer-route", "aria-live": "polite" });
     const send = h("button", { type: "submit", class: "composer-send", "aria-label": "送出", "data-tip": "送出（Enter）", disabled: true }, icon("send", 18));
@@ -335,9 +328,11 @@ export default {
         stop, send,
       ),
     );
+    picker.accept(form);
     form.addEventListener("click", (event) => {
       if (event.target === form) area.focus();
     });
+    const waiting = h("div", { class: "msg-queue", "aria-label": "排隊中的訊息" });
 
     const status = h("span", { class: "chat-status", role: "status" });
     const sideCards = h("div", { class: "works is-plain" });
@@ -361,6 +356,8 @@ export default {
     const stoppedTurns = new Set();
     let data;
     let history = [];
+    let queue = [];
+    let queueKey;
     let stream = null;
     let busy = false;
     let sending = false;
@@ -420,36 +417,61 @@ export default {
 
     // ---- 輸入區 ----
 
-    function grow() {
-      area.style.setProperty("height", "auto");
-      area.style.setProperty("height", `${Math.min(area.scrollHeight, 220)}px`);
-    }
-
-    function fill(text) {
-      area.value = text;
-      grow();
-      controls();
-      area.focus();
-      area.setSelectionRange(text.length, text.length);
-    }
-
     function setFeedback(error) {
       feedback.hidden = !error;
       feedback.replaceChildren(...(error ? [errorBlock(error)] : []));
     }
 
     function controls() {
-      const locked = busy || sending;
-      saveDraft(area.value);
       create.hidden = !history.length;
-      area.disabled = provider.disabled = create.disabled = locked;
-      send.hidden = busy;
-      send.disabled = locked || !area.value.trim();
+      create.disabled = busy || sending;
+      area.disabled = provider.disabled = sending;
+      // 回覆中也能先寫下一則，送出後會排隊。
+      send.hidden = busy && !box.text;
+      send.disabled = sending || !box.ready;
+      send.dataset.tip = busy ? "排在這輪之後（Enter）" : "送出（Enter）";
       stop.hidden = !busy;
       stop.disabled = stopping;
       const label = stopping ? "停止中" : busy ? "回覆中" : sending ? "送出中" : "待命";
-      if (status.textContent !== label) status.replaceChildren(h("span", { class: locked ? "live-dot" : "dot st-idle" }), label);
+      if (status.textContent !== label) status.replaceChildren(h("span", { class: busy || sending ? "live-dot" : "dot st-idle" }), label);
       drawFailures();
+    }
+
+    function drawQueue() {
+      const key = JSON.stringify(queue);
+      if (key === queueKey) return;
+      queueKey = key;
+      waiting.replaceChildren(...queue.map((item) => h("article", { class: "msg is-user is-queued", "aria-label": "排隊中的訊息" },
+        h("p", { class: "msg-bubble" }, publicText(item.text)),
+        attachmentChips(item.attachments),
+        h("div", { class: "msg-foot" }, h("span", null, "排隊中，這輪回覆完就送出"),
+          h("button", { type: "button", class: "msg-tool", onclick: () => takeBack(item) }, icon("undo", 13), h("span", null, "收回"))))));
+    }
+
+    async function takeBack(item) {
+      try {
+        await post("/chat/unqueue", { id: item.id });
+        queue = queue.filter((other) => other.id !== item.id);
+        // 輸入框已經有別的內容時不蓋掉，接在後面。
+        box.fill([area.value, item.text].filter(Boolean).join("\n\n"), [...picker.items(), ...(item.attachments ?? [])]);
+        drawQueue();
+      } catch (error) {
+        setFeedback(error);
+        requestRefresh();
+      }
+    }
+
+    async function retry(turn) {
+      try {
+        setFeedback(null);
+        const { queued } = await post("/chat/retry", { turn });
+        if (queued) toast("排在下一則送出。");
+        scrollToEnd();
+      } catch (error) {
+        setFeedback(error);
+      } finally {
+        requestRefresh();
+      }
     }
 
     // ---- 訊息 ----
@@ -459,8 +481,10 @@ export default {
         const row = rows.get(message.turn);
         if (!row?.setFailed) continue;
         const reply = history[index + 1];
-        const unanswered = !busy && !sending && (reply?.role !== "orchestrator" || reply.partial);
-        row.setFailed(unanswered ? message.error ?? (stoppedTurns.has(message.turn) ? "已停止" : NO_REPLY) : null, !area.value.trim(), Boolean(message.error));
+        const isLast = !history.slice(index + 1).some((later) => later.role === "user");
+        const unanswered = !(isLast && (busy || sending)) && (reply?.role !== "orchestrator" || reply.partial);
+        row.setFailed(unanswered ? message.error ?? (stoppedTurns.has(message.turn) ? "已停止" : NO_REPLY) : null, !area.value.trim(), Boolean(message.error),
+          message, isLast);
       }
     }
 
@@ -496,7 +520,7 @@ export default {
         }
         if (row) row.update(value);
         else {
-          const next = message.role === "user" ? userRow(value, fill) : assistantRow(value);
+          const next = message.role === "user" ? userRow(value, box.fill, retry) : assistantRow(value);
           rows.set(message.turn, next);
           column.append(next.root);
         }
@@ -508,6 +532,7 @@ export default {
       }
       welcome.hidden = Boolean(history.length);
       if (stream && !stream.row.root.isConnected) column.append(stream.row.root);
+      if (column.lastElementChild !== waiting) column.append(waiting);
     }
 
     function disconnect() {
@@ -594,29 +619,26 @@ export default {
 
     async function sendMessage(event) {
       event.preventDefault();
-      if (busy || sending || !area.value.trim()) return;
+      if (sending || !box.ready) return;
       const restoreFocus = form.contains(document.activeElement);
-      const text = area.value;
+      const message = { role: "user", at: Date.now() / 1000, text: area.value, attachments: picker.items(), cards: [] };
       sending = true;
       setFeedback(null);
       controls();
       try {
-        const attachmentIds = picker.ids();
-        const attached = picker.items();
-        const { turn } = await post("/chat", {
-          text,
-          ...(provider.value ? { provider: provider.value } : {}),
-          ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
-        });
+        const { turn, queued } = await post("/chat", { ...box.body(), ...(provider.value ? { provider: provider.value } : {}) });
+        box.clear();
         if (disposed) return;
-        area.value = "";
-        picker.clear();
-        grow();
-        const user = { turn, role: "user", at: Date.now() / 1000, text, attachments: attached, cards: [] };
-        history = [...history.filter((message) => message.turn < turn), user];
-        busy = true;
-        connect(user);
-        drawHistory();
+        if (queued) {
+          queue = [...queue, { ...message, id: queued }];
+          drawQueue();
+        } else {
+          const user = { ...message, turn };
+          history = [...history.filter((row) => row.turn < turn), user];
+          busy = true;
+          connect(user);
+          drawHistory();
+        }
         controls();
         scrollToEnd();
       } catch (error) {
@@ -625,7 +647,7 @@ export default {
         sending = false;
         if (!disposed) {
           controls();
-          if (restoreFocus) (busy ? stop : area).focus({ preventScroll: true });
+          if (restoreFocus) area.focus({ preventScroll: true });
           requestRefresh();
         }
       }
@@ -650,19 +672,7 @@ export default {
       }
     }
 
-    area.addEventListener("input", () => {
-      grow();
-      controls();
-    });
     provider.addEventListener("change", previewRoute);
-    area.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      form.requestSubmit();
-    });
-    area.value = readDraft();
-    controls();
-    if (area.value) requestAnimationFrame(grow);
 
     function drawGuide() {
       if (!data) return;
@@ -731,7 +741,7 @@ export default {
       let cards = null;
       if (next.board) {
         const open = ["claimed", "in_review", "queued", "blocked"]
-          .flatMap((state) => next.board.cards[state] ?? []).filter((card) => card.id);
+          .flatMap((state) => next.board.cards[state] ?? []).filter((card) => card.id && !card.id.startsWith("provider-login-"));
         const byId = new Map(open.map((card) => [card.id, card]));
         const recent = next.history.messages.flatMap((message) => message.cards).reverse();
         const ordered = new Set([...recent.map((card) => card.id), ...byId.keys()]);
@@ -758,7 +768,9 @@ export default {
       if (snapshot.busy && user) connect(user, snapshot.provider);
       busy = snapshot.busy || Boolean(stream);
       if (!busy) stopping = false;
+      queue = snapshot.queued ?? [];
       drawHistory();
+      drawQueue();
       controls();
       if (focusStop && !busy) area.focus({ preventScroll: true });
       if (wasHidden && !layout.hidden) requestAnimationFrame(() => scrollToEnd());

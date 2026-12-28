@@ -63,7 +63,7 @@ def test_cards_are_grouped_by_what_the_person_asked_for(store, card):
     assert (chat["title"], chat["origin"], chat["done"], chat["total"]) == ("幫登入頁加上忘記密碼", "chat", 0, 3)
     detail = requests.detail(store, root, {})
     assert [row["text"].strip()[:4] for row in detail["messages"]] == ["幫登入頁", "已安排", "按鈕要大", "已安排"]
-    assert requests.detail(store, f"c{talk}", {}) is None
+    assert requests.detail(store, f"c{talk}", {})["cards"] == []  # Not listed, but it can be opened.
 
 
 def test_status_follows_the_cards_until_the_person_accepts(store, card, actions):
@@ -89,6 +89,32 @@ def test_status_follows_the_cards_until_the_person_accepts(store, card, actions)
     store.finish_chat(LANE, turn, run_id, "ok", "好", RunLog(exit_code=0), None)
     finish(store, extra)
     assert status(store, root) == "to_review"
+
+
+def test_a_request_begins_with_the_message_and_ends_only_when_nothing_is_open(store, card, actions):
+    def answer(text, reply, result="ok", request=None, error=None):
+        turn, run_id = store.begin_chat(LANE, text, None, request)
+        assert status(store, request or f"c{turn}") == "running"
+        store.finish_chat(LANE, turn, run_id, result, reply, RunLog(exit_code=0), None, error=error)
+        return f"c{turn}"
+
+    root = answer("幫登入頁加上忘記密碼", "可以。\n\n要放在哪一個專案？")
+    row = requests.listing(store)["requests"][0]
+    assert (row["id"], row["status"], row["reply"]["failed"]) == (root, "needs_you", False)
+    assert "哪一個專案" in row["reply"]["text"]
+
+    answer("放在 web", "", "error", root, "額度用完了。")
+    row = requests.listing(store)["requests"][0]
+    assert (row["id"], row["title"], row["reply"]) == (
+        root, "幫登入頁加上忘記密碼", {"turn": 3, "failed": True, "text": "額度用完了。"},
+    )
+    assert actions.handle("/requests/accept", {"ids": [root]})["accepted"] == [root]
+    assert requests.listing(store)["requests"] == []
+
+    answer("目前進度如何？", "都完成了。")
+    assert requests.listing(store)["requests"] == []
+    ask(store, card, "再做一件")
+    assert [row["status"] for row in requests.listing(store)["requests"]] == ["running"]
 
 
 def test_a_card_for_a_person_needs_them_even_while_queued(store, card):

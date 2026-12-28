@@ -688,7 +688,7 @@ class ProviderRouter:
             return
         card: Card = {
             "id": card_id,
-            "title": f"需要人類：重新登入 {provider}/{profile}",
+            "title": f"重新登入 {provider}/{profile}",
             "description": f"請從帳號頁重新登入，或執行 `org login {provider} --profile {profile}`。",
             "acceptance": [f"{provider}/{profile} 的登入狀態恢復為 ok。"],
             "kind": "human_action",

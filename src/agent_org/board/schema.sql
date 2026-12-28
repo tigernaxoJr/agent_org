@@ -155,6 +155,17 @@ CREATE INDEX IF NOT EXISTS chat_by_lane ON chat_messages (lane, turn);
 CREATE UNIQUE INDEX IF NOT EXISTS active_chat_by_lane ON chat_messages (lane)
     WHERE status = 'running';
 
+-- Messages written while the orchestrator still answers an earlier one, in the order they start.
+CREATE TABLE IF NOT EXISTS chat_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane TEXT NOT NULL,
+    text TEXT NOT NULL,
+    at REAL NOT NULL,
+    provider TEXT,
+    request_id TEXT,
+    attachments TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE TABLE IF NOT EXISTS chat_handoffs (
     lane TEXT PRIMARY KEY,
     summary TEXT NOT NULL

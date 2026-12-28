@@ -120,6 +120,7 @@ _ACTIONS = {
     "deny_skill",
     "chat_send",
     "chat_stop",
+    "chat_unqueue",
     "chat_new",
     "create_card",
     "cancel_card",
@@ -295,6 +296,8 @@ class Actions:
         """Refuse new writes; returns once a write that already started is done."""
         with self.lock:
             self.closing = True
+            if self.chat is not None:
+                self.chat.close()
         self.web_login.close()
 
     @property
@@ -676,9 +679,13 @@ class Actions:
         """Take back everything of a request that is not finished yet."""
         request = self._known_request(request_id)
         # A turn that still plans the request would open new cards for it.
-        stopped = self.chat is not None and any(turn["status"] == "running" for turn in request["turns"])
-        if stopped and self.chat:
-            self.store.stop_chat(self.chat.lane)
+        stopped = False
+        if self.chat is not None:
+            for row in self.store.queued_chats(self.chat.lane):
+                if row["request_id"] == request["id"]:
+                    stopped = self.store.unqueue_chat(self.chat.lane, row["id"]) or stopped
+            if any(turn["status"] == "running" for turn in request["turns"]):
+                stopped = self.store.stop_chat(self.chat.lane) or stopped
         cancelled: list[str] = []
         for card in request["cards"]:
             if card["state"] not in ("done", "cancelled") and card["id"] not in cancelled:
@@ -700,7 +707,7 @@ class Actions:
             raise ActionError(400, "請指定 1 到 500 件工作。")
         ready = {
             row["id"] for row in requests.listing(self.store)["requests"]
-            if row["status"] == "to_review"
+            if row["status"] == "to_review" or row["reply"]  # Noting a reply ends the wait for an answer.
         }
         accepted = [value for value in dict.fromkeys(ids) if value in ready]
         for value in accepted:
@@ -726,13 +733,24 @@ class Actions:
                     except ValueError as error:
                         raise ActionError(400, str(error)) from error
                     validated_ids = [meta["id"] for meta in metas]
-                turn = self.chat.submit(
-                    text, body.get("provider"), request=request,
-                    author=None if self.who == WHO else self.who.removeprefix("agent:"),
-                    attachments=validated_ids,
-                )
-                self._audit("chat_send", f"chat:{turn}")
-                return {"turn": turn}
+                if self.who != WHO:  # An outside agent waits for its turn number, so it tries again.
+                    turn = self.chat.submit(
+                        text, body.get("provider"), request=request,
+                        author=self.who.removeprefix("agent:"), attachments=validated_ids,
+                    )
+                    self._audit("chat_send", f"chat:{turn}")
+                    return {"turn": turn}
+                sent = self.chat.send(text, body.get("provider"), request=request, attachments=validated_ids)
+                self._audit("chat_send", f"chat:{sent.get('turn', 'queued')}")
+                return dict(sent)
+            if parts == ["chat", "retry"]:
+                return self._retry_chat(body.get("turn"))
+            if parts == ["chat", "unqueue"]:
+                queued = body.get("id")
+                if not isinstance(queued, int) or not self.store.unqueue_chat(self.chat.lane, queued):
+                    raise ActionError(409, "這則訊息已經送出了。")
+                self._audit("chat_unqueue", "chat:queued")
+                return {"ok": True}
             if parts == ["chat", "stop"]:
                 stopped = self.store.stop_chat(self.chat.lane)
                 self._audit("chat_stop", "chat:stop")
@@ -748,13 +766,50 @@ class Actions:
             raise ActionError(409, "執行長的職位設定不正確，請先用 org validate 檢查 roles 資料夾。") from error
         raise ActionError(404, "沒有這個操作。")
 
+    def _retry_chat(self, turn: object) -> dict[str, Any]:
+        """Send a message again whose turn failed or was stopped, as part of the same request."""
+        assert self.chat is not None
+        row = self.store.chat_turn(self.chat.lane, turn) if isinstance(turn, int) else None
+        if row is None:
+            raise ActionError(404, "找不到這則訊息。")
+        if row["status"] not in ("error", "stopped"):
+            raise ActionError(409, "這則訊息已經有回覆，不用再送一次。")
+        assert isinstance(turn, int)
+        sent = self.chat.send(
+            row["text"], request=self.store.chat_request(turn) or f"c{turn}", attachments=row["attachments"],
+        )
+        self._audit("chat_send", f"chat:{sent.get('turn', 'queued')}")
+        return dict(sent)
+
+    def _go_on(self, text: str, request: str | None = None) -> bool:
+        """Let the orchestrator go on with work that has waited for the person."""
+        if self.chat is None:
+            return False
+        try:
+            self.chat.send(text, request=request)
+        except Exception:  # What the person did is saved; only the next step is missing.
+            LOG.exception("Could not tell the orchestrator")
+            return False
+        return True
+
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
             raise ActionError(400, "職位 ID 格式不正確。")
         with role_registry_lock(self.store.path.parent) as acquired:
             if not acquired:
                 raise ActionError(409, "職位總表正在更新，請稍後重試。")
-            return self._approve_role(role_id)
+            result = self._approve_role(role_id)
+        # Outside the lock, because the orchestrator may propose the next role at once.
+        title = next((entry.get("title") for entry in api.roles(self.root) if entry.get("id") == role_id), role_id)
+        request = None
+        for card in self.store.open_role_requests(role_id):
+            request = requests.of_card(self.store, card)
+            self.store.resolve_card(card, by=self.who, note=f"職位「{title}」已核准。")
+        result["continued"] = self._go_on(
+            f"職位「{title}」（{role_id}）已經核准啟用。請接著安排原本在等這個職位的工作；沒有的話，簡短告訴我就好。",
+            request if request and request.startswith("c") else None,
+        )
+        return result
 
     def set_role_routing(self, role_id: str, body: dict[str, Any]) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
@@ -984,7 +1039,18 @@ class Actions:
         except InvalidTransition as error:
             raise ActionError(409, "只有等待處理的「請人處理」與「職位申請」任務可以標為已處理。") from error
         self._audit("resolve", f"card:{card_id}", note=text)
-        return {"ok": True, "card": card_id, "state": card["state"]}
+        # Cards that wait for this one start by themselves. Otherwise someone has to plan what follows.
+        waiting = self.store.dependents(card_id)
+        request = None if waiting else requests.of_card(self.store, card_id)
+        continued = bool(request and request.startswith("c")) and self._go_on(
+            f"「{card['title']}」我處理好了。" + (f"\n\n{text}" if text else "")
+            + "\n\n請接著安排剩下的工作；如果都完成了，簡短告訴我結果就好。",
+            request,
+        )
+        return {
+            "ok": True, "card": card_id, "state": card["state"],
+            "waiting": len(waiting), "continued": continued,
+        }
 
     def cancel(self, card_id: str) -> dict[str, Any]:
         if not _CARD_ID.fullmatch(card_id):

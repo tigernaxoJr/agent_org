@@ -701,4 +701,5 @@ def server(
     http.actions = actions
     if listener or runtime is not None:
         http.daemon_threads = False
+    chat.resume()  # Messages that were still waiting when the last server closed.
     return http
