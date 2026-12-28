@@ -45,7 +45,7 @@ function mountList(root, route) {
     const needle = filters.text.trim().toLowerCase();
     return (status === "all" || request.status === status)
       && (!filters.project || request.projects?.includes(filters.project))
-      && (!needle || [request.title, ...request.cards.flatMap((card) => [card.id, card.title, card.role_id, roleName(card.role_id)])].some((text) => text?.toLowerCase().includes(needle)));
+      && (!needle || [request.text, ...request.cards.flatMap((card) => [card.id, card.title, card.role_id, roleName(card.role_id)])].some((text) => text?.toLowerCase().includes(needle)));
   };
   function paint() {
     if (!data) return;
@@ -170,7 +170,9 @@ function checks(result) {
 function delivery(card) {
   if (card.state !== "done" || card.kind !== "task") return null;
   if (card.merged_sha) return h("p", { class: "applied" }, icon("merge", 15), "已套用到專案", h("span", { class: "mono" }, card.merged_sha.slice(0, 7)));
-  return card.result?.files?.length ? h("p", { class: "applied is-waiting" }, icon("alert", 14), "成果保存在任務的工作分支，還沒有套用到專案") : null;
+  if (!card.result?.files?.length) return null;
+  return h("div", { class: "applied is-waiting" }, icon("alert", 14), h("div", null, "這個專案設定為自己套用成果。看過沒問題後，在專案資料夾執行",
+    h("code", { class: "copyable" }, `git merge ${card.branch}`), "。"));
 }
 
 function outcome(card) {
@@ -200,7 +202,7 @@ function taskItem({ card, wait, cancels, cards }, solo, opened) {
 function message(row) {
   const mine = row.role === "user";
   return h("article", { class: cls("talk", mine && "is-mine") },
-    h("header", null, h("strong", null, mine ? "你" : "執行長"), rel(row.at)),
+    h("header", null, h("strong", null, mine ? row.author ?? "你" : "執行長"), rel(row.at)),
     mine ? h("p", null, publicText(row.text)) : h("div", { class: "md" }, renderMarkdown(row.text)),
     attachmentChips(row.attachments),
     row.error ? h("p", { class: "bad-text small" }, row.error)
@@ -217,7 +219,13 @@ const ASK_TEXT = {
 };
 
 function mountWork(root, route) {
-  const back = h("a", { class: "back", href: route.from?.name === "work" && !route.from.param ? "#/work" : "#/home" }, icon("arrow", 15), route.from?.name === "work" && !route.from.param ? "所有工作" : "工作台");
+  // 從清單來的就真的返回，篩選條件與捲動位置才會在。
+  const listed = !route.from?.param && ["work", "home"].includes(route.from?.name) ? route.from.name : null;
+  const back = h("a", { class: "back", href: `#/${listed ?? "home"}`, onclick: (event) => {
+    if (!listed || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    window.history.back();
+  } }, icon("arrow", 15), listed === "work" ? "所有工作" : "工作台");
   const head = h("header", { class: "work-head" });
   const ask = h("div", { class: "work-ask" });
   const tasks = h("div", { class: "task-list" });

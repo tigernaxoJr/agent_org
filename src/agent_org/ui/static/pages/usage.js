@@ -196,7 +196,7 @@ export default {
     const controls = h("div", { class: "controls" });
     const body = h("div", { class: "page-body" });
     let current = options(route);
-    const go = (next) => (location.hash = `#/usage?group=${next.group}&range=${next.range}`);
+    const go = (next) => location.replace(`#/usage?group=${next.group}&range=${next.range}`);
     const drawControls = () =>
       controls.replaceChildren(
         segmented("分組方式", GROUPS, current.group, (group) => go({ ...current, group })),

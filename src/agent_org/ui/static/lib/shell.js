@@ -174,7 +174,7 @@ export function createShell({ openPalette }) {
 
   function draw() {
     // 任務本身的問題算在工作台；帳號與職位的問題算在設定。
-    const issues = attentionItems({ ...data, board: null });
+    const issues = attentionItems({ ...data, cards: false });
     const counts = data.requests?.counts ?? {};
     const mine = [...Array(counts.needs_you ?? 0).fill({ tone: "bad" }), ...Array(counts.to_review ?? 0).fill({ tone: "warn" })];
     const live = counts.running > 0;

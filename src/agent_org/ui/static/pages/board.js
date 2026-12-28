@@ -145,7 +145,7 @@ export default {
     const status = h("div", { class: "page-actions" });
     const summary = h("span");
     const filter = projectFilter((project) => {
-      location.hash = project ? `/board?${new URLSearchParams({ project })}` : "/board";
+      location.replace(project ? `#/board?${new URLSearchParams({ project })}` : "#/board");
     });
     const banner = h("div", { class: "banner tone-bad board-banner", hidden: true }, icon("alert", 16),
       h("span", null, "已暫停派工：進行中的任務會做完，但不會開始新的任務。"),

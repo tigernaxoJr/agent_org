@@ -726,16 +726,15 @@ class ProviderRouter:
         allowed = set(routing["allowed_cli"])
         if card.get("provider_pref"):
             allowed.intersection_update(card["provider_pref"])
-        if _delivery(role, card)[1] and not routing.get("allow_unscoped_writes", False):
-            for provider in allowed:
-                if provider not in self.enabled:
-                    continue
-                _, caps = self.enabled[provider]
-                if (
-                    {Capability.RUN_HEADLESS, Capability.SET_CWD} <= caps
-                    and Capability.WORKSPACE_WRITE_SANDBOX not in caps
-                ):
-                    return "needs_unscoped_writes"
+        working = [
+            caps for provider, (_, caps) in self.enabled.items()
+            if provider in allowed and {Capability.RUN_HEADLESS, Capability.SET_CWD} <= caps
+        ]
+        # With a sandboxed CLI among them, that one only lacks an account, and nobody should give up the sandbox.
+        if working and not routing.get("allow_unscoped_writes", False) and _delivery(role, card)[1] and not any(
+            Capability.WORKSPACE_WRITE_SANDBOX in caps for caps in working
+        ):
+            return "needs_unscoped_writes"
         return "no_eligible_cli"
 
     def _refused_at(self, account: dict[str, Any]) -> float | None:

@@ -3,6 +3,7 @@
 import { ApiError, forgetInflight, get } from "./lib/api.js";
 import { empty, h, icon, installTooltip } from "./lib/dom.js";
 import { relative, roughDuration, shortDuration, timeOfDay } from "./lib/format.js";
+import { announce } from "./lib/notify.js";
 import { createPalette } from "./lib/palette.js";
 import { roleNames, setRoles } from "./lib/roles.js";
 import { createShell } from "./lib/shell.js";
@@ -20,6 +21,7 @@ import usage from "./pages/usage.js";
 import work from "./pages/work.js";
 
 const POLL_MS = 5000;
+const HIDDEN_POLL_MS = 30000; // 在背景的分頁只看有沒有事要通知。
 const PAGES = { home, work, chat, board, history, accounts, roles, schedules, tools, usage, settings };
 
 const view = document.getElementById("view");
@@ -31,6 +33,8 @@ let current = null; // { key, route, page, update, lastJson }
 let lastSync = null;
 let sequence = 0;
 let named = null;
+let waiting = 0; // 等人處理的工作數，寫在分頁標題上。
+let shellAt = 0;
 let renewed = false; // 服務重新啟動過，但畫面上還有沒存的欄位。
 
 function parseRoute(hash = location.hash) {
@@ -58,11 +62,15 @@ function routeKey(route) {
 
 function open(route, key) {
   const page = PAGES[route.name];
+  // 從清單打開一項再回來時，停在原本捲到的地方。篩選條件在網址裡，所以只比對是不是同一頁。
+  const place = `${route.name}/${route.param ?? ""}`;
+  const back = current?.before?.view === place ? current.before : null;
+  const before = back ? back.before : current && { view: `${current.route.name}/${current.route.param ?? ""}`, y: window.scrollY, before: current.before };
   current?.update.dispose?.();
   shell.setRoute(route);
   document.title = `${page.title(route)} · Agent Org`;
   view.replaceChildren();
-  const target = { key, route, page, update: page.mount(view, { ...route, from: current?.route }), lastJson: null, waiting: null };
+  const target = { key, route, page, update: page.mount(view, { ...route, from: current?.route }), lastJson: null, waiting: null, before, y: back?.y };
   current = target;
   window.scrollTo(0, 0);
   // 本機讀取通常很快，超過 200ms 才顯示佔位，避免閃爍。
@@ -80,8 +88,11 @@ function setOffline(message) {
 }
 
 async function refreshShell() {
+  shellAt = Date.now();
   const [boardData, rolesData, providersData, requestsData, libraryData] = await Promise.all(["/board", "/roles", "/providers", "/requests", "/library"].map((path) => get(path).catch(() => null)));
   shell.update({ board: boardData, roles: rolesData, providers: providersData, requests: requestsData, library: libraryData });
+  if (requestsData) waiting = announce(requestsData.requests);
+  tick();
 }
 
 async function refresh() {
@@ -108,6 +119,8 @@ async function refresh() {
       target.lastJson = json;
       target.waiting?.remove();
       target.update(data);
+      if (target.y) window.scrollTo(0, target.y);
+      target.y = 0;
     }
     lastSync = new Date();
     setOffline(null);
@@ -136,6 +149,8 @@ async function refresh() {
 function tick() {
   const now = Date.now() / 1000;
   const set = (el, text) => el.textContent !== text && (el.textContent = text);
+  const title = (waiting ? `(${waiting}) ` : "") + document.title.replace(/^\(\d+\) /, "");
+  if (document.title !== title) document.title = title;
   for (const el of document.querySelectorAll("[data-started]")) set(el, (el.dataset.unit === "minute" ? roughDuration : shortDuration)(now - Number(el.dataset.started)));
   for (const el of document.querySelectorAll("[data-rel]")) set(el, relative(Number(el.dataset.rel), now));
   if (!offline.hidden && !offline.querySelector("button")) shell.setSync("off", lastSync ? `停在 ${timeOfDay(lastSync)}` : "未連線");
@@ -160,6 +175,7 @@ document.addEventListener("visibilitychange", () => {
 setInterval(tick, 1000);
 setInterval(() => {
   if (!document.hidden) refresh();
+  else if (Date.now() - shellAt >= HIDDEN_POLL_MS) refreshShell();
 }, POLL_MS);
 refresh();
 document.documentElement.dataset.ready = "true";

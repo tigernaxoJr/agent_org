@@ -92,6 +92,7 @@ const ICONS = {
   down: "M12 5v14m-6-6 6 6 6-6",
   chevron: "M9 6l6 6-6 6",
   panel: "M4 5h16v14H4zM15 5v14",
+  bell: "M6 16v-5a6 6 0 0 1 12 0v5l1.5 2.5h-15zM10 21.5h4",
   undo: "M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6v1",
 };
 

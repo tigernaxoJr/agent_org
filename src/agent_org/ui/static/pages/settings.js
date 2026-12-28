@@ -500,7 +500,7 @@ export default {
           ),
           settingRow(
             "獨立審查",
-            "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入驗收的任務。",
+            "通過自動檢查後，再交給另一個 AI 審查。立即生效，只影響之後進入檢查的任務。",
             reviewControl(s),
             reviewConfirm(),
           ),

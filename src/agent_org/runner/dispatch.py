@@ -769,7 +769,7 @@ class Runner:
             del self._review_errors[card_id]
             self.store.block_review(
                 card_id, card["run_id"],
-                reason=f"驗收連續 {count} 次發生錯誤：{detail}。請排除原因後重新開始。",
+                reason=f"檢查連續 {count} 次發生錯誤：{detail}。請排除原因後重新開始。",
             )
             self._index_card(card_id)
 
@@ -1535,7 +1535,7 @@ class Runner:
                 ):
                     raise ValueError(failure)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                self._block_merge(card, worktree, f"無法重建工作目錄來驗收：{_run_error(error)}")
+                self._block_merge(card, worktree, f"無法重建工作目錄來檢查：{_run_error(error)}")
                 return True
         failures, passed = self._automatic_checks(card, worktree, role, run, directory)
         if not failures and not run["read_only"]:
@@ -1629,7 +1629,7 @@ class Runner:
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) if isinstance(error, MergeBlocked) else (
                         f"無法套用成果。成果仍保存在這個任務的工作版本「{worktree.branch}」。"
-                        f"請處理問題後重新開始，系統會重新驗收。技術訊息：{_run_error(error)}"
+                        f"請處理問題後重新開始，系統會重新檢查。技術訊息：{_run_error(error)}"
                     )
                     self._attempt(f"Could not restore {worktree.branch}", lambda: restore_branch(
                         worktree, original, keep, sandbox_cleanup=self._sandbox_cleanup

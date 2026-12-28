@@ -1,15 +1,19 @@
 // 需要人處理的事：看板頂部與導覽徽章共用同一份判斷。
 
-import { clock } from "./format.js";
+import { clock, HOLD_LABEL, label } from "./format.js";
 import { roleName } from "./roles.js";
 
 const REQUEST = { human_action: "需要你動手", role_request: "職位申請待處理" };
 
-export function attentionItems({ board, roles, providers, library }) {
+// 等到人改了設定才會開始的原因。其他（例如今天的用量上限）時間到就會繼續。
+const NEEDS_SETTING = new Set(["needs_unscoped_writes", "no_eligible_cli"]);
+
+// cards 為 false 時不列任務自己的問題，它們已經列在所屬的工作裡。
+export function attentionItems({ board, roles, providers, library, cards = true }) {
   const items = [];
   // 請人處理的卡不會被派工，留在待領取也要列出；登入過期另有自己的一項。
-  const requests = (board?.cards?.queued ?? []).filter((card) => REQUEST[card.kind] && !card.waiting_for?.length && !card.id?.startsWith("provider-login-"));
-  for (const card of [...(board?.cards?.blocked ?? []), ...requests]) {
+  const requests = !cards ? [] : (board?.cards?.queued ?? []).filter((card) => REQUEST[card.kind] && !card.waiting_for?.length && !card.id?.startsWith("provider-login-"));
+  for (const card of [...((cards && board?.cards?.blocked) || []), ...requests]) {
     items.push({
       key: `card:${card.id}`,
       page: "board",
@@ -30,6 +34,20 @@ export function attentionItems({ board, roles, providers, library }) {
       detail: `帳號 ${profile.profile}，重新登入前不會派工給它`,
       href: "#/accounts",
       action: "重新登入",
+    });
+  }
+  const held = Object.groupBy((board?.cards?.queued ?? []).filter((card) => NEEDS_SETTING.has(card.dispatch_hold)), (card) => `${card.dispatch_hold}:${card.role_id}`);
+  for (const [key, [card, ...others]] of Object.entries(held)) {
+    // 登入過期已經列在上面，登入後就會開始。
+    if (card.dispatch_hold === "no_eligible_cli" && items.some((item) => item.page === "accounts")) continue;
+    items.push({
+      key: `hold:${key}`,
+      page: "roles",
+      tone: "bad",
+      title: `「${roleName(card.role_id)}」有 ${others.length + 1} 個任務不能開始`,
+      detail: label(HOLD_LABEL, card.dispatch_hold),
+      href: `#/roles/${encodeURIComponent(card.role_id)}`,
+      action: "調整設定",
     });
   }
   for (const role of roles ?? []) {

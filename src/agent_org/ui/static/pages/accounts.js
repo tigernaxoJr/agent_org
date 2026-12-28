@@ -315,7 +315,7 @@ function profileRow(provider, profile, buckets, active, now, keep) {
   );
 }
 
-function installControl(provider, installed) {
+export function installControl(provider, installed) {
   const root = h("div", { class: "cli-install" });
   let busy = false;
   let error = null;

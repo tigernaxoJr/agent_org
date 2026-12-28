@@ -128,7 +128,7 @@ function mountIndex(root, route) {
 const TRANSITIONS = {
   "null>queued": ["建立任務", "開始排隊，等 AI 接手", "neutral"],
   "queued>claimed": ["開始處理", null, "info"],
-  "claimed>in_review": ["交付成果", "執行完成，等待驗收", "review"],
+  "claimed>in_review": ["交付成果", "執行完成，等待檢查", "review"],
   "in_review>done": ["檢查通過", "任務完成", "ok"],
   "in_review>queued": ["退回重做", "重新排隊，下次會參考這次的檢討", "warn"],
   "in_review>blocked": ["卡住了", "需要人處理", "bad"],
@@ -136,7 +136,7 @@ const TRANSITIONS = {
   "claimed>blocked": ["卡住了", "需要人處理", "bad"],
   "queued>blocked": ["卡住了", "需要人處理", "bad"],
   "blocked>queued": ["重新開始", "重新排隊", "info"],
-  "blocked>in_review": ["重新開始", "重新驗收已完成的成果，通過後更新專案", "info"],
+  "blocked>in_review": ["重新開始", "重新檢查已完成的成果，通過後更新專案", "info"],
   "queued>done": ["已處理", "由人結案", "ok"],
   "blocked>done": ["已處理", "由人結案", "ok"],
   "done>queued": ["重新開啟", "同樣的事又需要處理", "warn"],
@@ -145,7 +145,7 @@ const TRANSITIONS = {
   "in_review>cancelled": ["已取消", "成果沒有套用到專案", "neutral"],
   "blocked>cancelled": ["已取消", "不再等待處理", "neutral"],
   "cancelled>queued": ["重新開始", "重新排隊", "info"],
-  "cancelled>in_review": ["重新開始", "重新驗收已完成的成果，通過後更新專案", "info"],
+  "cancelled>in_review": ["重新開始", "重新檢查已完成的成果，通過後更新專案", "info"],
 };
 
 function tokenBar(run) {
@@ -318,7 +318,7 @@ function unblockPanel(card, keep) {
       keep(`unblock:${card.id}`, () => restart(card, "再審查或修改", "不寫備註：保留成果，再審查一次。寫了備註：AI 會照備註修改。", "確定"))));
   const control = keep(`unblock:${card.id}`, () =>
     restart(card, "處理好了，重新開始",
-      `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新驗收成果。退回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再停下來等你處理。`, "重新開始"));
+      `系統會重新派工。若工作已完成，只是無法更新專案，系統會直接重新檢查成果。退回次數會累計（目前 ${card.retry_count ?? 0} 次），超過上限會再停下來等你處理。`, "重新開始"));
   return h("div", { class: "blocked" },
     h("div", null, h("strong", null, icon("alert", 16), "這個任務卡住了，需要你處理"),
       h("p", { class: "blocked-reason" }, card.blocked_reason ?? "沒有記錄原因，請看時間軸裡最後一次執行。"),

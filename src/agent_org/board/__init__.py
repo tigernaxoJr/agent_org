@@ -1344,7 +1344,7 @@ class Board:
             return [
                 {**dict(row), "attachments": json.loads(row["attachments"] or "[]")}
                 for row in db.execute(
-                    """SELECT turn, role, text, at, status, error, attachments FROM chat_messages
+                    """SELECT turn, role, text, at, status, error, author, attachments FROM chat_messages
                        WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY turn""",
                     (json.dumps(run_ids),),
                 )

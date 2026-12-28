@@ -26,9 +26,9 @@ export function projectForm(onAdded, { create = false, guided = false } = {}) {
         h("label", { class: "project-toggle" },
           h("input", { name: "auto_merge", type: "checkbox", role: "switch", checked: true,
             "aria-describedby": applyHint }),
-          "驗收通過後自動套用成果",
+          "通過檢查後自動套用成果",
         ),
-        h("p", { id: applyHint, class: "form-hint" }, "成果會更新本機專案。關閉時，驗收通過後需要手動套用。"),
+        h("p", { id: applyHint, class: "form-hint" }, "成果會更新本機專案。關閉時，由你自己套用。"),
       ),
       h("p", { class: "form-hint" }, "下列指令可留空，由系統自動偵測。"),
       field("setup", "準備環境的指令", { spellcheck: "false", placeholder: "例如 uv sync" }),
@@ -165,7 +165,7 @@ function projectCommandsEditor(project, onUpdated) {
   const testInput = h("input", { class: "form-input", name: "test", type: "text", spellcheck: "false", value: project.test ?? "" });
   const lintInput = h("input", { class: "form-input", name: "lint", type: "text", spellcheck: "false", value: project.lint ?? "" });
   const fields = h("fieldset", { class: "form-fields" },
-    h("label", { class: "project-toggle" }, autoMerge, "驗收通過後自動套用成果"),
+    h("label", { class: "project-toggle" }, autoMerge, "通過檢查後自動套用成果"),
     h("label", { class: "field" }, h("span", { class: "field-label" }, "準備環境的指令"), setupInput),
     h("label", { class: "field" }, h("span", { class: "field-label" }, "測試指令"), testInput),
     h("label", { class: "field" }, h("span", { class: "field-label" }, "檢查指令"), lintInput),
@@ -179,12 +179,12 @@ function projectCommandsEditor(project, onUpdated) {
     fields.disabled = true;
     error.replaceChildren();
     try {
-      const updated = await post(path, {
-        setup: setupInput.value.trim(),
-        test: testInput.value.trim(),
-        lint: lintInput.value.trim(),
-        auto_merge: autoMerge.checked,
-      });
+      // 只送出改過的欄位，才不會蓋掉別人在這段時間存的設定。
+      const changed = Object.fromEntries([["setup", setupInput], ["test", testInput], ["lint", lintInput]]
+        .map(([name, input]) => [name, input.value.trim()]).filter(([name, value]) => value !== (project[name] ?? "")));
+      if (autoMerge.checked !== Boolean(project.auto_merge)) changed.auto_merge = autoMerge.checked;
+      if (!Object.keys(changed).length) return void toast("沒有需要儲存的變更。");
+      const updated = await post(path, changed);
       onUpdated?.(updated);
       toast(`已更新專案 ${project.id} 的設定`);
       requestRefresh();
@@ -195,7 +195,7 @@ function projectCommandsEditor(project, onUpdated) {
     }
   });
   return h("details", { class: "project-commands" },
-    h("summary", null, icon("chevron", 14), "編輯指令與自動合併"),
+    h("summary", null, icon("chevron", 14), "編輯指令與自動套用"),
     h("div", null, form),
   );
 }
@@ -216,7 +216,7 @@ export function projectList(onRemoved, { manageRemote = false, onUpdated = null 
               h("strong", null, publicText(project.id)),
               h("span", { class: "muted small" }, publicText(project.repo_display)),
               project.repo_exists === false ? tag("找不到專案資料夾", "bad", "請先確認專案資料夾存放的位置，再交辦任務。") : null,
-              project.auto_merge ? null : tag("成果需手動套用", "muted", "驗收通過後需要手動更新專案。"),
+              project.auto_merge ? null : tag("成果需手動套用", "muted", "通過檢查後，由你自己把成果套用到專案。"),
               manageRemote ? h("a", { class: "btn btn-quiet", href: `#/schedules/${encodeURIComponent(project.id)}` }, "排程") : null,
               keep(`delete:${project.id}`, () => action({
                 text: "移除",

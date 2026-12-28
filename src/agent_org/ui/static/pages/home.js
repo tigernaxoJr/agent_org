@@ -1,12 +1,13 @@
 // 工作台：先交辦，再依「該你做什麼」排列。每件工作只出現在一個地方。
 
-import { action, errorBlock, requestRefresh, toast } from "../lib/actions.js";
+import { action, errorBlock, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { art } from "../lib/art.js";
 import { attentionItems } from "../lib/attention.js";
 import { composer } from "../lib/composer.js";
 import { h, icon } from "../lib/dom.js";
 import { keyedList } from "../lib/keyed.js";
+import { notifyButton } from "../lib/notify.js";
 import { acceptRequests, askPanel, needsPerson, replyPanel, requestRow, requestTitle, STATUS, workHref } from "../lib/requests.js";
 import { rel } from "../lib/ui.js";
 
@@ -44,7 +45,8 @@ export default {
       setup: guide?.steps.some((step) => !step.done && step.id !== "chat") ?? false,
       stopped: Boolean(board?.stopped),
       // 任務本身的問題已經列在工作裡，這裡只補帳號與職位。
-      issues: attentionItems({ board: null, roles, providers, library }),
+      issues: attentionItems({ board, roles, providers, library, cards: false }),
+      accepted: requests.counts.accepted,
     };
   },
   mount(view) {
@@ -97,21 +99,16 @@ export default {
       h("span", null, "還差一點就能開始：登入 AI 帳號並建立專案。"), h("a", { class: "btn btn-quiet", href: "#/chat" }, "繼續設定"));
 
     let reviewIds = [];
-    const all = h("button", { type: "button", class: "btn btn-ghost group-all", onclick: async () => {
-      all.disabled = true;
-      try {
-        toast(`已接受 ${await acceptRequests(reviewIds)} 件工作。`);
-        requestRefresh();
-      } catch (error) {
-        toast(error.message, "bad");
-      } finally {
-        all.disabled = false;
-      }
-    } }, "全部接受");
+    const all = action({
+      text: "全部接受", tone: "ghost", floating: true,
+      confirm: { title: "接受列在這裡的成果？", body: "這些工作都會標為完成。接受只代表你看過了，不會再更動檔案。", okText: "全部接受" },
+      run: () => acceptRequests(reviewIds), success: (count) => `已接受 ${count} 件工作。`,
+    });
+    all.classList.add("group-all");
     const needs = group("needs_you", "等你回覆", "回答之後，AI 就會接著做");
     const issues = group("issues", "帳號與職位", "處理後才能正常派工");
     const review = group("to_review", "等你驗收", "看看成果，接受或要求修改", all);
-    const running = group("running", "進行中", "不用等在這裡，需要你時會列在最上面");
+    const running = group("running", "進行中", "不用等在這裡，需要你時會列在最上面", notifyButton());
     const recent = group("accepted", "最近完成", null, h("a", { class: "link small group-all", href: "#/work?status=accepted" }, "全部"));
     const clear = h("div", { class: "home-clear", hidden: true });
     let clearKey;
@@ -147,7 +144,7 @@ export default {
         h("span", { class: "req-go" }, item.action, icon("chevron", 14))));
       show(review, reviewing, byId, row);
       show(running, active, byId, row);
-      show(recent, done.slice(0, RECENT), byId, row, done.length);
+      show(recent, done.slice(0, RECENT), byId, row, data.accepted);
       // 沒有事情要做時說清楚現況，不留一片空白。
       const state = asking.length || reviewing.length || active.length ? null : data.requests.length ? "clear" : "new";
       clear.hidden = !state;

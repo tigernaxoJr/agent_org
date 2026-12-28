@@ -139,6 +139,7 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
             "id", "at", "status", "updated_at", "finished_at", "accepted_at", "done", "total",
         )},
         "title": _public_text(group["title"], 120),
+        "text": _public_text(group["text"], 2000),
         "reply": {**group["reply"], "text": _public_text(group["reply"]["text"], 1500)} if group["reply"] else None,
         "origin": "chat" if group["id"].startswith("c") else "card",
         "projects": sorted({card["project"] for card in cards if card["project"]}),
@@ -182,6 +183,7 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
         runs = store.runs_for_card(row["id"])
         card["description"] = _public_text(full.get("description"), 2000)
         card["acceptance"] = [_public_text(item) for item in full.get("acceptance", [])]
+        card["branch"] = full.get("branch")
         card["merged_sha"] = next((run["merged_sha"] for run in reversed(runs) if run["merged_sha"]), None)
         card["result"] = _result(store, full | {"can_accept": card["can_accept"]}, runs,
                                  projects.get(full.get("project", "")))
@@ -204,6 +206,7 @@ def detail(store: Board, request_id: str, projects: dict[str, Project]) -> dict[
             {
                 "turn": row["turn"], "role": row["role"], "text": _public_text(row["text"]),
                 "at": row["at"], "status": row["status"] or "ok",
+                **({"author": row["author"]} if row["author"] else {}),
                 **({"error": _public_text(row["error"], 500)} if row["error"] else {}),
                 **({"attachments": items} if (items := msg_attachments(row.get("attachments"))) else {}),
             }

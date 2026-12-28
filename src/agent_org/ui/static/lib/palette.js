@@ -14,7 +14,7 @@ function workItems(requests) {
     group: "工作",
     title: requestTitle(request),
     meta: STATUS[request.status]?.text,
-    text: [request.title, ...(request.projects ?? [])].filter(Boolean).join(" ").toLowerCase(),
+    text: [request.text, ...(request.projects ?? [])].filter(Boolean).join(" ").toLowerCase(),
     state: STATUS[request.status]?.dot.slice(3),
     open: !["accepted", "cancelled"].includes(request.status),
     href: workHref(request),
@@ -36,7 +36,7 @@ function cardItems(board) {
 const PAGE_ITEMS = PAGE_LIST.map(([name, text, iconName]) => ({
   group: "頁面", title: text, text: `${text} ${name}`.toLowerCase(), icon: iconName, href: `#/${name}`,
 }));
-for (const [param, title, iconName] of [["projects", "專案管理", "projects"], ["agents", "外部工具", "key"], ["data", "資料", "inbox"], ["audit", "操作紀錄", "history"]]) {
+for (const [param, title, iconName] of [["projects", "專案管理", "projects"], ["projects", "排程", "queue"], ["agents", "外部工具", "key"], ["data", "資料", "inbox"], ["audit", "操作紀錄", "history"]]) {
   PAGE_ITEMS.push({ group: "頁面", title, text: `${title} 設定 ${param}`, icon: iconName, href: `#/settings/${param}` });
 }
 const THEME_ITEMS = [["light", "切換為淺色", "sun"], ["dark", "切換為深色", "moon"], ["auto", "主題跟隨系統", "auto"]].map(([value, title, iconName]) => ({

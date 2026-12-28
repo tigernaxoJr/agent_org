@@ -10,7 +10,7 @@ import { maskedText, renderMarkdown } from "../lib/markdown.js";
 import { publicText } from "../lib/public-text.js";
 import { cancelAction, unfinished } from "../lib/requests.js";
 import { monogram, stateIcon } from "../lib/ui.js";
-import { loginControl } from "./accounts.js";
+import { installControl, loginControl } from "./accounts.js";
 import { projectForm, projectList } from "./projects.js";
 import { roleName } from "../lib/roles.js";
 
@@ -111,14 +111,16 @@ function onboarding() {
         bodies[step.id].hidden = state !== "is-current";
       }
       const names = data.providers.length ? data.providers : ["codex"];
-      const key = names.join(",");
+      const key = JSON.stringify([names, data.missing]);
       if (current === "login" && providerKey !== key) {
         providerKey = key;
         login.replaceChildren(
-          h("p", null, "選擇要登入的 AI 服務，再依畫面指示完成登入。登入後會自動進到下一步。"),
+          h("p", null, names.every((name) => data.missing.includes(name))
+            ? "這台電腦還沒有 AI 工具。先安裝你有帳號的那一個，再登入；一個就夠了。"
+            : "選擇要登入的 AI 服務，再依畫面指示完成登入。登入後會自動進到下一步。"),
           h("div", { class: "guide-providers" }, names.map((name) => h("div", { class: "guide-provider" },
             h("div", null, h("strong", null, PROVIDER_LABELS[name]), h("span", null, PROVIDER_NOTES[name])),
-            loginControl(name, "default", "unknown", PROVIDER_LABELS[name]),
+            data.missing.includes(name) ? installControl(name, false) : loginControl(name, "default", "unknown", PROVIDER_LABELS[name]),
           ))),
         );
       }
@@ -265,7 +267,9 @@ export default {
     // Offer only CLIs the orchestrator may use that are also installed or logged in.
     const providers = allowed ? allowed.filter((name) => !providerData || available.includes(name)) : available;
     const drafts = roles.filter((role) => role.status === "draft");
-    return { steps: guide.steps, projects, providers, orchestrator, drafts, board, history };
+    // 第一次使用時電腦上可能還沒有 AI 工具，要先安裝才能登入。
+    const missing = (providerData?.adapters ?? []).filter((row) => row.capability === "version" && !row.cli_version).map((row) => row.provider);
+    return { steps: guide.steps, projects, providers, missing, orchestrator, drafts, board, history };
   },
   mount(view, route) {
     const guide = onboarding();
