@@ -7,17 +7,18 @@ import logging
 import os
 import re
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager, closing, suppress
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 import jwt
 import uvicorn
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import (
     JSONResponse,
     RedirectResponse,
@@ -28,8 +29,9 @@ from starlette.routing import Route
 
 from agent_org import oidc
 from agent_org.accounts import ENTERPRISE, Accounts
-from agent_org.api.agent import MAX_BODY, PREFIX, openapi
+from agent_org.api.agent import MAX_BODY, PREFIX, agent_path, openapi
 from agent_org.api.tokens import token_hash
+from agent_org.attachments import MAX_FILE_BYTES, PREVIEW_TYPES
 from agent_org.cortex import POLICIES
 from agent_org.cortex_oauth import CALLBACK, CortexOAuth
 from agent_org.ui import (
@@ -40,10 +42,15 @@ from agent_org.ui import (
     STATIC,
     static_file,
 )
-from agent_org.ui.auth import AuthManager, WebConfig
-from agent_org.workers import Workers
+from agent_org.ui.auth import EXAMPLE_PASSWORD, AuthManager, WebConfig
+from agent_org.workers import Unavailable, Workers
 
 LOG = logging.getLogger(__name__)
+_UPLOADS = ("/api/attachments", f"{PREFIX}/attachments")
+# As the worker matches them, so nothing else passes for a file here.
+_DOWNLOAD = re.compile(
+    r"/api/(?:v1/)?(?:attachments/[^/]+|runs/[^/]+/artifacts/.+)"
+)
 
 
 def error(status: int, message: str) -> Response:
@@ -65,6 +72,10 @@ class Gateway:
     def __init__(self, config: WebConfig, workers: Workers) -> None:
         if not config.auth_enabled:
             raise ValueError("多租戶需要 ORG_ADMIN_PASSWORD。")
+        if config.admin_password == EXAMPLE_PASSWORD:
+            raise ValueError(
+                "ORG_ADMIN_PASSWORD 還是範例檔公開的密碼，請換成自己的長隨機密碼。"
+            )
         self.config = config
         self.workers = workers
         self.oauth = CortexOAuth(workers.url)
@@ -72,9 +83,6 @@ class Gateway:
         self.accounts = workers.accounts
         self.password_jobs = asyncio.Semaphore(1)
         self.auth = AuthManager(config, self.accounts.verify)
-        self.origins = {"http://127.0.0.1:8766", "http://localhost:8766"}
-        if config.public_origin:
-            self.origins.add(config.public_origin)
 
     async def _account_job(self, operation: Any, *args: Any) -> Any:
         # Limit simultaneous memory-hard password checks across sessions.
@@ -84,10 +92,18 @@ class Gateway:
     async def handle(self, request: Request) -> Response:
         try:
             response = await self.dispatch(request)
-        except (TypeError, ValueError, RecursionError):
+        except (
+            TypeError,
+            ValueError,
+            RecursionError,
+            httpx.InvalidURL,
+            ClientDisconnect,
+        ):
             response = error(400, "請求格式不正確。")
         except PermissionError:
             response = error(403, "沒有操作權限。")
+        except Unavailable as problem:
+            response = error(503, str(problem))
         except (httpx.HTTPError, OSError):
             response = error(503, "工作區暫時無法連線。")
         response.headers.update(
@@ -100,7 +116,7 @@ class Gateway:
         )
         return response
 
-    async def oidc_login(self, request: Request) -> Response:
+    async def oidc_login(self, request: Request, path: str) -> Response:
         config = self.config
         if not self.login.issuer:
             return error(404, "未啟用企業登入。")
@@ -108,7 +124,7 @@ class Gateway:
             return error(403, "請從正式網址登入。")
         home = config.cookie_path
         try:
-            if request.url.path == "/oauth/login":
+            if path == "/oauth/login":
                 cookie, url = await self.login.begin()
                 response = RedirectResponse(url, status_code=303)
                 response.set_cookie(
@@ -150,18 +166,27 @@ class Gateway:
         return response
 
     async def dispatch(self, request: Request) -> Response:
-        path = request.url.path
         headers = request.headers
+        authorization = headers.get("authorization", "")
+        raw_path = agent_path(
+            self.config.local_path(request.scope["raw_path"].decode("latin-1")),
+            authorization,
+        )
+        path = unquote(raw_path)
         if path == "/healthz":
             return JSONResponse({"ok": True})
-        if headers.get("host", "").lower() not in {
-            v.split("://")[1] for v in self.origins
-        }:
+        origins = self.config.origins(headers.get("host", ""))
+        if not origins:
             return error(403, "無效的主機。")
         write = request.method == "POST"
-        external = path == PREFIX or path.startswith(PREFIX + "/")
+        external = path.startswith(PREFIX + "/")
+        # The worker tells its routes apart before decoding them. A name that only reads the same
+        # once decoded could pass here as one thing and be another to the worker.
+        fixed = 4 if external else 3
+        if path.split("/")[:fixed] != raw_path.split("/")[:fixed]:
+            return error(400, "無效的路徑。")
         if headers.get("origin") not in (
-            self.origins if write and not external else self.origins | {None}
+            origins if write and not external else origins | {None}
         ):
             return error(403, "跨來源請求被拒絕。")
         if (
@@ -176,8 +201,16 @@ class Gateway:
             "none",
         ):
             return error(403, "跨來源請求被拒絕。")
+        upload = write and path.rstrip("/") in _UPLOADS
         raw = bytearray()
-        if write:
+        if upload:
+            size = headers.get("content-length", "")
+            if not size.isdigit():
+                return error(411, "請附上檔案大小（Content-Length 標頭）。")
+            if int(size) > MAX_FILE_BYTES:
+                limit = MAX_FILE_BYTES // (1024 * 1024)
+                return error(413, f"檔案太大，上限是 {limit} MB。")
+        elif write:
             if (
                 headers.get("content-type", "").split(";")[0].strip()
                 != "application/json"
@@ -187,15 +220,17 @@ class Gateway:
                 if len(raw) + len(part) > MAX_BODY:
                     return error(413, "請求過大。")
                 raw.extend(part)
-        if external:
-            if not write and path in (PREFIX, PREFIX + "/", PREFIX + "/openapi.json"):
-                return JSONResponse(
-                    openapi(
-                        (self.config.public_origin or str(request.base_url).rstrip("/"))
-                        + self.config.base_path
-                    )
+        elif self.config.base_path and path == self.config.base_path:
+            return RedirectResponse(self.config.cookie_path)
+        body = None if upload else bytes(raw)
+        if not write and path in (PREFIX, PREFIX + "/", PREFIX + "/openapi.json"):
+            return JSONResponse(
+                openapi(
+                    (self.config.public_origin or str(request.base_url).rstrip("/"))
+                    + self.config.base_path
                 )
-            authorization = headers.get("authorization", "")
+            )
+        if external:
             digest = token_hash(authorization.partition(" ")[2].strip())
             with closing(self.accounts.connect()) as db:
                 row = db.execute(
@@ -210,7 +245,7 @@ class Gateway:
                 or policy["revision"] != row["revision"]
             ):
                 return error(401, "權杖已停用。")
-            return await self.forward(user, request, bytes(raw), authorization)
+            return await self.forward(user, request, raw_path, body, authorization)
         if write and path == "/api/auth/login":
             data = payload(bytes(raw))
             name, password = data.get("username"), data.get("password")
@@ -224,21 +259,25 @@ class Gateway:
                 self.auth.login,
                 name.strip(),
                 password,
-                request.client.host if request.client else "local",
+                self.config.client_address(
+                    request.client.host if request.client else "local",
+                    headers.getlist("x-forwarded-for"),
+                ),
+                headers.get("cookie"),
             )
             if not session_id:
                 return error(
                     429 if limited else 401,
                     "請稍後再試。" if limited else "帳號或密碼不正確。",
                 )
-            return self.cookie(session_id)
+            return self.cookie(session_id, name.strip())
         cookie = headers.get("cookie")
         name = self.auth.principal(cookie)
         session = self.auth.extract_session(cookie) or ""
         if not write and path in ("/oauth/login", oidc.CALLBACK):
             if name:
                 return RedirectResponse(self.config.cookie_path, status_code=303)
-            return await self.oidc_login(request)
+            return await self.oidc_login(request, path)
         if not write and path == CALLBACK:
             outcome = "failed"
             if name and len(request.query_params.multi_items()) == len(
@@ -269,7 +308,12 @@ class Gateway:
                             )
                         if saved.is_success:
                             outcome = "connected"
-                except (ValueError, PermissionError, httpx.HTTPError):
+                except (
+                    ValueError,
+                    PermissionError,
+                    httpx.HTTPError,
+                    Unavailable,
+                ):
                     pass
             return RedirectResponse(
                 self.config.cookie_path + "#/settings/workspace?cortex=" + outcome,
@@ -299,7 +343,9 @@ class Gateway:
                 if path == "/api/chat/stream"
                 else headers.get("x-org-view")
             )
-            if view != binding(session, "view"):
+            # A plain link to a file cannot send the header, and it opens nothing of the page.
+            link = view is None and _DOWNLOAD.fullmatch(raw_path)
+            if not link and view != binding(session, "view"):
                 return error(401, "請重新登入。")
         if write and path == "/api/cortex/start":
             origin = self.config.public_origin or headers["origin"]
@@ -349,6 +395,8 @@ class Gateway:
             info = {}
             if name == self.accounts.admin or user.get("is_admin"):
                 info = self.accounts.listing(approvals_only=name != self.accounts.admin)
+                for row in info.get("accounts", []):
+                    row["problem"] = self.workers.problems.get(row["name"])
             return JSONResponse(
                 {
                     **info,
@@ -369,17 +417,17 @@ class Gateway:
             and not user["capabilities"]["agent_api"]["enabled"]
         ):
             return error(403, "此外部工具 API 尚未開啟。")
-        return await self.forward(user, request, bytes(raw))
+        return await self.forward(user, request, raw_path, body)
 
-    def cookie(self, session: str | None) -> Response:
-        return JSONResponse(
-            {"ok": True},
-            headers={
-                "Set-Cookie": self.auth.cookie_header(
-                    session, secure=self.config.secure_cookie_default
-                )
-            },
-        )
+    def cookie(self, session: str | None, name: str = "") -> Response:
+        response = JSONResponse({"ok": True})
+        secure = self.config.secure_cookie_default
+        response.headers["Set-Cookie"] = self.auth.cookie_header(session, secure=secure)
+        if name:
+            response.headers.append(
+                "Set-Cookie", self.auth.device_header(name, secure=secure)
+            )
+        return response
 
     def page(self, path: str, name: str | None, session: str) -> Response:
         if path in ("/", "/login", "/index.html"):
@@ -411,49 +459,71 @@ class Gateway:
         self,
         user: dict[str, Any],
         request: Request,
-        raw: bytes,
+        raw_path: str,
+        body: bytes | None,
         authorization: str = "",
     ) -> Response:
-        path = request.url.path
-        if any(part in (".", "..") for part in path.split("/")) or any(
-            s in path for s in ("%", "?", "#", "\\")
-        ):
+        """Pass a checked request on. Without a body it is an upload, sent on as it arrives."""
+        path = unquote(raw_path)
+        if any(part in (".", "..") for part in path.split("/")):
             return error(400, "無效的路徑。")
         await self.workers.start(user)
         uid = user["uid"]
-        headers = {
-            "Origin": "http://127.0.0.1:8766",
-            "Content-Type": "application/json",
-            "Authorization": authorization,
-        }
-        if etag := request.headers.get("if-none-match"):
-            headers["If-None-Match"] = etag
-        target = httpx.URL(path=path, query=request.scope["query_string"])
-        if path == "/api/chat/stream" and request.method == "GET":
+        headers = httpx.Headers(
+            {"Origin": "http://127.0.0.1:8766", "Authorization": authorization},
+            encoding="latin-1",
+        )
+        passed = ["If-None-Match"]
+        if body is None:
+            passed += ["Content-Length", "Content-Type", "X-Filename"]
+        else:
+            headers["Content-Type"] = "application/json"
+        for key in passed:
+            if key in request.headers:
+                headers[key] = request.headers[key]
+        query = request.scope["query_string"]
+        target = httpx.URL(
+            raw_path=raw_path.encode("latin-1") + (b"?" + query if query else b"")
+        )
+        reads = request.method == "GET"
+        events = reads and path == "/api/chat/stream"
 
-            async def stream() -> AsyncIterator[bytes]:
-                async with (
-                    self.workers.client(uid) as client,
-                    client.stream(
-                        "GET",
-                        target,
-                        headers=headers,
-                        timeout=30,
-                    ) as response,
-                ):
-                    if response.is_success:
-                        async for part in response.aiter_bytes():
-                            yield part
+        async def exchange() -> AsyncGenerator[Any]:
+            # The response itself comes first: its status decides what is sent on.
+            async with (
+                self.workers.client(uid) as client,
+                client.stream(
+                    request.method,
+                    target,
+                    headers=headers,
+                    content=request.stream() if body is None else body,
+                    timeout=30 if events else 210,
+                ) as response,
+            ):
+                yield response
+                async for part in response.aiter_bytes():
+                    yield part
 
-            return StreamingResponse(stream(), media_type="text/event-stream")
-        async with self.workers.client(uid) as client:
-            result = await client.request(
-                request.method, target, headers=headers, content=raw
-            )
+        source = exchange()
+        result: httpx.Response = await anext(source)
+        if result.is_success and events:
+            return StreamingResponse(source, media_type="text/event-stream")
+        if result.is_success and reads and _DOWNLOAD.fullmatch(raw_path):
+            kind = result.headers.get("content-type", "application/octet-stream")
+            disposition = result.headers.get("content-disposition", "attachment")
+            if kind.split(";")[0] not in PREVIEW_TYPES:
+                # The account's own programs can change what its worker says, and a page shown
+                # from this origin could act as whoever opens it.
+                disposition = "attachment" + "".join(disposition.partition(";")[1:])
+            passed_on = {"Content-Type": kind, "Content-Disposition": disposition}
+            if length := result.headers.get("content-length"):
+                passed_on["Content-Length"] = length
+            return StreamingResponse(source, headers=passed_on)
+        content = b"".join([part async for part in source])
         if uid != ENTERPRISE and request.method == "POST" and result.is_success:
             with closing(self.accounts.connect()) as db, db:
                 if path.rstrip("/") == "/api/tokens":
-                    issued = result.json()
+                    issued = json.loads(content)
                     db.execute(
                         """INSERT INTO tokens VALUES(?,?,?,?) ON CONFLICT(account,name)
                            DO UPDATE SET hash=excluded.hash, revision=excluded.revision""",
@@ -470,7 +540,7 @@ class Gateway:
                         (user["name"], match[1]),
                     )
         return Response(
-            result.content,
+            content,
             status_code=result.status_code,
             media_type="application/json",
             headers={

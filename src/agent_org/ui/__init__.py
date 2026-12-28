@@ -8,17 +8,25 @@ import re
 import secrets
 import socket
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Event
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from agent_org import attachments, cortex
 from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
-from agent_org.api.agent import MAX_BODY, PREFIX, AgentApi, openapi
+from agent_org.api.agent import (
+    MAX_BODY,
+    PREFIX,
+    AgentApi,
+    Download,
+    agent_path,
+    attachment_list,
+    openapi,
+)
 from agent_org.api.http import LoopbackServer, _response
 from agent_org.board import Board
 from agent_org.config import load_effective_projects
@@ -52,6 +60,11 @@ _POLICY = (
 )
 
 
+_NEEDS_TOKEN = "需要有效的存取權杖：Authorization: Bearer <token>。請使用者在 Agent Org 的設定頁建立。"
+_RAW_UPLOAD = (
+    "這裡不收表單（multipart）。請把檔案內容直接當成請求內容送出，檔名放在 X-Filename 標頭，"
+    "例如：curl --data-binary @report.csv -H 'X-Filename: report.csv'。"
+)
 # Views that only change when the board does; a page polls them every few seconds.
 _BOARD_VIEW = re.compile(r"/api/(board|chat|requests|card_history/.+)")
 
@@ -129,25 +142,17 @@ def server(
         etag: str | None = None
         extra_headers: tuple[tuple[str, str], ...] = ()
 
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            self.path = web.local_path(self.path)
+            return True
+
         def _origins(self) -> set[str]:
-            port = cast(ThreadingHTTPServer, self.server).server_port
-            allowed = {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
-            if web.public_origin:
-                allowed.add(web.public_origin)
-            return allowed
+            return web.origins(self.headers.get("Host", ""))
 
         def _host_ok(self) -> bool:
-            host = self.headers.get("Host", "").lower()
-            port = cast(ThreadingHTTPServer, self.server).server_port
-            allowed = {
-                "localhost",
-                "127.0.0.1",
-                f"localhost:{port}",
-                f"127.0.0.1:{port}",
-            }
-            if web.public_host:
-                allowed.add(web.public_host)
-            if host in allowed:
+            if self._origins():
                 return True
             self._json(403, {"error": "invalid host"})
             return False
@@ -155,10 +160,6 @@ def server(
         def _is_https(self) -> bool:
             proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
             return proto == "https" or web.secure_cookie_default
-
-        def _client_key(self) -> str:
-            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            return forwarded or str(self.client_address[0])
 
         def _authenticated(self) -> bool:
             return auth.is_authenticated(self.headers.get("Cookie"))
@@ -170,8 +171,9 @@ def server(
         def do_POST(self) -> None:
             self.extra_headers = ()
             url = urlsplit(self.path)
-            if url.path.rstrip("/") == "/api/attachments":
-                self._upload_attachment()
+            files = agent_path(url.path, self.headers.get("Authorization", "")).rstrip("/")
+            if files in ("/api/attachments", f"{PREFIX}/attachments"):
+                self._upload_attachment(agent=files.startswith(PREFIX))
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -300,9 +302,15 @@ def server(
             ):
                 self._json(400, {"error": "請輸入帳號與密碼。"})
                 return
-            session_id, limited = auth.login(
-                body["username"].strip(), body["password"], self._client_key()
+            username = body["username"].strip()
+            client = web.client_address(
+                str(self.client_address[0]), self.headers.get_all("X-Forwarded-For") or []
             )
+            try:
+                session_id, limited = auth.login(username, body["password"], client, self.headers.get("Cookie"))
+            except UnicodeEncodeError:  # JSON can hold half a character, which is no text.
+                self._json(400, {"error": "請輸入帳號與密碼。"})
+                return
             if session_id is None:
                 if limited:
                     self._json(429, {"error": "嘗試次數過多，請一分鐘後再試。"})
@@ -310,6 +318,7 @@ def server(
                     self._json(401, {"error": "帳號或密碼不正確。"})
                 return
             self.extra_headers = (
+                ("Set-Cookie", auth.device_header(username, secure=self._is_https())),
                 ("Set-Cookie", auth.cookie_header(session_id, secure=self._is_https())),
             )
             self._json(200, {"ok": True})
@@ -322,18 +331,18 @@ def server(
                 return
             if not self._host_ok():
                 return
+            if web.base_path and url.path == web.base_path:  # The page's own links need the final slash.
+                self.extra_headers = (("Location", web.cookie_path),)
+                self._send(302, b"", "text/plain; charset=utf-8")
+                return
             value: object
             if url.path in (PREFIX, f"{PREFIX}/", f"{PREFIX}/openapi.json"):
-                port = cast(ThreadingHTTPServer, self.server).server_port
-                origin = (
-                    f"{web.public_origin}{web.base_path}"
-                    if web.public_origin
-                    else f"http://127.0.0.1:{port}"
-                )
-                self._json(200, openapi(origin))
+                origin = web.public_origin or f"http://{self.headers.get('Host', '')}"
+                self._json(200, openapi(f"{origin}{web.base_path}"))
                 return
-            if url.path.startswith(f"{PREFIX}/"):
-                self._agent("GET", url.path, url.query, b"")
+            agent = agent_path(url.path, self.headers.get("Authorization", ""))
+            if agent.startswith(f"{PREFIX}/"):
+                self._agent("GET", agent, url.query, b"")
                 return
             # Reads cannot leak to another site, but some of them start a CLI.
             if url.path.startswith("/api/") and self.headers.get("Sec-Fetch-Site") not in (
@@ -342,15 +351,7 @@ def server(
                 self._json(403, {"error": "跨來源請求被拒絕。"})
                 return
             if url.path == "/api" or url.path.startswith("/api/"):
-                bearer_ok = bool(
-                    (
-                        url.path.rstrip("/") == "/api/attachments"
-                        or url.path.startswith("/api/attachments/")
-                        or re.fullmatch(r"/api/runs/[^/]+/artifacts/.+", url.path)
-                    )
-                    and agents.authenticate(self.headers.get("Authorization", "")) is not None
-                )
-                if not bearer_ok and not self._authenticated():
+                if not self._authenticated():
                     self._json(401, {"error": "請先登入。"})
                     return
             elif auth.enabled and not self._authenticated():
@@ -443,7 +444,7 @@ def server(
                 self._artifact(unquote(artifact[1]), unquote(artifact[2]), inline=inline)
                 return
             if url.path.rstrip("/") == "/api/attachments":
-                self._json(200, {"attachments": attachments.list_attachments(store)})
+                self._json(200, attachment_list(store))
                 return
             attachment = re.fullmatch(r"/api/attachments/([^/]+)", url.path)
             if attachment:
@@ -553,55 +554,69 @@ def server(
             meta, target = found
             self._send_file(target, name=meta["name"], mime=meta["mime"], inline=inline)
 
-        def _upload_attachment(self) -> None:
+        def _upload_attachment(self, *, agent: bool) -> None:
+            """Store the request body, which is the file itself, for the page or an outside agent."""
+            if not self._host_ok():
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = -1
-            if not self._host_ok():
-                return
             origin = self.headers.get("Origin")
-            site = self.headers.get("Sec-Fetch-Site")
-            bearer_who = agents.authenticate(self.headers.get("Authorization", ""))
-            if bearer_who is not None:
-                if origin is not None and origin not in self._origins():
-                    self._json(403, {"error": "跨來源請求被拒絕。"})
-                    return
-                actor = f"agent:{bearer_who}"
-            else:
-                if origin not in self._origins() or site not in (None, "same-origin"):
-                    self._json(403, {"error": "跨來源請求被拒絕。"})
-                    return
-                if not self._authenticated():
-                    self._json(401, {"error": "請先登入。"})
-                    return
-                supplied = self.headers.get("X-Org-Token", "")
-                if not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
-                    self._json(403, {"error": "操作權杖無效，請重新整理頁面。"})
-                    return
-                actor = "human-ui"
-            if length <= 0 or length > attachments.MAX_FILE_BYTES:
-                self._json(400, {"error": f"檔案大小必須介於 1 byte 到 {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB 之間。"})
-                return
-            self.connection.settimeout(30)
+            mime = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            who = agents.authenticate(self.headers.get("Authorization", "")) if agent else None
+            supplied = self.headers.get("X-Org-Token", "")
+            refusal: tuple[int, str] | None = None
+            if origin not in (self._origins() | {None} if agent else self._origins()) or (
+                not agent and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin")
+            ):
+                refusal = 403, "跨來源請求被拒絕。"
+            elif agent and who is None:
+                refusal = 401, _NEEDS_TOKEN
+            elif not agent and not self._authenticated():
+                refusal = 401, "請先登入。"
+            elif not agent and not listener and not hmac.compare_digest(supplied.encode(), token.encode()):
+                refusal = 403, "操作權杖無效，請重新整理頁面。"
+            elif mime.startswith("multipart/"):
+                refusal = 415, _RAW_UPLOAD
+            elif not 0 < length <= attachments.MAX_FILE_BYTES:
+                limit = attachments.MAX_FILE_BYTES // (1024 * 1024)
+                refusal = 400, f"檔案大小必須介於 1 byte 到 {limit} MB 之間。"
+            data = b""
             try:
-                data = self.rfile.read(length)
+                if refusal:
+                    # While the sender is still uploading, an answer gets lost with the connection.
+                    left = min(length, 2 * attachments.MAX_FILE_BYTES)
+                    while left > 0 and (part := self.rfile.read(min(left, 65536))):
+                        left -= len(part)
+                else:
+                    self.connection.settimeout(30)
+                    data = self.rfile.read(length)
             except OSError:
                 return
             finally:
                 self.connection.settimeout(self.timeout)
+            if refusal:
+                self._json(refusal[0], {"error": refusal[1]})
+                return
             if len(data) != length:
                 self._json(400, {"error": "檔案上傳不完整。"})
                 return
-            raw_name = unquote(self.headers.get("X-Filename", "file"))
-            mime = self.headers.get("Content-Type", "")
+            if mime == "application/x-www-form-urlencoded":
+                mime = ""  # What curl calls any body, so it says nothing about the file.
             try:
-                meta = attachments.save_upload(store, raw_name, data, mime=mime)
+                meta = attachments.save_upload(store, unquote(self.headers.get("X-Filename", "file")), data, mime=mime)
+                append_audit(
+                    store.path.parent, f"agent:{who}" if agent else "human-ui", "upload_attachment",
+                    f"attachment:{meta['id']}",
+                )
             except ValueError as error:
                 self._json(400, {"error": str(error)})
-                return
-            append_audit(store.path.parent, actor, "upload_attachment", f"attachment:{meta['id']}")
-            self._json(201, meta)
+            except Exception:
+                LOG.exception("Upload failed")
+                self._json(500, {"error": "檔案沒有存下來。請再試一次，仍然失敗時請查看 Agent Org 的終端機。"})
+            else:
+                self._json(201, meta)
 
         def _agent(self, method: str, path: str, query: str, payload: bytes | None) -> None:
             value: object
@@ -612,10 +627,7 @@ def server(
                 return
             who = agents.authenticate(self.headers.get("Authorization", ""))
             if who is None:
-                self._json(401, {
-                    "error": "需要有效的存取權杖：Authorization: Bearer <token>。"
-                    "請使用者在 Agent Org 的設定頁建立。",
-                })
+                self._json(401, {"error": _NEEDS_TOKEN})
                 return
             try:
                 if payload is None:
@@ -631,7 +643,10 @@ def server(
             except Exception:
                 LOG.exception("Agent API request failed: %s %s", method, path)
                 status, value = 500, {"error": "處理失敗，請查看 Agent Org 的終端機。"}
-            self._json(status, value)
+            if isinstance(value, Download):
+                self._send_file(value.path, name=value.name, mime=value.mime, inline=value.inline)
+            else:
+                self._json(status, value)
 
         def _json(self, status: int, value: object) -> None:
             data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()

@@ -70,13 +70,12 @@ def safe_filename(raw: str) -> str:
     name = _BAD_CHARS.sub("_", name).strip(" .")
     if not name or name.upper().split(".", 1)[0] in _WINDOWS_RESERVED:
         name = "file"
-    if len(name) > 120:
-        stem, dot, ext = name.rpartition(".")
-        if dot and len(ext) <= 12:
-            name = f"{stem[: 119 - len(ext)]}.{ext}"
-        else:
-            name = name[:120]
-    return name
+    stem, dot, ext = name.rpartition(".")
+    if not dot or len(ext) > 12:
+        stem, ext = name, ""
+    ext = dot + ext if ext else ""
+    # Linux allows 255 bytes, a Chinese character takes three, and stage_inputs may put an ID in front.
+    return stem[: 120 - len(ext)].encode()[: 240 - len(ext.encode())].decode(errors="ignore") + ext
 
 
 def _attachments_root(store: Board) -> Path:

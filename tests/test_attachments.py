@@ -9,9 +9,11 @@ from contextlib import closing
 from pathlib import Path
 from sqlite3 import connect
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from agent_org import attachments
@@ -364,3 +366,33 @@ def test_cleanup_keeps_live_references_and_missing_input_fails(tmp_path, card):
     attachments.attachment_file(store, files[0]["id"])[1].unlink()
     with pytest.raises(FileNotFoundError, match="0.txt"):
         attachments.stage_inputs(store, [files[0]["id"]], tmp_path)
+
+
+def test_long_names_fit_the_disk_and_a_failed_upload_still_answers(tmp_path, monkeypatch):
+    store = Board(tmp_path / "board.db")
+    for name in ("季" * 150 + ".csv", "季" * 150, "🙂" * 100 + ".報表"):
+        saved = attachments.save_upload(store, name, b"x")["name"]
+        assert len(saved.encode()) <= 240 and saved[:50] == name[:50]
+        assert Path(saved).suffix == Path(name).suffix
+    assert attachments.safe_filename("a" * 200 + ".txt") == "a" * 116 + ".txt"
+    assert attachments.safe_filename("archive.tar.gz") == "archive.tar.gz"
+
+    http = server(store, tmp_path, 0)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{http.server_port}"
+        headers = {"Origin": base, "X-Org-Token": _token(base)}
+
+        def full(*args, **kwargs):
+            raise OSError(28, "No space left on /home/me")
+
+        monkeypatch.setattr(attachments, "save_upload", full)
+        with pytest.raises(HTTPError) as refused:
+            urlopen(Request(f"{base}/api/attachments", data=b"x", method="POST", headers=headers))
+        assert refused.value.code == 500
+        assert "/home/me" not in json.loads(refused.value.read())["error"]
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=2)

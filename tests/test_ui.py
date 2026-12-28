@@ -101,6 +101,7 @@ def test_ui_serves_static_files_and_api(org, card):
             ("/api/nope", 404),
             ("/api/usage?group_by=bogus", 400),
             ("/api/usage?tz=Invalid%2FZone", 400),
+            (f"/api/usage?tz={'x' * 3000}", 400),
             ("/missing.js", 404),
             ("/../pyproject.toml", 404),
             ("/%2e%2e/pyproject.toml", 404),

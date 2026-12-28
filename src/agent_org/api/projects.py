@@ -56,7 +56,7 @@ def _clone_repo(url: str, destination: Path) -> Path:
     env = child_env(GIT_TERMINAL_PROMPT="0")
     try:
         result = subprocess.run(
-            ["git", "clone", "--", url, str(destination)],
+            ["git", "clone", "--quiet", "--", url, str(destination)],
             env=env,
             capture_output=True,
             text=True,

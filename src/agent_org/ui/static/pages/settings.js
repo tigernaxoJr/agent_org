@@ -231,6 +231,7 @@ function attachmentsManagement() {
   const feedback = h("div", { "aria-live": "polite" });
   let busy = false;
   let items = [];
+  let truncated = false;
   const cleanupBtn = button("清理過期檔案", {
     tone: "quiet",
     onclick: async () => {
@@ -276,6 +277,7 @@ function attachmentsManagement() {
               h("td", null, button(item.pinned ? "取消釘選" : "釘選", { tone: "ghost", onclick: (event) => togglePin(item, event.currentTarget) })),
             )))))
         : h("p", { class: "muted small" }, "目前沒有已儲存的附件。"),
+      ...(truncated ? [h("p", { class: "muted small" }, `只列出 ${items.length} 個檔案，釘選的在前，其他由新到舊。更早的檔案沒有列出。`)] : []),
     );
   }
 
@@ -291,7 +293,8 @@ function attachmentsManagement() {
   return {
     element,
     update(next) {
-      items = next ?? [];
+      items = next.attachments;
+      truncated = next.truncated;
       render();
     },
   };
@@ -321,7 +324,7 @@ export default {
     }
     if (tabOf(route) === "data") {
       const [settings, att] = await Promise.all([get("/settings"), get("/attachments").catch(() => ({ attachments: [] }))]);
-      return { settings, attachments: att.attachments ?? [] };
+      return { settings, attachments: att };
     }
     return tabOf(route) === "audit" ? { audit: await get("/audit") } : { settings: await get("/settings") };
   },

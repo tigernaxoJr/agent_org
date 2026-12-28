@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
@@ -25,6 +26,7 @@ from agent_org.adapters.base import Capability, Quota, RunError, RunResult, Usag
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import PROVIDERS, AdapterRegistry
 from agent_org.api import actions as actions_module
+from agent_org.api.actions import ActionError
 from agent_org.board import Board, RunLog
 from agent_org.cli import _drain, main
 from agent_org.config import load_config
@@ -655,6 +657,21 @@ def test_writes_reject_other_origins(org, headers):
     assert audit(org) == []
 
 
+def test_page_works_on_any_published_port_but_under_no_other_name(org):
+    with running(org) as client:
+        token, port = client.token(), client.conn.port
+        for host, origin, code in (
+            ("127.0.0.1:9999", "http://127.0.0.1:9999", 200),
+            (f"127.0.0.1:{port}", "http://127.0.0.1:9999", 403),
+            (f"evil.example:{port}", f"http://evil.example:{port}", 403),
+        ):
+            status, _, _ = client.post("/dispatch", {"enabled": True}, token=token, Host=host, Origin=origin)
+            assert status == code, host
+        client.conn.request("GET", "/api/v1/openapi.json", headers={"Host": "localhost:9999"})
+        document = json.loads(client.conn.getresponse().read())
+        assert document["servers"][0]["url"] == "http://localhost:9999/api/v1"
+
+
 def test_approve_role_moves_draft_to_active(org):
     role_path = org.root / "roles" / "reviewer" / "role.yaml"
     registry_path = org.root / "roles" / "registry.yaml"
@@ -662,7 +679,7 @@ def test_approve_role_moves_draft_to_active(org):
         status, body, _ = client.post("/roles/reviewer/approve")
         assert (status, body) == (
             200,
-            {"ok": True, "role": "reviewer", "status": "active", "continued": True},
+            {"ok": True, "role": "reviewer", "status": "active", "continued": False},
         )
         assert re.search(
             r"^status: active\s+# 草稿：等人核准$",
@@ -1446,6 +1463,7 @@ def test_role_routing_accepts_cli_specific_effort(org):
         status, body, _ = client.post(
             "/roles/reviewer/routing", {"models": {"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}},
         )
+        assert client.post("/roles/reviewer/routing", {"allowed_cli": [[1]]})[0] == 400
     assert status == 200
     assert body["routing"]["models"] == {"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}
 
@@ -1671,6 +1689,42 @@ def test_closing_refuses_writes_and_waits_for_the_chat_turn(org):
             http.shutdown()
             serving.join(timeout=5)
     assert results == [True]
+
+
+def test_slow_import_holds_up_only_itself(org, monkeypatch):
+    cloning, finish = Event(), Event()
+
+    def clone(url, destination):
+        cloning.set()
+        assert finish.wait(10)
+        destination.mkdir(parents=True)
+        git(destination, "init", "--initial-branch=main")
+        git(destination, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "x")
+        return destination
+
+    monkeypatch.setattr("agent_org.api.projects._clone_repo", clone)
+    body = {"id": "slow", "repo": "https://example.com/slow.git"}
+    with server(org.store, org.root, 0) as http, ThreadPoolExecutor(3) as pool:
+        actions = http.actions
+        importing = pool.submit(actions.handle, "/projects", body, who="agent:bot")
+        try:
+            assert cloning.wait(5)
+            assert pool.submit(actions.handle, "/settings/review", {"enabled": True}).result(5)["ok"]
+            with pytest.raises(ActionError, match="還在進行"):  # It would delete the first one's files.
+                pool.submit(actions.handle, "/projects", body).result(5)
+            with actions.lock:  # Stopping does not wait for any other write either.
+                stopped = pool.submit(actions.handle, "/chat/stop", {}).result(5)
+                assert stopped == {"stopping": False}
+                assert pool.submit(actions.handle, "/dispatch", {"enabled": False}).result(5)["ok"]
+            closing = pool.submit(actions.close)
+            sleep(0.05)
+            assert not closing.done()
+        finally:
+            finish.set()
+        assert importing.result(10)["id"] == "slow"
+        closing.result(5)
+    whos = {row["action"]: row["who"] for row in actions.audit()}
+    assert (whos["add_project"], whos["set_dispatch"]) == ("agent:bot", "human-ui")
 
 
 def test_unexpected_errors_reach_the_terminal_but_not_the_page(org, monkeypatch, caplog):

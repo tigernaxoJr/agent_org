@@ -9,7 +9,7 @@
 - **只有一組讀取 API**：UI、`org status`、orchestrator 的工具都讀同一組 API，數據才不會各說各話。
 - **UI 不存自己的狀態**：它只是看板與 runtime 狀態的另一個檢視。
 - **UI 的寫入只限人工操作**：登入、登記專案、與 orchestrator 對話、核准職位、調整職位路由、回覆並重新開始任務、接受成果、管理外部 agent 的存取權杖與調整 Runner 設定。
-- **只監聽 localhost**；不顯示任何憑證、email 或組織名稱。
+- **預設只監聽 127.0.0.1**，`--host` 可以改，例如在容器內；不顯示任何憑證、email 或組織名稱。
 
 ## 讀取 API（Runner 提供；可用 MCP 實作）
 
@@ -98,15 +98,25 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 |---|---|
 | `GET /api/onboarding` | `{steps:[{id,done}]}`，順序為 `login`、`project`、`chat`。登入須為職位允許的 provider，對話須完成至少一輪。 |
 | `GET /api/roles/models?refresh=1` | 各 CLI 可選的模型：`{<cli>:{source,supports_effort,models:[{model,label,efforts,default_effort}]}}`。`source` 為 `cli` 表示清單取自 CLI 的 `list_models`（伺服器快取 10 分鐘，取不到時快取 1 分鐘，`refresh=1` 重取），否則為 `catalog`，只含 `providers.yaml` 的等級模型與執行紀錄裡看過的模型。職位頁的模型與 effort 下拉選單用這份清單，另有「自訂」可輸入其他名稱。 |
+| `GET /api/roles/defaults` | 各 CLI 每個等級預設的模型與 effort：`{<cli>:{supports_effort,tiers:{<等級>:{model,effort}}}}`。 |
+| `GET /api/cards/{id}` | 一個任務的摘要，另有 `description`、`acceptance` 與 `attachments`。 |
 | `GET /api/requests` | `{requests,counts}`，最近更新的在前。已接受的只回最近 50 件，`?all=1` 回傳全部。每筆有 `{id,title,text,at,status,reply,origin,projects,updated_at,finished_at,accepted_at,cards,done,total}`。 |
 | `GET /api/requests/{id}` | 同上，`text` 是全文，另有 `messages`，以及每個任務的 `description`、`acceptance`、`branch`、`merged_sha`、`result`。`result.criteria` 是執行者自己的說明，`result.review` 是獨立審查的整體結論。`result.files` 只含這個任務自己的變更，最多 200 個；無法確定時為 `null`。 |
 | `POST /api/requests/accept` | 接受 `{ids}`（1 到 500 個），回傳 `{accepted,skipped}`；不是 `to_review`、也沒有 `reply` 的會略過。 |
-| `POST /api/requests/cancel` | 取消 `{id}` 這件工作還沒完成的任務，並停止正在為它安排任務的那一輪。 |
+| `POST /api/requests/cancel` | 接受 `{id}`，取消這件工作尚未完成的任務，並停止正在安排它的那一輪對話。回傳 `{ok,cancelled}`，沒有可取消的內容時回傳 409。 |
+| `GET /api/runs/{run}/artifacts/{路徑}` | 下載任務交付的檔案，只限該次執行列出的產出。`?inline=1` 讓瀏覽器直接顯示文字、JSON、PNG、JPEG、WebP 與 PDF，其他類型（包含 HTML 與 SVG）一律下載。 |
+| `GET /api/attachments` | `{attachments,truncated}`，釘選的在前，其他由新到舊，最多 100 個。`truncated` 表示還有沒列出的檔案。 |
+| `POST /api/attachments` | 上傳一個檔案，最大 25 MB。請求內容就是檔案本身，不是 JSON 或表單，檔名以百分號編碼放在 `X-Filename`。回傳 201 與檔案資料，其中的 `id` 供對話與開卡引用。過長的檔名會縮短並保留副檔名。 |
+| `GET /api/attachments/{id}` | 下載附件，`?inline=1` 的規則同上。 |
+| `POST /api/attachments/{id}/pin` | 接受 `{pinned}`，釘選的檔案不會被清理。 |
+| `POST /api/attachments/from-artifact` | 接受 `{run_id,path}`，把一個產出存成可以再引用的附件。 |
+| `POST /api/artifacts/cleanup` | 立即清理過期的附件與產出，回傳清理的數量。 |
 | `GET /api/projects` | 專案陣列。每筆有 `id`、`default_branch`、`test`、`lint`、`auto_merge`、`repo_exists`、`repo_display`。未設定的檢查命令為 `null`，repo 顯示名只取目錄名。 |
 | `POST /api/projects` | 匯入接受 `{id,repo,test?,lint?,auto_merge?}`。`repo` 可為已有版本的資料夾或遠端網址。建立空白專案時改用 `create_empty: true`，在工作區建立空白版本。兩者都寫入本機 `settings.db` 並回傳 201。重複代號或建立時遇到同名資料夾回傳 409。 |
 | `GET /api/projects/{id}/remote` | 回傳 `{configured,url}`。含憑證的既有網址以 `null` 表示。 |
 | `POST /api/projects/{id}/remote` | 接受 `{url}`，設定專案的主要遠端伺服器並回傳 `{configured,url}`。此操作只儲存連線資訊。 |
-| `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案，並保留本機專案資料夾。若有進行中的任務、未結束的排程，或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
+| `POST /api/projects/{id}/update` | 修改 `setup`、`test`、`lint` 或 `auto_merge`。定義在 `projects.yaml` 的專案回傳 409。 |
+| `POST /api/projects/{id}/delete` | 從本機 `settings.db` 移除已登記的專案，並保留本機專案資料夾。`delete_workspace: true` 會一併刪除，但只限工作區內以專案代號命名的資料夾。若有進行中的任務、未結束的排程，或專案定義在 `projects.yaml` 則回傳 409，找不到回傳 404。 |
 | `GET /api/projects/{id}/schedules` | 回傳 `{schedules,roles,tools}`，包含本專案的排程、可接任務的職位與可用的工具。 |
 | `POST /api/projects/{id}/schedules` | 建立排程，接受 `{card,timezone,start_date,time,weekdays?,end_date?,tool?}`。`tool` 為 `{id,input?}`。日期用 `YYYY-MM-DD`，時間用指定時區的 `HH:MM`。星期一是 1，星期日是 7。空星期清單表示單次。 |
 | `POST /api/projects/{id}/schedules/{schedule}/{action}` | `edit` 使用與建立相同的資料。另有 `pause`、`resume`、`end`。修改與繼續會依未來時間計算下次觸發。 |
@@ -114,7 +124,7 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/library/{id}` | 同上，另有 `text`、`code`、`cases`、`versions`、`runs`。找不到回傳 404。 |
 | `POST /api/library/{id}/{action}` | `assign` 接受 `{path}`，`path` 為 `null` 表示不同意擴大範圍。`allow` 與 `deny` 接受 `{permissions}`。`withdraw` 接受 `{version}`，停用該版並回到前一版。另有 `pause`、`resume`。 |
 | `GET /api/chat?after=N&limit=M` | `{busy,provider,earlier,messages,queued}`。`queued` 是還在排隊的訊息 `[{id,text,at,provider,request,attachments}]`。`limit` 只取最近 M 輪，`earlier` 表示還有更早的訊息沒有回傳。頂層 `provider` 是最新一輪的 `{provider,profile,model,effort}`，尚未選定時為 `null`。每則訊息有 `{turn,role,text,at,cards}`，屬於某件工作時另有 `request`，orchestrator 回覆另含同樣四個路由欄位，模型以 CLI 回報為準。停止或失敗的那一輪保留已顯示的文字，回覆標 `partial:true`；失敗原因在使用者訊息的 `error`。由外部 agent 送出的訊息另含 `author`。未指定 `after` 時從頭回傳。 |
-| `POST /api/chat` | 接受 `{text,provider?,request?}`，`request` 是這則訊息要修改的工作 ID，執行長會收到該工作的摘要。回傳 202 與 `{turn}`；已有一輪進行時排在下一個，回傳 `{queued:<id>}`。排隊的訊息存在看板，服務重新啟動後接著送。省略 provider 時用職位路由。 |
+| `POST /api/chat` | 接受 `{text,provider?,request?,attachment_ids?}`，`request` 是這則訊息要修改的工作 ID，執行長會收到該工作的摘要。`attachment_ids` 是先上傳的檔案，一次最多 10 個。回傳 202 與 `{turn}`；已有一輪進行時排在下一個，回傳 `{queued:<id>}`。排隊的訊息存在看板，服務重新啟動後接著送。省略 provider 時用職位路由。 |
 | `POST /api/chat/retry` | 接受 `{turn}`，把停止或失敗的那一則連同附件再送一次。回應同 `POST /api/chat`。 |
 | `POST /api/chat/unqueue` | 接受 `{id}`，收回排隊中的訊息；已經送出時回傳 409。 |
 | `GET /api/chat/stream?turn=N` | 使用 POST 回傳的 turn。路由選定後，每條 SSE 連線送一次 `route {provider,profile,model,effort}`，其餘事件為 `delta {text}`、`card {id,title,state}`、`error {message}`，最後送 `done {status}`。閒置約 5 秒送一行 SSE 註解，用來發現已關閉的連線。status 為 `ok`、`stopped` 或 `error`，已完成的串流可重讀。前端收到 `done` 後關閉 `EventSource`，避免自動重連。 |
@@ -125,7 +135,9 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 
 ## 人工寫入（Phase 2，`org ui`）
 
-寫入由 `org start` 與 `org ui` 共用的網頁伺服器提供。每個 `POST /api/...` 都要通過以下檢查。Host 為 localhost，`Origin` 為同一個本機來源（`Sec-Fetch-Site` 若有必須是 `same-origin`），`Content-Type` 為 `application/json`，並傳入行程啟動時嵌在 `index.html` 的權杖（`X-Org-Token`）。
+寫入由 `org start` 與 `org ui` 共用的網頁伺服器提供。每個 `POST /api/...` 都要通過以下檢查。`Host` 為 `localhost`、`127.0.0.1` 或 `ORG_PUBLIC_ORIGIN` 的主機，`Origin` 與該請求的 `Host` 或 `ORG_PUBLIC_ORIGIN` 相同（`Sec-Fetch-Site` 若有必須是 `same-origin`），`Content-Type` 為 `application/json`（上傳檔案除外），並傳入行程啟動時嵌在 `index.html` 的權杖（`X-Org-Token`）。本機名稱不限埠號，因為容器可以發布成別的埠。其他名稱一律拒絕，否則外部網站可以把自己的網域指到這台電腦。
+
+匯入專案與安裝 CLI 可能要幾分鐘，進行時不影響其他寫入，同一個專案代號或 CLI 重複送出時回傳 409。停止對話與暫停派工不等待任何其他寫入。
 
 `GET /api/...` 帶有 `Sec-Fetch-Site` 且不是 `same-origin` 或 `none` 時回傳 403，因為有些讀取會啟動 CLI。`/api/v1` 不受此限。
 
@@ -137,9 +149,10 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `GET /api/roles/{id}` | `{id,title,version,status,soul,tools:{allow,deny},skills:[{name,description,preload}],revision}`。`soul` 是供人編輯的原文，不遮蔽。技能讀不到時 `skills` 為 `null` |
 | `POST /roles/{id}/definition` | 接受 `{soul,revision,title?}`，修改草稿或啟用職位的工作說明與職稱。`revision` 取自上一個端點，內容已被更新時回傳 409。版本號加一，所以下一次執行會開新的 session。寫入前跑與 `org validate` 相同的校驗，失敗時三個檔案都不變。`orchestrator` 的職稱不能修改 |
 | `POST /roles/{id}/routing` | 更新草稿或啟用職位的路由覆寫並存入本機 `settings.db`（不改寫 `role.yaml` 與 `registry.yaml`，職位版本號不變）。可只提交要變更的欄位，覆寫欄位送空字串可清除，寫入前依 `schemas/role.schema.json` 校驗。 |
+| `POST /cards` | 開一個任務，欄位與檢查同外部 API 的 `POST /cards`（見 [api.md](api.md)）。不能指派給 `orchestrator` |
 | `POST /cards/{id}/unblock` | `blocked`、`cancelled` → `queued` 或 `in_review`（見 [board.md](board.md) 的人工解除封鎖），可附人工備註（≤ 500 字，記為該次轉換的原因，`card_history` 經過濾後顯示）；`retry_count` 不歸零 |
 | `POST /cards/{id}/accept` | 通過審查沒有結論的成果，`blocked → in_review`，之後只做自動檢查與合併。卡片的 `can_accept` 為 `false` 時回傳 409 |
-| `POST /cards/{id}/cancel` | 取消卡片，以及正在等它的卡。已完成、已取消或正在合併時回傳 409 |
+| `POST /cards/{id}/cancel` | 取消尚未完成的任務，以及等它完成的任務，回傳 `{ok,cancelled}`。已結束或正在合併時回傳 409 |
 | `POST /cards/{id}/resolve` | 把請人處理（`human_action`）或申請職位（`role_request`）的卡標為已處理，`queued`、`blocked` → `done`，可附備註。回傳接著開始的卡數 `waiting`；沒有卡在等、而且卡片來自對話時，請執行長接著安排並回傳 `continued:true`。一般工作卡回傳 409，只能由檢查完成 |
 | `POST /settings/concurrency` | 更新本機 `settings.db` 的 `max_concurrency`（1–32），不改寫 `runner/config.yaml`。Runner 每輪派工重新讀取，已開始的工作會繼續執行 |
 | `POST /settings/review` | 獨立審查開關，同 `org review on|off` |
@@ -149,5 +162,24 @@ HTTP 回應不回傳憑證、session ID、設定目錄或 artifact 路徑，也�
 | `POST /settings/runtime` | 接受 `{action,path,confirm?}`。`create` 建立空白 runtime，`switch` 使用現有 runtime，`delete` 永久刪除指定 runtime，須將 `confirm` 設為相同路徑。作用中的 `runtime_root` 存入本機 `settings.db`（不改寫 `runner/config.yaml`）。回傳 202 與操作識別碼。內建 Runner 等已開始的工作完成，網頁在原網址重新連線。`create` 沿用目前的獨立審查設定。刪除目前的 runtime 會先切到空白目錄；沒有刪完時，舊路徑會留在「上個路徑」供再次刪除。路徑不能用時回傳 400 與原因，例如和已登記的專案重疊、在另一個 runtime 裡面，或要刪的目錄含有不是 Agent Org 建立的內容。目標的資料庫打不開時維持原本的 runtime。 |
 | `POST /login` | 依 profile 啟動官方 CLI 登入。本機可開終端機，遠端網頁提供官方登入連結。Codex 使用一般瀏覽器登入，使用者完成授權後把回呼網址貼回 Agent Org。CLI 負責驗證、交換並保存 token |
 | `POST /login/input` | 接受 `{id,text}`，將回應交給進行中的登入工作階段。Codex 只接受符合該次授權的本機回呼網址，回呼內容不寫入操作紀錄 |
+| `GET /login/status?id=<id>` | 進行中登入的狀態、官方連結、裝置碼與 CLI 的輸出 |
+| `POST /login/cancel` | 接受 `{id}`，結束進行中的登入 |
+| `POST /cli/install` | 接受 `{provider}`，用官方指令安裝或更新該 CLI，回傳 `{ok,provider,version}` |
 
 另有唯讀的 `GET /settings`、`GET /audit`。設定會回傳派工狀態、存取權杖的名稱與使用時間、目前的 runtime 路徑、上一個可快速選取的路徑，以及最近一次 runtime 操作的結果。每次成功的寫入都追加到目前 runtime 的 `audit.jsonl`（`time`、`who`、`action`、`target`、`detail`）；`who` 是 `human-ui`、`human-cli`、`orchestrator` 或 `agent:<權杖名稱>`；`/audit` 不回傳備註內容。
+
+## 登入與反向代理
+
+設定 `ORG_ADMIN_PASSWORD` 後要先登入才能使用。`ORG_PUBLIC_ORIGIN` 是反向代理對外的網址，設定它時必須同時設定密碼，仍使用範例檔的密碼會拒絕啟動。`ORG_BASE_PATH` 是網址前綴，代理去掉或保留前綴都可以。去掉前綴的代理要自己把沒有結尾斜線的網址（例如 `/ai`）轉到 `/ai/`。
+
+| 端點 | 動作 |
+|---|---|
+| `POST /auth/login` | 接受 `{username,password}`，成功時設定 session cookie。每人最多 64 個 session，超過時結束自己最舊的一個 |
+| `POST /auth/logout` | 結束目前的 session |
+| `GET /healthz` | 不用登入，給容器與負載平衡器檢查，不在 `/api` 之下 |
+
+登入失敗以一分鐘為單位計算，達到上限時回傳 429：
+
+- 同一來源對同一帳號 5 次，同一來源對所有帳號 20 次，同一帳號來自所有來源 20 次。登入成功不會清除先前的失敗。
+- 曾在這次啟動後成功登入該帳號的瀏覽器單獨計算，別人猜密碼不會把本人擋在外面。
+- 來源是連線的位址。設定 `ORG_PUBLIC_ORIGIN` 時改用 `X-Forwarded-For` 的最後一筆，也就是代理自己加上的位址，前面的內容可以偽造，不採用。所以對外開放時必須經過會附加這個標頭的代理，Traefik、Caddy 預設如此，nginx 要設定 `$proxy_add_x_forwarded_for`。

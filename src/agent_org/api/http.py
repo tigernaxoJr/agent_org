@@ -319,7 +319,7 @@ def _response(
         zone = args.get("tz", [None])[0] if group in ("date", "phase") else None
         try:
             tz = ZoneInfo(zone) if zone is not None else None
-        except ZoneInfoNotFoundError as error:
+        except (OSError, ZoneInfoNotFoundError) as error:  # The name is also looked up as a file.
             raise ValueError("Unknown IANA time zone") from error
         since = _since(args.get("since", ["0"])[0], tz if group in ("date", "phase") else UTC)
         rows = api.usage(store, cast(api.UsageGroup, group), since, tz=tz)
@@ -338,6 +338,11 @@ def _response(
     return 404, {"error": "endpoint not found"}
 
 
+# A container port can be published under another number, so any port counts. No other name does:
+# its owner could point it at this computer (DNS rebinding).
+LOOPBACK_HOST = re.compile(r"(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?")
+
+
 class LoopbackServer(ThreadingHTTPServer):
     # On Windows this option lets a second instance take the same port without an error.
     allow_reuse_address = os.name != "nt"
@@ -350,14 +355,7 @@ def server(
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            host = self.headers.get("Host", "").lower()
-            port = cast(ThreadingHTTPServer, self.server).server_port
-            if host not in {
-                "localhost",
-                "127.0.0.1",
-                f"localhost:{port}",
-                f"127.0.0.1:{port}",
-            }:
+            if not LOOPBACK_HOST.fullmatch(self.headers.get("Host", "").lower()):
                 self._reply(403, {"error": "invalid host"})
                 return
             try:

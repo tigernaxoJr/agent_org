@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -60,9 +61,12 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
         "who": "orchestrator", "action": "propose_role",
         "target": "role:billing-review", "detail": {"version": "1"},
     }
-    actions = Actions(store, root)
+    said = []
+    actions = Actions(store, root, chat=SimpleNamespace(send=lambda text, **_: said.append(text)))
     assert actions.audit()[0]["who"] == "orchestrator"
-    assert actions.approve_role("billing-review")["status"] == "active"
+    approved = actions.approve_role("billing-review")
+    # The orchestrator proposed it for some work, so it hears that the work can go on.
+    assert (approved["status"], approved["continued"]) == ("active", True) and "billing-review" in said[0]
     assert validate_files(root, []) == []
 
 

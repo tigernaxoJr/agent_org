@@ -15,8 +15,10 @@ from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from agent_org import api
+from agent_org import api, attachments
+from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions
+from agent_org.api.http import _blocked_reason, _public_text, _rejection_reason
 from agent_org.api.tokens import token_hash
 from agent_org.board import Board, State
 from agent_org.runner.chat import Chat
@@ -25,12 +27,17 @@ PREFIX = "/api/v1"
 MAX_BODY = 150_000
 MAX_WAIT = 60
 MAX_CARDS = 200
+MAX_TURNS = 200
+MAX_LISTED_FILES = 100
 _POLL_SECONDS = 0.5
+_FILE_PATH = re.compile(r"/api/(?:attachments(?:/[^/]+)?|runs/[^/]+/artifacts/.+)/?")
 
 Schema = dict[str, Any]
 _TEXT: Schema = {"type": "string", "minLength": 1}
 _TEXTS: Schema = {"type": "array", "items": _TEXT}
 _WAIT: Schema = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT, "default": 0}
+_INLINE: Schema = {"enum": ["1"], "description": "Let a browser show the file instead of saving it."}
+_ATTACHMENTS: Schema = {**_TEXTS, "description": "The `id`s that POST /attachments returned."}
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,16 @@ class Call:
 
 
 @dataclass(frozen=True)
+class Download:
+    """A file that is the answer itself, not JSON."""
+
+    path: Path
+    name: str
+    mime: str | None = None
+    inline: bool = False
+
+
+@dataclass(frozen=True)
 class Route:
     method: str
     path: str
@@ -54,10 +71,13 @@ class Route:
     body: dict[str, Schema] = field(default_factory=dict)
     required: tuple[str, ...] = ()
     status: int = 200
+    upload: bool = False  # The request body is the file itself. ui.server reads it.
+    download: bool = False
 
     @property
     def pattern(self) -> re.Pattern[str]:
-        return re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", self.path))
+        # Only {path} spans folders, whether or not its slashes are encoded.
+        return re.compile(re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", self.path).replace("<path>[^/]+", "<path>.+"))
 
 
 ROUTES = (
@@ -95,7 +115,7 @@ ROUTES = (
             "model_tier": {"enum": ["high", "medium", "low"]},
             "provider_pref": {"type": "array", "items": {"enum": ["codex", "claude", "agy"]}},
             "lane_id": _TEXT,
-            "attachments": {**_TEXTS, "description": "Attachment IDs uploaded via POST /api/attachments."},
+            "attachments": _ATTACHMENTS,
         },
         required=("title", "description", "acceptance", "project", "role_id"),
         status=201,
@@ -103,7 +123,9 @@ ROUTES = (
     Route(
         "GET", "/cards/{id}", "One card with its result, history and runs", "card",
         "`result` is what the executor submitted, `blocked_reason` says why a blocked card "
-        "needs attention and `merged_sha` is the commit on the project's default branch.",
+        "needs attention and `merged_sha` is the commit on the project's default branch. Fetch each "
+        "of `result.artifacts` from /runs/{result.run_id}/artifacts/{path}. Secrets, email addresses "
+        "and local paths in any text read [redacted].",
         query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the card to become "
                         "done, blocked or cancelled."}},
     ),
@@ -118,7 +140,11 @@ ROUTES = (
     ),
     Route(
         "GET", "/messages", "The conversation with the orchestrator", "messages",
-        query={"after": {"type": "integer", "minimum": 0, "default": 0, "description": "Only turns after this one."}},
+        "The most recent turns, oldest first. `earlier` says that `limit` left some out.",
+        query={
+            "after": {"type": "integer", "minimum": 0, "default": 0, "description": "Only turns after this one."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TURNS, "default": 50},
+        },
     ),
     Route(
         "POST", "/messages", "Ask the orchestrator in plain language", "send_message",
@@ -127,23 +153,47 @@ ROUTES = (
         body={
             "text": {**_TEXT, "maxLength": 12000},
             "provider": {"enum": ["codex", "claude", "agy"], "description": "Chosen automatically when omitted."},
-            "attachment_ids": {**_TEXTS, "description": "Attachment IDs uploaded via POST /api/attachments."},
+            "attachments": _ATTACHMENTS,
+            "attachment_ids": {**_TEXTS, "deprecated": True, "description": "The former name of `attachments`."},
         },
         required=("text",),
         status=202,
     ),
     Route(
         "GET", "/messages/{turn}", "One turn: its status, the reply and the cards it created", "message",
+        "`error` says why a turn failed.",
         query={"wait": {**_WAIT, "description": "Wait up to this many seconds for the turn to finish."}},
     ),
     Route("POST", "/messages/stop", "Stop the turn that is running", "stop_message"),
+    Route(
+        "POST", "/attachments", "Upload one file", "upload_attachment",
+        "Send the file itself as the request body, not a form. Use the returned `id` in `attachments` "
+        f"of a card or message. At most {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB. Files that nothing "
+        "refers to are removed after a day.",
+        status=201, upload=True,
+    ),
+    Route(
+        "GET", "/attachments", "List uploaded files, pinned first, then newest first", "attachments",
+        f"At most {MAX_LISTED_FILES}. `truncated` says that there are more.",
+    ),
+    Route(
+        "GET", "/attachments/{id}", "Download an uploaded file", "attachment",
+        query={"inline": _INLINE}, download=True,
+    ),
+    Route(
+        "GET", "/runs/{run_id}/artifacts/{path}", "Download a file that a run delivered", "artifact",
+        "`run_id` and `path` come from `result.run_id` and `result.artifacts` of the card. "
+        "`path` may contain slashes, plain or as %2F.",
+        query={"inline": _INLINE}, download=True,
+    ),
     Route("GET", "/projects", "Registered projects and their commands", "projects"),
     Route(
-        "POST", "/projects", "Register a local Git repository", "add_project",
+        "POST", "/projects", "Register a Git repository", "add_project",
         "setup, test and lint are detected from the repository when omitted.",
         body={
             "id": {**_TEXT, "description": "Lowercase letters, digits and hyphens."},
-            "repo": {**_TEXT, "description": "Absolute path to the repository root on this computer."},
+            "repo": {**_TEXT, "description": "Absolute path to the repository root on this computer, or the "
+                     "Git URL of one to clone into the workspace."},
             "setup": {"type": "string"}, "test": {"type": "string"}, "lint": {"type": "string"},
             "auto_merge": {"type": "boolean", "default": True},
         },
@@ -159,6 +209,38 @@ ROUTES = (
 )
 
 
+_FILE = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+
+
+def agent_path(path: str, authorization: str) -> str:
+    """The path under PREFIX when an agent uses one of the page's file paths, as it had to before PREFIX had them."""
+    if authorization[:7].lower() == "bearer " and _FILE_PATH.fullmatch(path):
+        return PREFIX + path.removeprefix("/api").rstrip("/")
+    return path
+
+
+def attachment_list(store: Board) -> dict[str, Any]:
+    rows = attachments.list_attachments(store, limit=MAX_LISTED_FILES + 1)
+    return {"attachments": rows[:MAX_LISTED_FILES], "truncated": len(rows) > MAX_LISTED_FILES}
+
+
+def _masked(value: Any) -> Any:
+    """Free text leaves this API the way the page shows it, at any depth."""
+    if isinstance(value, str):
+        return _public_text(value)
+    if isinstance(value, list):
+        return [_masked(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _masked(item) for key, item in value.items()}
+    return value
+
+
+def _reason(row: dict[str, Any], runs: dict[str, dict[str, Any]]) -> str | None:
+    if row["from_state"] == "in_review" and row["to_state"] in ("queued", "blocked") and row["reason"]:
+        return _rejection_reason(row["reason"], runs.get(row["run_id"], {}))
+    return _public_text(row["reason"])
+
+
 def openapi(origin: str) -> dict[str, Any]:
     """An OpenAPI description of ROUTES, so the document cannot fall behind the code."""
     paths: dict[str, dict[str, Any]] = {}
@@ -171,7 +253,10 @@ def openapi(origin: str) -> dict[str, Any]:
             for name in re.findall(r"\{(\w+)\}", route.path)
         ] + [
             {"name": name, "in": "query", "schema": schema} for name, schema in route.query.items()
-        ]
+        ] + ([{
+            "name": "X-Filename", "in": "header", "required": True, "schema": _TEXT,
+            "description": "The file's name as percent-encoded UTF-8, such as report.csv or %E5%A0%B1%E8%A1%A8.csv.",
+        }] if route.upload else [])
         if parameters:
             operation["parameters"] = parameters
         if route.body:
@@ -182,8 +267,10 @@ def openapi(origin: str) -> dict[str, Any]:
                     "properties": route.body, "required": list(route.required),
                 }}},
             }
+        if route.upload:
+            operation["requestBody"] = {"required": True, "content": _FILE}
         operation["responses"] = {
-            str(route.status): {"description": "OK"},
+            str(route.status): {"description": "OK", **({"content": _FILE} if route.download else {})},
             "default": {
                 "description": "The request was refused; `error` says why.",
                 "content": {"application/json": {"schema": {
@@ -279,17 +366,19 @@ class AgentApi:
         return value
 
     def _blocked_reason(self, card_id: str) -> str | None:
+        runs = {run["run_id"]: run for run in self.store.runs_for_card(card_id)}
         return next(
-            (row["reason"] for row in reversed(self.store.history(card_id)) if row["to_state"] == "blocked"),
+            (_blocked_reason(row, runs) for row in reversed(self.store.history(card_id))
+             if row["to_state"] == "blocked"),
             None,
         )
 
     @staticmethod
     def _summary(card: dict[str, Any]) -> dict[str, Any]:
-        return {key: card.get(key) for key in (
+        return {**{key: card.get(key) for key in (
             "id", "title", "state", "project", "role_id", "labels", "retry_count",
             "waiting_capacity", "capacity_reset_at", "dispatch_hold",
-        )}
+        )}, "title": _public_text(card.get("title"))}
 
     # ---------- handlers ----------
 
@@ -306,7 +395,8 @@ class AgentApi:
             "projects": [project["id"] for project in self.actions.projects()],
             "roles": [
                 {"id": role["id"], "title": role.get("title"), "capabilities": role.get("capabilities", [])}
-                for role in api.roles(self.root) if role.get("status") == "active"
+                for role in api.roles(self.root)
+                if role.get("status") == "active" and role["id"] != "orchestrator"  # Takes messages, not cards.
             ],
             "capacity": api.capacity_summary(self.store.path.parent, root=self.root),
         }
@@ -336,30 +426,28 @@ class AgentApi:
         card = self._until(call, read, lambda value: value["state"] in ("done", "blocked", "cancelled"))
         history = api.card_history(self.store, card_id)
         runs = history["runs"]
+        by_id = {run["run_id"]: run for run in runs}
+        reasons = {row["reason"]: _reason(row, by_id) for row in history["transitions"]}
+        delivered = next((run for run in reversed(runs) if run["submission"]), None)
         return {
             **self._summary(card),
-            **{
-                key: card.get(key)
-                for key in (
-                    "description", "acceptance", "scope", "context", "depends_on", "rejections", "attachments",
-                )
-            },
+            **{key: card.get(key) for key in ("scope", "depends_on", "attachments")},
+            **{key: _masked(card.get(key)) for key in ("description", "acceptance", "context")},
+            "rejections": [reasons.get(item) or _public_text(item) for item in card.get("rejections", [])],
             "waiting_for": history["card"]["waiting_for"],
             "blocked_reason": self._blocked_reason(card_id) if card["state"] == "blocked" else None,
             "merged_sha": history["card"]["merged_sha"],
-            "result": next((run["submission"] for run in reversed(runs) if run["submission"]), None),
+            "result": {**_masked(delivered["submission"]), "run_id": delivered["run_id"]} if delivered else None,
             "history": [
-                {key: row[key] for key in ("occurred_at", "from_state", "to_state", "reason")}
+                {**{key: row[key] for key in ("occurred_at", "from_state", "to_state")},
+                 "reason": _reason(row, by_id)}
                 for row in history["transitions"]
             ],
             "runs": [
-                {
-                    **{key: run[key] for key in (
-                        "run_id", "phase", "role_id", "provider", "model", "claimed_at", "recorded_at",
-                        "exit_code", "error_kind", "cached_input_tokens", "uncached_input_tokens", "output_tokens",
-                    )},
-                    "log_directory": run["artifact_path"],
-                }
+                {key: run[key] for key in (
+                    "run_id", "phase", "role_id", "provider", "model", "claimed_at", "recorded_at",
+                    "exit_code", "error_kind", "cached_input_tokens", "uncached_input_tokens", "output_tokens",
+                )}
                 for run in runs
             ],
         }
@@ -371,11 +459,29 @@ class AgentApi:
         return self.actions.handle(f"/cards/{call.path['id']}/unblock", call.body, who=call.who)
 
     def _messages(self, call: Call) -> object:
-        history = self.chat.history(self._number(call, "after", 0, 0, 2**63 - 1))
-        return {"busy": history["busy"], "messages": history["messages"]}
+        history = self.chat.history(
+            self._number(call, "after", 0, 0, 2**63 - 1), self._number(call, "limit", 50, 1, MAX_TURNS),
+        )
+        return {
+            "busy": history["busy"], "earlier": history["earlier"],
+            "messages": [
+                {**row, "text": _public_text(row["text"]), "cards": self._chat_cards(row["cards"]),
+                 **({"error": _public_text(row["error"])} if row.get("error") else {})}
+                for row in history["messages"]
+            ],
+        }
+
+    @staticmethod
+    def _chat_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**card, "title": _public_text(card["title"])} for card in cards]
 
     def _send_message(self, call: Call) -> object:
-        return self.actions.handle("/chat", call.body, who=call.who)
+        body = dict(call.body)
+        if "attachments" in body:
+            if "attachment_ids" in body:
+                raise ActionError(400, "attachments 與 attachment_ids 是同一個欄位，請只填 attachments。")
+            body["attachment_ids"] = body.pop("attachments")
+        return self.actions.handle("/chat", body, who=call.who)
 
     def _message(self, call: Call) -> dict[str, Any]:
         value = call.path["turn"]
@@ -389,12 +495,29 @@ class AgentApi:
 
         row = self._until(call, read, lambda current: current["status"] != "running")
         return {
-            "turn": turn, "status": row["status"], "reply": row["reply"],
-            "cards": self.store.chat_cards(row["run_id"]),
+            "turn": turn, "status": row["status"], "reply": _public_text(row["reply"]),
+            "error": _public_text(row["error"]),
+            "cards": self._chat_cards(self.store.chat_cards(row["run_id"])),
         }
 
     def _stop_message(self, call: Call) -> object:
         return self.actions.handle("/chat/stop", {}, who=call.who)
+
+    def _attachments(self, call: Call) -> dict[str, Any]:
+        return attachment_list(self.store)
+
+    def _attachment(self, call: Call) -> Download:
+        found = attachments.attachment_file(self.store, call.path["id"])
+        if found is None:
+            raise ActionError(404, "找不到這個附件。")
+        meta, target = found
+        return Download(target, meta["name"], meta["mime"], call.query.get("inline") == "1")
+
+    def _artifact(self, call: Call) -> Download:
+        target = requests.artifact_file(self.store, call.path["run_id"], call.path["path"])
+        if target is None:
+            raise ActionError(404, "找不到這個產出檔案。")
+        return Download(target, target.name, inline=call.query.get("inline") == "1")
 
     def _projects(self, call: Call) -> dict[str, Any]:
         return {"projects": self.actions.projects()}

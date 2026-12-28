@@ -11,6 +11,7 @@ from jsonschema import ValidationError
 
 from agent_org.validation import card_error, validate_card
 
+NOT_AN_EXECUTOR = "請選擇執行職位。執行長只安排工作，不執行任務。"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIME = re.compile(r"[0-9]{2}:[0-9]{2}")
 
@@ -115,7 +116,7 @@ def schedule_template(body: dict[str, Any]) -> dict[str, Any]:
     except ValidationError as error:
         raise ValueError(card_error(error)) from error
     if card["role_id"] == "orchestrator":
-        raise ValueError("請選擇執行職位。執行長負責安排排程。")
+        raise ValueError(NOT_AN_EXECUTOR)
     if not card["title"].strip() or not card["description"].strip() or not any(
         item.strip() for item in card["acceptance"]
     ):

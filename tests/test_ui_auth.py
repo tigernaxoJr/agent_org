@@ -5,9 +5,11 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
-from threading import Thread
+from pathlib import Path
+from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ import yaml
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board
 from agent_org.ui import server
-from agent_org.ui.auth import WebConfig, load_dotenv
+from agent_org.ui.auth import EXAMPLE_PASSWORD, AuthManager, WebConfig, load_dotenv
 
 
 @contextmanager
@@ -67,6 +69,115 @@ def test_public_origin_requires_admin_password(monkeypatch):
     assert config.cookie_path == "/ai/"
     assert config.admin_user == "admin"
     assert config.auth_enabled is True
+
+
+def test_published_example_password_cannot_protect_a_public_site(monkeypatch):
+    for name in (".env.example", "k8s/secret.example.yaml"):
+        assert EXAMPLE_PASSWORD in Path(name).read_text(encoding="utf-8"), name
+    monkeypatch.setenv("ORG_PUBLIC_ORIGIN", "https://example.com")
+    monkeypatch.setenv("ORG_ADMIN_PASSWORD", EXAMPLE_PASSWORD)
+    with pytest.raises(ValueError, match="example"):
+        WebConfig.from_env()
+
+
+def test_failed_sign_ins_count_where_a_visitor_cannot_reset_them(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("agent_org.ui.auth.monotonic", lambda: clock[0])
+    config = WebConfig("https://example.com", admin_password="right")
+    auth = AuthManager(config, lambda name, password: password == f"{name}-right")
+
+    # The proxy adds the last entry, or a header line of its own. The rest is what the visitor wrote.
+    assert config.client_address("10.0.0.1", ["1.1.1.1, 2.2.2.2"]) == "2.2.2.2"
+    assert config.client_address("10.0.0.1", ["1.1.1.1", "2.2.2.2"]) == "2.2.2.2"
+    assert WebConfig().client_address("127.0.0.1", ["1.1.1.1"]) == "127.0.0.1"
+
+    assert [auth.login("admin", "no", "c1")[1] for _ in range(5)] == [False] * 4 + [True]
+    assert auth.login("admin", "right", "c1") == (None, True)
+    # Neither locks out who shares the address, nor does their success clear the count.
+    assert auth.login("bo", "bo-right", "c1")[0]
+    assert auth.login("admin", "right", "c1") == (None, True)
+
+    # Many addresses at one account, then one address at many accounts.
+    assert not any(auth.login("cy", "cy-right", f"x{n}")[1] for n in range(30))
+    for n in range(20):
+        auth.login("cy", "no", f"y{n}")
+        auth.login(f"user{n}", "no", "z")
+    assert auth.login("cy", "cy-right", "elsewhere") == (None, True)
+    assert auth.login("bo", "bo-right", "z") == (None, True)
+
+    # A browser that signed in to this account before does not suffer from any of them.
+    known, other = (auth.device_header(name, secure=False).split(";")[0] for name in ("cy", "bo"))
+    assert auth.login("cy", "cy-right", "z", other) == (None, True)
+    assert auth.login("cy", "cy-right", "z", f"theme=dark; {known}")[0]
+    assert [auth.login("cy", "no", "z", known)[1] for _ in range(5)] == [False] * 4 + [True]
+
+    clock[0] += 61
+    assert auth.login("cy", "cy-right", "z")[0] and auth.login("admin", "right", "c1")[0]
+
+
+def test_password_check_blocks_nobody_and_parallel_guesses_count(monkeypatch):
+    started, release, checked = Event(), Event(), []
+
+    def verify(name, password):
+        checked.append(name)
+        started.set()
+        return not release.wait(10)
+
+    auth = AuthManager(WebConfig(admin_password="right"), verify)
+    cookie = f"org_session={auth.login('admin', 'right', 'c')[0]}"
+    with ThreadPoolExecutor(12) as pool:
+        guesses = [pool.submit(auth.login, "bo", str(n), "c") for n in range(10)]
+        try:
+            assert started.wait(5)
+            assert pool.submit(auth.principal, cookie).result(5) == "admin"
+        finally:
+            release.set()
+        assert [guess.result(5)[0] for guess in guesses] == [None] * 10
+    assert len(checked) == 5
+
+
+def test_one_person_cannot_sign_out_another():
+    auth = AuthManager(WebConfig(admin_password="right"), lambda *_: True)
+    admin = f"org_session={auth.login('admin', 'right', 'c')[0]}"
+    mine = [f"org_session={auth.login('bo', 'x', 'c')[0]}" for _ in range(70)]
+    assert auth.principal(admin) == "admin"
+    assert (auth.principal(mine[0]), auth.principal(mine[-1])) == (None, "bo")
+    # Neither can another program on this host whose cookie is not well formed.
+    for other in ("a[b]=1", 'x="open', "=", "{}=\x80"):
+        assert auth.principal(f"{other}; {admin}; {other}") == "admin", other
+
+
+def test_published_port_and_prefix_do_not_let_other_names_in(org):
+    store, root = org
+    web = WebConfig("https://example.com", "/ai", admin_password="right")
+    sent = {"Content-Type": "application/json"}
+    with running(store, root, web) as conn:
+        for host, origin, code in (
+            ("127.0.0.1:9999", "http://127.0.0.1:9999", 401),
+            ("example.com", "https://example.com", 401),
+            ("127.0.0.1:9999", "http://127.0.0.1:1", 403),
+            ("evil.example:9999", "http://evil.example:9999", 403),
+            ("127.0.0.1.evil.example", "http://127.0.0.1.evil.example", 403),
+        ):
+            for prefix in ("", "/ai"):  # Some proxies strip it, others do not.
+                status, _, _ = request(
+                    conn, "POST", f"{prefix}/api/auth/login",
+                    body=b'{"username": "admin", "password": "wrong"}',
+                    headers={**sent, "Host": host, "Origin": origin},
+                )
+                assert status == code, (host, prefix)
+        public = {"Host": "example.com"}
+        assert request(conn, "GET", "/ai", headers=public)[1]["Location"] == "/ai/"
+        for path, code in (
+            ("/ai/", 200), ("/ai/css/base.css", 200), ("/ai/app.js", 401), ("/ai/api/board", 401),
+            ("/ai//evil.example/api/board", 401),
+        ):
+            assert request(conn, "GET", path, headers=public)[0] == code, path
+        # Half a character is valid JSON, but no text.
+        assert request(
+            conn, "POST", "/api/auth/login", body=b'{"username": "\\ud800", "password": "x"}',
+            headers={**sent, **public, "Origin": "https://example.com"},
+        )[0] == 400
 
 
 def test_load_dotenv_sets_only_unset_variables(tmp_path, monkeypatch):
@@ -144,7 +255,7 @@ def test_auth_gate_login_logout_public_origin_and_healthz(org):
             code, _, _ = request(
                 conn, "POST", "/api/auth/login",
                 body=json.dumps({"username": "admin", "password": "wrong"}).encode(),
-                headers={**login_headers, "X-Forwarded-For": "203.0.113.10"},
+                headers={**login_headers, "X-Forwarded-For": f"198.51.100.{attempt}, 203.0.113.10"},
             )
             assert code == (429 if attempt == 4 else 401)
 
@@ -225,6 +336,7 @@ def test_project_registration_clones_git_url_and_redacts_creds(tmp_path, monkeyp
     with pytest.raises(ValueError) as exc:
         projects_mod._clone_repo("https://user:topsecret@127.0.0.1:1/nope.git", tmp_path / "bad-clone")
     assert "topsecret" not in str(exc.value)
+    assert "bad-clone" not in str(exc.value)  # Git's progress line would hide the reason behind a local path.
 
 
 def test_web_login_relays_url_code_input_and_updates_auth(tmp_path, monkeypatch):

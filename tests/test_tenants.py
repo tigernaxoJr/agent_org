@@ -2,16 +2,23 @@
 
 import asyncio
 import re
+import socket
 from pathlib import Path
+from threading import Thread
+from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 import pytest
+from test_attachments import _finish
 
-from agent_org import cortex
-from agent_org.accounts import Accounts
+from agent_org import attachments, cortex
+from agent_org.accounts import ENTERPRISE, Accounts
+from agent_org.board import Board
 from agent_org.mcp_stdio import ToolServer
 from agent_org.tenants import app
-from agent_org.ui.auth import WebConfig
+from agent_org.ui import server
+from agent_org.ui.auth import EXAMPLE_PASSWORD, WebConfig
 from agent_org.workers import Workers
 
 ORIGIN = "http://127.0.0.1:8766"
@@ -124,6 +131,239 @@ async def check_gateway(tmp_path):
     await admin.aclose()
 
 
+def visitor(application, client=None, **headers):
+    """A browser that opens a plain link, or a program: no header of the page itself."""
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application),
+        base_url=ORIGIN,
+        headers=headers,
+        cookies=client.cookies if client else None,
+    )
+
+
+def test_files_pass_the_gateway(tmp_path, card, monkeypatch):
+    asyncio.run(check_files(tmp_path, card, monkeypatch))
+
+
+async def check_files(tmp_path, card, monkeypatch):
+    stores, servers = {}, {}
+
+    class Pool(Workers):
+        def publish(self, user):
+            pass
+
+        async def start(self, user):
+            pass
+
+        def client(self, uid):
+            if uid not in servers:
+                listener = socket.create_server(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+                monkeypatch.setenv("ORG_LISTENER_FD", str(listener.detach()))
+                stores[uid] = Board(tmp_path / str(uid) / "board.db")
+                http = server(stores[uid], tmp_path, 8766)
+                Thread(target=http.serve_forever, daemon=True).start()
+                servers[uid] = http, port
+            return httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{servers[uid][1]}",
+                headers={"Host": "127.0.0.1:8766"},
+                trust_env=False,
+            )
+
+    accounts = Accounts(tmp_path / "accounts.db", "admin")
+    application = app(
+        Pool(tmp_path, accounts, ""), WebConfig(admin_password=PASSWORD)
+    )
+    try:
+        admin = await login(application, "admin")
+        url = "/api/workspace"
+        await admin.post(
+            url, json={"action": "default", "key": "agent_api", "mode": "default"}
+        )
+        for name in ("a", "b"):
+            data = {"action": "create", "name": name, "password": PASSWORD}
+            assert (await admin.post(url, json=data)).is_success
+        a, b = await login(application, "a"), await login(application, "b")
+
+        name = quote("報表 100%.csv")
+        sent = await a.post(
+            "/api/attachments", content=b"a,b\n1,2\n", headers={"X-Filename": name}
+        )
+        assert (sent.status_code, sent.json()["name"]) == (201, "報表 100%.csv")
+        file = "/api/attachments/" + sent.json()["id"]
+        link = visitor(application, a)
+        got = await link.get(file + "?inline=1")
+        assert (got.status_code, got.content) == (200, b"a,b\n1,2\n")
+        assert got.headers["content-type"] == "text/csv; charset=utf-8"
+        assert got.headers["content-disposition"].startswith("inline;")
+        assert name in got.headers["content-disposition"]
+        assert got.headers["content-length"] == "8"
+        assert got.headers["x-content-type-options"] == "nosniff"
+
+        store = stores[accounts.lookup("a")["uid"]]
+        run = _finish(store, card, "out/第 1 季.html")
+        kept = store.path.parent / "runs" / run / "artifacts" / "out"
+        kept.mkdir(parents=True)
+        (kept / "第 1 季.html").write_text("<h1>hi</h1>", encoding="utf-8")
+        for path in (quote("out/第 1 季.html"), quote("out/第 1 季.html", safe="")):
+            got = await link.get(f"/api/runs/{run}/artifacts/{path}?inline=1")
+            assert (got.status_code, got.text) == (200, "<h1>hi</h1>"), path
+            assert got.headers["content-disposition"].startswith("attachment;")
+        promote = {"run_id": run, "path": "out/第 1 季.html"}
+        kept_too = await a.post("/api/attachments/from-artifact", json=promote)
+        assert (kept_too.status_code, kept_too.json()["name"]) == (201, "第 1 季.html")
+
+        # Only opening a file does without the page's headers, and only from this site.
+        for path in ("/api/board", "/api/attachments", f"/api/runs/{run}%2Fartifacts%2Fx"):
+            assert (await link.get(path)).status_code == 401, path
+        assert (await visitor(application).get(file)).status_code == 401
+        assert (await b.get(file)).status_code == 404
+        view = {"X-Org-View": b.headers["x-org-view"]}
+        assert (await link.get(file, headers=view)).status_code == 401
+        site = {"Sec-Fetch-Site": "cross-site"}
+        assert (await link.get(file, headers=site)).status_code == 403
+        for headers in (
+            {"X-Org-Token": "wrong"},
+            {"Origin": "http://elsewhere"},
+            {"Sec-Fetch-Site": "same-site"},
+        ):
+            sent = await a.post("/api/attachments", content=b"x", headers=headers)
+            assert sent.status_code == 403, headers
+        too_big = {"Content-Length": str(attachments.MAX_FILE_BYTES + 1)}
+        sent = await a.post("/api/attachments", content=b"x", headers=too_big)
+        assert sent.status_code == 413
+        assert len(attachments.list_attachments(store)) == 2
+
+        # The second path is the only one that agents had before /api/v1 covered files.
+        token = (await a.post("/api/tokens", json={"name": "bot"})).json()["token"]
+        agent = visitor(application, Authorization=f"Bearer {token}")
+        stranger = visitor(application, a, Authorization="Bearer wrong")
+        for path in ("/api/v1/attachments", "/api/attachments"):
+            sent = await agent.post(path, content=b"x", headers={"X-Filename": "n.txt"})
+            assert sent.status_code == 201, path
+            assert (await agent.get(f"{path}/{sent.json()['id']}")).content == b"x"
+            assert (await stranger.post(path, content=b"x")).status_code == 401
+            assert (await stranger.get(f"{path}/{sent.json()['id']}")).status_code == 401
+        assert attachments.list_attachments(stores[ENTERPRISE]) == []
+
+        events = {"turn": "999", "view": a.headers["x-org-view"]}
+        assert (await a.get("/api/chat/stream", params=events)).status_code == 404
+    finally:
+        for http, _ in servers.values():
+            http.shutdown()
+            http.server_close()
+
+
+def test_worker_cannot_show_a_page_from_the_gateway(tmp_path):
+    """An account's own programs run as the same user as its worker, so they can change its answers."""
+
+    class Pool(Workers):
+        async def start(self, user):
+            pass
+
+        def client(self, uid):
+            page = {"Content-Type": "text/html", "Content-Disposition": "inline; filename=x"}
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _: httpx.Response(200, headers=page)),
+                base_url=ORIGIN,
+            )
+
+    async def check():
+        accounts = Accounts(tmp_path / "accounts.db", "admin")
+        application = app(
+            Pool(tmp_path, accounts, ""), WebConfig(admin_password=PASSWORD)
+        )
+        admin = await login(application, "admin")
+        got = await admin.get("/api/attachments/a_0123456789abcdef?inline=1")
+        assert got.headers["content-disposition"] == "attachment; filename=x"
+        assert (await admin.get("/api/board")).headers["content-type"] == "application/json"
+
+    asyncio.run(check())
+
+
+def test_one_broken_home_leaves_the_others_working(tmp_path):
+    started = []
+
+    class Pool(Workers):
+        def publish(self, user):
+            pass
+
+        async def _spawn(self, user):
+            if user["name"] == "a":
+                (tmp_path / str(user["uid"])).mkdir(mode=0o755, exist_ok=True)
+                await super()._spawn(user)
+            started.append(user["name"])
+
+    async def check():
+        accounts = Accounts(tmp_path / "accounts.db", "admin")
+        pool = Pool(tmp_path, accounts, "")
+        for name in ("a", "b"):
+            accounts.manage({"action": "create", "name": name, "password": PASSWORD})
+            pool._mark(accounts.lookup(name)["uid"], True)
+        application = app(pool, WebConfig(admin_password=PASSWORD))
+        async with application.router.lifespan_context(application):
+            assert started == ["admin", "b"]
+            admin, a = await login(application, "admin"), await login(application, "a")
+            rows = (await admin.get("/api/workspace")).json()["accounts"]
+            problems = {row["name"]: row["problem"] for row in rows}
+            assert "工作區無法啟動" in problems["a"] and problems["b"] is None
+            refused = await a.get("/api/board")
+            assert (refused.status_code, refused.json()["error"]) == (503, problems["a"])
+        # An error after the process had started must not mark a working account for good.
+        user = accounts.lookup("a")
+        pool.running[user["uid"]] = SimpleNamespace(returncode=None)
+        await pool.start(user)
+        assert not pool.problems
+
+    asyncio.run(check())
+
+
+def test_gateway_behind_a_published_port_or_a_prefix(tmp_path):
+    accounts = Accounts(tmp_path / "accounts.db", "admin")
+    with pytest.raises(ValueError, match="範例"):
+        app(Workers(tmp_path, accounts, ""), WebConfig(admin_password=EXAMPLE_PASSWORD))
+    config = WebConfig("https://example.com", "/ai", admin_password=PASSWORD)
+    application = app(Workers(tmp_path, accounts, ""), config)
+
+    async def check():
+        client = visitor(application)
+        data = {"username": "admin", "password": "wrong"}
+        for host, origin, code in (
+            ("127.0.0.1:9999", "http://127.0.0.1:9999", 401),
+            ("example.com", "https://example.com", 401),
+            ("127.0.0.1:9999", "http://127.0.0.1:1", 403),
+            ("evil.example:9999", "http://evil.example:9999", 403),
+            ("127.0.0.1.evil.example", "http://127.0.0.1.evil.example", 403),
+        ):
+            headers = {"Host": host, "Origin": origin}
+            for prefix in ("", "/ai"):  # Some proxies strip it, others do not.
+                sent = await client.post(
+                    prefix + "/api/auth/login", json=data, headers=headers
+                )
+                assert sent.status_code == code, (host, prefix)
+        codes = []
+        for made_up, address in [(n, 10) for n in range(6)] + [(0, 11)]:
+            headers = {
+                "Host": "example.com",
+                "Origin": "https://example.com",
+                "X-Forwarded-For": f"198.51.100.{made_up}, 203.0.113.{address}",
+            }
+            sent = await client.post("/api/auth/login", json=data, headers=headers)
+            codes.append(sent.status_code)
+        assert codes == [401] * 4 + [429] * 2 + [401]
+        assert (await client.get("/ai")).headers["location"] == "/ai/"
+        for path, code in (
+            ("/ai/", 200),
+            ("/ai/css/base.css", 200),
+            ("/ai/api/board", 401),
+            ("/ai/api/%76%31/status", 400),
+            ("/ai/api/v1%2Fboard", 400),
+        ):
+            assert (await client.get(path)).status_code == code, path
+
+    asyncio.run(check())
+
+
 def test_policy_checked_on_every_call(board, tmp_path, monkeypatch):
     url = "https://example.org/mcp"
     policy = {"enabled": True, "url": url, "revision": 1}
@@ -165,7 +405,6 @@ def test_login_reminder_does_not_keep_worker_alive(tmp_path, card):
 
 def test_oidc_approval(tmp_path, monkeypatch):
     import time
-    from types import SimpleNamespace
     from urllib.parse import parse_qs, urlsplit
 
     import jwt

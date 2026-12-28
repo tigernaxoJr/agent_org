@@ -41,7 +41,7 @@ from agent_org.api.projects import (
     update_project,
 )
 from agent_org.api.requests import REQUEST_ID
-from agent_org.api.schedules import prepare_schedule
+from agent_org.api.schedules import check_target, prepare_schedule
 from agent_org.api.tokens import issue_token
 from agent_org.board import Board, InvalidTransition
 from agent_org.config import load_config, load_effective_projects, read_yaml
@@ -222,7 +222,9 @@ def _routing_update(role: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
         raise ActionError(400, "allow_unscoped_writes 必須是布林值。")
     routing = {**role["routing"], **{key: value for key, value in body.items() if key != "models"}}
     existing_models = dict(routing.get("models", {}))
-    allowed_set = set(routing["allowed_cli"]) if isinstance(routing.get("allowed_cli"), list) else set()
+    allowed = routing.get("allowed_cli")
+    # The schema below refuses anything else that the list holds.
+    allowed_set = {cli for cli in allowed if isinstance(cli, str)} if isinstance(allowed, list) else set()
     if "models" in body:
         patch = body["models"]
         if not isinstance(patch, dict):
@@ -289,16 +291,24 @@ class Actions:
         self.registry = registry
         self.web_login = web_login or WebLoginManager()
         self.lock = threading.Lock()
-        self.who = WHO  # Set for each write while holding the lock.
+        self.long_done = threading.Condition(self.lock)
+        self.long_jobs: set[str] = set()
+        self._caller = threading.local()
         self.closing = False
 
     def close(self) -> None:
         """Refuse new writes; returns once a write that already started is done."""
-        with self.lock:
+        with self.long_done:
             self.closing = True
             if self.chat is not None:
                 self.chat.close()
+            self.long_done.wait_for(lambda: not self.long_jobs)
         self.web_login.close()
+
+    @property
+    def who(self) -> str:
+        """Whoever asked for the write that this thread is doing."""
+        return cast(str, getattr(self._caller, "who", WHO))
 
     @property
     def audit_path(self) -> Path:
@@ -513,12 +523,18 @@ class Actions:
 
     def handle(self, path: str, body: dict[str, Any], *, who: str = WHO) -> dict[str, Any]:
         parts = path.strip("/").split("/")
+        self._caller.who = who
+        # Each is one update of the board. A person who wants to stop must not wait for another write.
+        if parts == ["dispatch"]:
+            self._check_open(parts)
+            return self.set_dispatch(body.get("enabled"))
+        if parts == ["chat", "stop"] and self.chat is not None:
+            self._check_open(parts)
+            return self._chat_action(parts, body)
+        if parts in (["projects"], ["cli", "install"]):
+            return self._long_job(parts, body)
         with self.lock:
-            self.who = who
-            if self.runtime and self.runtime.pending:
-                raise ActionError(409, "正在處理 runtime，請等候重新連線。")
-            if self.closing and parts != ["chat", "stop"]:  # Stopping a turn lets it close sooner.
-                raise ActionError(409, "Agent Org 正在關閉，不再接受新的操作。請等它重新啟動後再試。")
+            self._check_open(parts)
             if parts == ["settings", "runtime"]:
                 return self._queue_runtime(body)
             if len(parts) == 3 and parts[0] == "roles" and parts[2] == "approve":
@@ -543,8 +559,6 @@ class Actions:
                 return self.accept_requests(body.get("ids"))
             if parts == ["requests", "cancel"]:
                 return self.cancel_request(body.get("id"))
-            if parts == ["dispatch"]:
-                return self.set_dispatch(body.get("enabled"))
             if parts == ["cards"]:
                 return self.create_card(body)
             if parts == ["tokens"]:
@@ -561,10 +575,6 @@ class Actions:
                 return self.login_input(body.get("id"), body.get("text"))
             if parts == ["login", "cancel"]:
                 return self.login_cancel(body.get("id"))
-            if parts == ["cli", "install"]:
-                return self.install_provider_cli(body.get("provider"))
-            if parts == ["projects"]:
-                return self._add_project(body)
             if len(parts) >= 3 and parts[0] == "projects" and parts[2] == "schedules":
                 return self._schedule_action(parts, body)
             if len(parts) == 3 and parts[0] == "projects" and parts[2] == "delete":
@@ -578,6 +588,28 @@ class Actions:
             if parts[0] == "chat" and self.chat is not None:
                 return self._chat_action(parts, body)
         raise ActionError(404, "沒有這個操作。")
+
+    def _check_open(self, parts: list[str]) -> None:
+        if self.runtime and self.runtime.pending:
+            raise ActionError(409, "正在處理 runtime，請等候重新連線。")
+        if self.closing and parts != ["chat", "stop"]:  # Stopping a turn lets it close sooner.
+            raise ActionError(409, "Agent Org 正在關閉，不再接受新的操作。請等它重新啟動後再試。")
+
+    def _long_job(self, parts: list[str], body: dict[str, Any]) -> dict[str, Any]:
+        """Import a project or install a CLI. Either can take minutes, so only close() waits for it."""
+        installs = parts == ["cli", "install"]
+        job = f"{parts[0]}:{body.get('provider' if installs else 'id')}"
+        with self.lock:
+            self._check_open(parts)
+            if job in self.long_jobs:  # Two clones into one folder would delete each other's files.
+                raise ActionError(409, "同一項操作還在進行，最多要三分鐘。請等它有結果後再試。")
+            self.long_jobs.add(job)
+        try:
+            return self.install_provider_cli(body.get("provider")) if installs else self._add_project(body)
+        finally:
+            with self.long_done:
+                self.long_jobs.remove(job)
+                self.long_done.notify_all()
 
     def _queue_runtime(self, body: dict[str, Any]) -> dict[str, str]:
         if self.runtime is None or not self._config_matches():
@@ -802,10 +834,15 @@ class Actions:
         # Outside the lock, because the orchestrator may propose the next role at once.
         title = next((entry.get("title") for entry in api.roles(self.root) if entry.get("id") == role_id), role_id)
         request = None
+        # Nobody waits for a draft that came with the program, so approving it is not worth a turn.
+        asked = any(
+            (row["action"], row["target"]) == ("propose_role", f"role:{role_id}") for row in self.audit(sys.maxsize)
+        )
         for card in self.store.open_role_requests(role_id):
+            asked = True
             request = requests.of_card(self.store, card)
             self.store.resolve_card(card, by=self.who, note=f"職位「{title}」已核准。")
-        result["continued"] = self._go_on(
+        result["continued"] = asked and self._go_on(
             f"職位「{title}」（{role_id}）已經核准啟用。請接著安排原本在等這個職位的工作；沒有的話，簡短告訴我就好。",
             request if request and request.startswith("c") else None,
         )
@@ -1110,17 +1147,12 @@ class Actions:
         except ValidationError as error:
             detail = card_error(error).replace("scope.paths", "paths")
             raise ActionError(400, f"任務內容不正確：{detail}") from error
-        if card.get("attachments"):
-            try:
+        try:
+            check_target(self.root, self.config_path, card)
+            if card.get("attachments"):
                 attachments.mark_referenced(self.store, card["attachments"])
-            except ValueError as error:
-                raise ActionError(400, str(error)) from error
-        projects = [project["id"] for project in self.projects()]
-        if card["project"] not in projects:
-            raise ActionError(400, f"沒有這個專案。已登記：{'、'.join(projects) or '無，請先登記專案'}。")
-        active = [role["id"] for role in api.roles(self.root) if role.get("status") == "active"]
-        if card["role_id"] not in active:
-            raise ActionError(400, f"沒有這個啟用中的職位。可用：{'、'.join(active) or '無'}。")
+        except ValueError as error:
+            raise ActionError(400, str(error)) from error
         try:
             created = self.store.create_card(card)
         except sqlite3.IntegrityError as error:

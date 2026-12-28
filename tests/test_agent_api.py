@@ -3,19 +3,21 @@ import re
 from contextlib import closing
 from http.client import HTTPConnection
 from threading import Timer
+from urllib.parse import quote
 
 import pytest
 import yaml
 from test_ui_actions import org, running  # noqa: F401 - org is a fixture
 
 from agent_org.api import agent
+from agent_org.board import RunLog
 from agent_org.cli import main
 from agent_org.runner.worktree import git
 
 CARD = {
     "title": "Add a health endpoint", "description": "Return 200 from /health.",
     "acceptance": ["GET /health returns 200"], "project": "billing-service",
-    "role_id": "orchestrator", "paths": ["src/**"],
+    "role_id": "reviewer", "paths": ["src/**"],
 }
 
 
@@ -24,12 +26,15 @@ class Agent:
         self.port, self.token = port, token
 
     def __call__(self, method, path, body=None, **headers):
-        if self.token:
-            headers.setdefault("Authorization", f"Bearer {self.token}")
+        status, _, answer = self.raw(method, path, None if body is None else json.dumps(body), headers)
+        return status, json.loads(answer)
+
+    def raw(self, method, path, body=None, headers=None):
+        sent = {**({"Authorization": f"Bearer {self.token}"} if self.token else {}), **(headers or {})}
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
-            conn.request(method, f"/api/v1{path}", None if body is None else json.dumps(body), headers)
+            conn.request(method, f"/api/v1{path}", body, sent)
             response = conn.getresponse()
-            return response.status, json.loads(response.read())
+            return response.status, response.headers, response.read()
 
 
 @pytest.fixture
@@ -41,6 +46,7 @@ def api(org):  # noqa: F811
         "id": "billing-service", "repo": repo.as_posix(), "default_branch": "main", "test": "", "lint": "",
     }]}), encoding="utf-8")
     with running(org) as client:
+        assert client.post("/roles/reviewer/approve")[0] == 200
         code, made, _ = client.post("/tokens", {"name": "claude-code"})
         assert code == 200
         yield org, client, Agent(client.conn.port, made["token"])
@@ -86,7 +92,7 @@ def test_description_matches_the_routes(api):
     assert status == 200 and document["servers"][0]["url"].endswith(f":{call.port}/api/v1")
     described = {(method.upper(), path) for path, item in document["paths"].items() for method in item}
     assert described == {(route.method, route.path) for route in agent.ROUTES}
-    for method, path in described:
+    for method, path in sorted(described):
         path = re.sub(r"\{\w+\}", "1", path)
         # Every described route exists: it may refuse this empty request, but it is known.
         status, body = call(method, path, {} if method == "POST" else None)
@@ -98,7 +104,7 @@ def test_agent_creates_follows_and_unblocks_a_card(api):
     place, _, call = api
     status, overview = call("GET", "/status")
     assert overview["projects"] == ["billing-service"]
-    assert [role["id"] for role in overview["roles"]] == ["orchestrator"]
+    assert [role["id"] for role in overview["roles"]] == ["reviewer"]  # Not the one who hands out work.
     assert overview["dispatch_enabled"] is True
 
     status, created = call("POST", "/cards", CARD)
@@ -108,7 +114,8 @@ def test_agent_creates_follows_and_unblocks_a_card(api):
     assert call("POST", "/cards", {**CARD, "id": card_id})[0] == 409
     for change, message in (
         ({"project": "nope"}, "billing-service"),
-        ({"role_id": "reviewer"}, "orchestrator"),  # still a draft
+        ({"role_id": "nobody"}, "reviewer"),
+        ({"role_id": "orchestrator"}, "執行長"),
         ({"acceptance": "one"}, "acceptance"),
         ({"id": "../x"}, "ID"),
         ({"retry_count": 0}, "retry_count"),
@@ -178,8 +185,96 @@ def test_message_is_marked_with_its_sender(api, monkeypatch):
     assert (turn["status"], turn["reply"], turn["cards"]) == ("ok", "heard plan it", [])
     messages = client.get("/chat")[1]["messages"]
     assert [(row["role"], row["author"]) for row in messages] == [("user", "claude-code"), ("orchestrator", None)]
+    sent = call("POST", "/messages", {"text": "again"})[1]
+    call("GET", f"/messages/{sent['turn']}?wait=10")
+    recent = call("GET", "/messages?limit=1")[1]
+    assert recent["earlier"] and [row["text"] for row in recent["messages"]] == ["again", "heard again"]
+    assert not call("GET", "/messages")[1]["earlier"]
     assert call("GET", "/messages/999")[0] == call("GET", "/messages/x")[0] == 404
     assert call("POST", "/messages", {"text": ""})[0] == 400
+
+
+def test_agent_sends_and_fetches_files_as_described(api, card, monkeypatch):
+    place, client, call = api
+    paths = Agent(call.port, None)("GET", "/openapi.json")[1]["paths"]
+    upload = paths["/attachments"]["post"]
+    assert [item["name"] for item in upload["parameters"]] == ["X-Filename"]
+    assert "application/octet-stream" in upload["requestBody"]["content"]
+
+    # What `curl --data-binary` calls a body when nobody tells it the type.
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Filename": quote("報表.csv")}
+    status, _, answer = call.raw("POST", "/attachments", b"a,b\n", headers)
+    made = json.loads(answer)
+    assert (status, made["name"], made["mime"]) == (201, "報表.csv", "text/csv")
+    status, sent, answer = call.raw("GET", f"/attachments/{made['id']}")
+    assert (status, answer) == (200, b"a,b\n") and sent["Content-Disposition"].startswith("attachment;")
+    status, body = call("POST", "/attachments", {}, **{"Content-Type": "multipart/form-data; boundary=x"})
+    assert status == 415 and "--data-binary" in body["error"]
+    assert json.loads(Agent(call.port, "wrong").raw("POST", "/attachments", b"x")[2])["error"]
+
+    listed = call("GET", "/attachments")[1]
+    assert [row["id"] for row in listed["attachments"]] == [made["id"]] and not listed["truncated"]
+    monkeypatch.setattr(agent, "MAX_LISTED_FILES", 1)
+    call.raw("POST", "/attachments", b"x")
+    assert call("GET", "/attachments")[1]["truncated"] and client.get("/attachments")[1]["truncated"]
+
+    # Cards and messages name the field alike. The former name of the second one still works.
+    file = [made["id"]]
+    assert call("POST", "/cards", {**CARD, "attachments": file})[0] == 201
+    monkeypatch.setattr(
+        "agent_org.runner.chat.Chat._execute", lambda *args: ("ok", "seen", RunLog(exit_code=0), None),
+    )
+    for name in ("attachments", "attachment_ids"):
+        status, turn = call("POST", "/messages", {"text": "look", name: file})
+        assert status == 202, name
+        call("GET", f"/messages/{turn['turn']}?wait=10")
+        assert call("GET", "/messages")[1]["messages"][-2]["attachments"][0]["id"] == made["id"]
+    assert call("POST", "/messages", {"text": "x", "attachments": file, "attachment_ids": file})[0] == 400
+
+    store = place.store
+    store.create_card({**card, "id": "T-7"})
+    run_id = store.claim("T-7", lease_seconds=60)["run_id"]
+    store.submit_result("T-7", run_id, {"outcome": "done", "summary": "done", "artifacts": ["out/第 1 季.md"]})
+    kept = store.path.parent / "runs" / run_id / "artifacts" / "out"
+    kept.mkdir(parents=True)
+    (kept / "第 1 季.md").write_text("# hi", encoding="utf-8")
+    result = call("GET", "/cards/T-7")[1]["result"]
+    for safe in ("/", ""):
+        path = f"/runs/{result['run_id']}/artifacts/{quote(result['artifacts'][0], safe=safe)}"
+        assert call.raw("GET", path)[2] == b"# hi"
+    assert call("GET", f"/runs/{result['run_id']}/artifacts/..%2F..%2Fboard.db")[0] == 404
+
+
+def test_answers_hide_what_the_page_hides(api, card, monkeypatch):
+    place, _, call = api
+    secret = "寄到 me@example.com，金鑰 sk-abc123，見 /home/me/.codex/auth.json"
+
+    def fail(*args):
+        from agent_org.runner.chat import _TurnFailed
+        raise _TurnFailed(f"no plan: {secret}")
+
+    monkeypatch.setattr("agent_org.runner.chat.Chat._execute", fail)
+    turn = call("POST", "/messages", {"text": secret})[1]["turn"]
+    message = call("GET", f"/messages/{turn}?wait=10")[1]
+    assert message["status"] == "error" and message["error"].startswith("no plan: ")
+
+    store = place.store
+    store.create_card({**card, "id": "T-7", "title": secret, "description": secret, "acceptance": [secret]})
+    run_id = store.claim("T-7", lease_seconds=60)["run_id"]
+    store.submit_result("T-7", run_id, {
+        "outcome": "done", "summary": secret, "checks": [{"cmd": "x", "result": "passed", "evidence": secret}],
+    })
+    store.record_run(run_id, RunLog(exit_code=0))
+    store.complete("T-7", run_id)
+    store.reject("T-7", run_id, reason=secret, lesson={
+        "summary": "x", "applies_to": {"paths": ["a"], "labels": []}, "source_card": "T-7",
+    })
+    store.block("T-7", reason=secret)
+    answers = [message, *(call("GET", path)[1] for path in ("/cards/T-7", "/cards", "/status", "/messages"))]
+    text = json.dumps(answers, ensure_ascii=False)
+    assert answers[1]["result"]["summary"] == "寄到 [redacted]，金鑰 [redacted]，見 [redacted]"
+    for part in ("example.com", "sk-abc", ".codex", "log_directory"):
+        assert part not in text, part
 
 
 def test_token_command(org, capsys):  # noqa: F811

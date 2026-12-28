@@ -72,7 +72,7 @@ function management(user) {
         save("建立帳號", () => ({ action: "create", name: name.value.trim(), password: password.value }), "帳號已建立。",
           { tone: "primary", done: () => { name.value = ""; password.value = ""; } }))),
     ...user.accounts.map((u) => row(u.issuer ? [u.name, u.email, u.issuer, u.subject].filter(Boolean).join(" · ") : u.name,
-      u.active ? "變更模式會解除該能力的連線。停用帳號會中斷全部連線。" : "帳號已停用",
+      u.active ? u.problem || "變更模式會解除該能力的連線。停用帳號會中斷全部連線。" : "帳號已停用",
       policies(u.capabilities, u.name),
       [save(u.is_admin ? "解除 admin" : "設為 admin", () => ({ action: "admin", name: u.name, enabled: !u.is_admin }),
         "管理員權限已更新。"), save(u.active ? "停用帳號" : "恢復帳號", () => ({ action: "active", name: u.name, active: !u.active }),
