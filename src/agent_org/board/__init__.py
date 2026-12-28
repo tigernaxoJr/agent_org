@@ -1307,10 +1307,10 @@ class Board:
                 db.execute("UPDATE api_tokens SET last_used_at = ? WHERE hash = ?", (now, digest))
         return cast(str, row["name"])
 
-    def request_data(self, turn: int | None = None) -> dict[str, Any]:
+    def request_data(self, turns: Sequence[int] = ()) -> dict[str, Any]:
         """What the views of requests need, read at one moment in a fixed number of queries.
 
-        Of the messages without cards only the latest is included, and the given turn.
+        Of the messages without cards only the latest is included, and the given turns.
         """
         with self._connect() as db:
             db.execute("BEGIN")
@@ -1359,7 +1359,8 @@ class Board:
                        WHERE m.role = 'user' AND (r.request_id IS NOT NULL
                          OR m.run_id IN (SELECT run_id FROM chat_cards)
                          OR 'c' || m.turn IN (SELECT request_id FROM request_revisions)
-                         OR m.turn IN (latest.turn, ?)) ORDER BY m.turn""", (turn,)
+                         OR m.turn = latest.turn OR m.turn IN (SELECT value FROM json_each(?)))
+                       ORDER BY m.turn""", (json.dumps([*turns]),)
                 )],
                 "accepted": dict(db.execute(
                     "SELECT request_id, accepted_at FROM request_acceptances"

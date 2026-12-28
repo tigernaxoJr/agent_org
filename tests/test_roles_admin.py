@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from agent_org import api
+from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions
 from agent_org.board import Board, RunLog
 from agent_org.config import read_yaml
@@ -71,7 +72,11 @@ def test_mcp_proposes_draft_and_ui_can_approve(org, spec):
     said = []
     actions = Actions(store, root, chat=SimpleNamespace(send=lambda text, request: said.append((text, request))))
     assert actions.audit()[0]["who"] == "orchestrator"
+    [waiting] = [row for row in requests.listing(store, awaiting=actions.awaiting_roles())["requests"]
+                 if row["id"] == f"c{turn}"]
+    assert (waiting["status"], waiting["awaits_role"], waiting["title"]) == ("running", True, "每月審帳單")
     approved = actions.approve_role("billing-review")
+    assert not actions.awaiting_roles()
     # The orchestrator proposed it for some work, so that work goes on, and not as a new request.
     assert (approved["status"], approved["continued"]) == ("active", True)
     assert "billing-review" in said[0][0] and said[0][1] == f"c{turn}"

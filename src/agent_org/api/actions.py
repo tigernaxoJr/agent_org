@@ -810,6 +810,13 @@ class Actions:
             return False
         return True
 
+    def awaiting_roles(self) -> set[str]:
+        """The requests in which the orchestrator proposed a role that nobody has approved yet."""
+        drafts = {f"role:{row['id']}" for row in api.roles(self.root, self.config_path) if row["status"] == "draft"}
+        proposed = [row["time"] for row in self.audit(sys.maxsize)
+                    if row["action"] == "propose_role" and row["target"] in drafts and row["time"]] if drafts else []
+        return {request for moment in proposed if (request := self.store.request_at(moment))}
+
     def approve_role(self, role_id: str) -> dict[str, Any]:
         if not ROLE_ID.fullmatch(role_id):
             raise ActionError(400, "職位 ID 格式不正確。")

@@ -334,14 +334,16 @@ function mountWork(root, route) {
     const text = first.length > 121 ? work.text.trim() : rest.join("\n").trim();
     swap(head,
       h("div", { class: "work-title-row" }, h("h1", null, requestTitle(work)), statusMark(work.status),
-        work.cards.some(unfinished) || (work.status === "running" && !work.cards.length) ? cancel : null),
+        work.cards.some(unfinished) || (work.status === "running" && !work.cards.length && !work.awaits_role) ? cancel : null),
       text ? h("p", { class: "work-text" }, publicText(text)) : null,
       h("div", { class: "card-facts" }, nowText(work) ? h("span", null, nowText(work)) : null, work.projects?.length ? h("span", null, work.projects.join("、")) : null, h("span", null, "交辦於 ", rel(work.at))),
       stages(work.status, work.cards.length > 0));
     // 沒有任務時說明現在在哪一步；執行長的提問排在任務前面。
-    drawAsk(work.reply ? [work.reply] : work.cards.length ? [] : [{ status: work.status }], (row) => String(row.turn ?? "empty"), (row) => row.turn
+    drawAsk(work.reply ? [work.reply] : work.cards.length ? [] : [{ status: work.status, role: work.awaits_role }], (row) => String(row.turn ?? "empty"), (row) => row.turn
       ? h("div", { class: "need" }, replyPanel(work))
-      : h("p", { class: "work-empty" }, row.status === "running"
+      : h("p", { class: "work-empty" }, row.role
+        ? ["執行長提出了新職位，你核准後就會開始安排任務。", h("a", { class: "link", href: "#/roles" }, "前往核准")]
+        : row.status === "running"
         ? ["執行長正在了解你的需求，任務排好後會列在這裡。", h("a", { class: "link", href: "#/chat" }, "看即時回覆")] : "這則訊息沒有開出任務，內容在對話裡。"));
     const cards = [...work.cards].sort((a, b) => PLACE(a) - PLACE(b));
     solo ??= cards.length <= 2;
