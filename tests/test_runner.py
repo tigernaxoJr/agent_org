@@ -2831,6 +2831,48 @@ def test_ignored_artifact_is_kept_after_the_worktree_is_gone(org_repo, card):
     assert len([path for path in kept.rglob("*") if path.is_file()]) == 1
 
 
+@pytest.mark.parametrize("outcome", ["done", "blocked"])
+@pytest.mark.parametrize(("sizes", "skipped", "reason"), [
+    ([25 * 1024 * 1024 + 1, 1], 0, "單檔 25 MiB"),
+    ([1] * 51, 50, "最多可交付 50 個"),
+    ([25 * 1024 * 1024] * 4 + [1], 4, "合計超過 100 MiB"),
+])
+def test_artifact_submission_limits(org_repo, card, outcome, sizes, skipped, reason):
+    _, target = org_repo
+    _commit(target, {".gitignore": "out/\n"})
+    names = [f"out/{index}.bin" for index in range(len(sizes))]
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        (cwd / "out").mkdir()
+        for name, size in zip(names, sizes, strict=True):
+            with (cwd / name).open("wb") as artifact:
+                artifact.truncate(size)
+        runner.store.submit_result(card["id"], runner.store.get(card["id"])["run_id"], {
+            "outcome": outcome, "summary": "Report", "blocked_reason": "缺少測試帳號",
+            "artifacts": names,
+        })
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    state = "queued" if outcome == "done" else "blocked"
+    reviewed = _run_until(runner, card["id"], state, passes=1)
+
+    assert adapter.attempts == 1
+    if outcome == "done":
+        assert reviewed["retry_count"] == 1
+        assert reason in reviewed["rejections"][0]
+    else:
+        assert reviewed["retry_count"] == 0
+        assert _last_reason(runner, card["id"]) == "缺少測試帳號"
+    run = runner.store.runs_for_card(card["id"])[0]
+    kept = Path(run["artifact_path"]) / "artifacts"
+    assert not (kept / names[skipped]).exists()
+    for name, size in zip(names, sizes, strict=True):
+        if name != names[skipped]:
+            assert (kept / name).stat().st_size == size
+
+
 def test_branch_of_an_earlier_runtime_is_left_alone(org_repo, card):
     _, target = org_repo
     old = f"org/{card['id']}"

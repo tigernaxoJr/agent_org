@@ -351,7 +351,21 @@ def cleanup_expired(
             removed_attachments += 1
 
         old_runs = db.execute(
-            "SELECT run_id FROM runs WHERE recorded_at IS NOT NULL AND recorded_at < ?",
+            """
+            SELECT r.run_id FROM runs r
+            WHERE r.recorded_at < ?
+            AND NOT EXISTS (
+                SELECT 1 FROM cards c
+                WHERE c.id = r.card_id AND c.state != 'cancelled'
+                AND r.run_id = (
+                    SELECT latest.run_id FROM runs latest
+                    WHERE latest.card_id = c.id AND latest.phase = 'execute'
+                        AND latest.submission IS NOT NULL AND latest.submission != '{}'
+                    ORDER BY latest.claimed_at DESC, latest.run_id DESC
+                    LIMIT 1
+                )
+            )
+            """,
             (retention_cutoff,),
         ).fetchall()
         db.execute("COMMIT")

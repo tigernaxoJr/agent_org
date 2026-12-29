@@ -1328,8 +1328,9 @@ class Runner:
         directory: Path,
         *,
         after_rebase: bool = False,
+        artifact_limit_error: str | None = None,
     ) -> tuple[list[str], list[str]]:
-        failures: list[str] = []
+        failures = [artifact_limit_error] if artifact_limit_error else []
         passed: list[str] = []
         head = None
         own: dict[str, tuple[str, str]] = {}
@@ -1361,6 +1362,8 @@ class Runner:
                 worktree.verify_content(own)
                 verify_scope(own, card["scope"]["paths"])
                 passed.append("New commit verified within card scope")
+            if failures:
+                return failures, passed
             restore_artifacts(
                 worktree, run, self.config.runtime_root / "runs" / run["run_id"] / "artifacts"
             )
@@ -1579,8 +1582,9 @@ class Runner:
         directory = self.config.runtime_root / "runs" / run_id
         run = self.store.get_run(run_id) or {}
         submission = run.get("submission") or {}
-        if worktree.path.exists() and submission:
-            keep_artifacts(worktree, run, directory / "artifacts")
+        artifacts_dir = directory / "artifacts"
+        had_worktree = worktree.path.exists()
+        artifact_limit_error = keep_artifacts(worktree, run, artifacts_dir) if submission else None
         if submission.get("outcome") == "blocked":
             self._block(
                 card, worktree, submission.get("blocked_reason") or submission["summary"]
@@ -1593,7 +1597,7 @@ class Runner:
         enabled = self.store.review_enabled()
         criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
         judged = bool(enabled and criteria and not run.get("accepted_by"))
-        if judged and not self._reviewer(card, worktree, role):
+        if not artifact_limit_error and judged and not self._reviewer(card, worktree, role):
             return False  # Known before the checks, which can take long.
         if run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"]:
             try:
@@ -1602,11 +1606,18 @@ class Runner:
                     failure := self._setup(worktree, directory)
                 ):
                     raise ValueError(failure)
+                if submission and not had_worktree:
+                    artifact_limit_error = keep_artifacts(worktree, run, artifacts_dir)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self._block_merge(card, worktree, f"無法重建工作目錄來檢查：{_run_error(error)}")
                 return True
         try:
-            failures, passed = self._automatic_checks(card, worktree, role, run, directory)
+            if artifact_limit_error:
+                failures, passed = self._automatic_checks(
+                    card, worktree, role, run, directory, artifact_limit_error=artifact_limit_error,
+                )
+            else:
+                failures, passed = self._automatic_checks(card, worktree, role, run, directory)
         except CommitBlocked as error:
             self._block(card, worktree, str(error), keep_worktree=True)
             return True

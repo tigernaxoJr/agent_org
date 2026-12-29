@@ -70,6 +70,8 @@ Runner 依任務租約、`state.db` 的專案路徑鎖、session 租約的順序
 - 卡片轉 `blocked` 前，未提交的變更會存成 `WIP` commit 留在卡片分支（略過 Git 的 pre-commit 與 commit-msg hook）。存不進去時保留 worktree。正式提交被 hook 拒絕時保留未提交的內容，等人處理後再正式提交。
 - 刪除時先由程式刪檔案，再用 `git worktree remove` 移除登記。順序不能反過來，因為它會走進 junction，刪掉指向的內容。因權限問題無法刪除時，Runner 會請支援 `sandbox_cleanup` 的 adapter 清除該卡片目錄，仍失敗時留待下輪重試。
 - 提交結果時列出的 `artifacts` 會複製到 `runs/<run_id>/artifacts/`，不隨 worktree 消失。重建 worktree 後，缺少的 artifact 從這裡放回去再檢查。
+- 每張未取消卡片永久保留最新一次有交件的執行成果。被後續交件取代的成果和已取消卡片的成果，在該次執行記錄完成 30 天後可清理。
+- 每次交件最多 50 個成果檔案，單檔最多 25 MiB，合計最多 100 MiB。超限會退回職位。回報 `blocked` 時仍轉為待人處理，並略過超限檔案。
 
 ### 合併
 

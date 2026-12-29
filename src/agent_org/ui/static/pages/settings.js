@@ -244,7 +244,7 @@ function attachmentsManagement() {
       feedback.replaceChildren();
       try {
         const res = await post("/artifacts/cleanup", {});
-        toast(`已清理 ${res.removed_attachments} 個附件與 ${res.removed_artifact_runs} 筆過期產出。`);
+        toast(`已清理 ${res.removed_attachments} 個附件，以及 ${res.removed_artifact_runs} 次舊執行留下的產出。`);
         requestRefresh();
       } catch (error) {
         feedback.replaceChildren(errorBlock(error));
@@ -288,7 +288,7 @@ function attachmentsManagement() {
     h("div", { class: "setting" },
       h("div", { class: "setting-text" },
         h("div", { class: "setting-title" }, "附件與產出儲存"),
-        h("div", { class: "setting-desc" }, "未引用的附件超過 24 小時、一般附件與產出超過 30 天會自動或手動清理；釘選的附件會永久保留。")),
+        h("div", { class: "setting-desc" }, "未引用的附件超過 24 小時、一般附件超過 30 天會清理，釘選的永久保留。每張任務最後一次交回的產出不會自動刪除；重做前的舊版和已取消任務的產出，30 天後清理。")),
       h("div", { class: "setting-control" }, cleanupBtn)),
     list,
     feedback,

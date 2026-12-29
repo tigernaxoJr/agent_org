@@ -21,8 +21,7 @@ from agent_org.board import Board, RunLog
 from agent_org.ui import server
 
 
-def _finish(store: Board, card: dict, artifact_path: str) -> str:
-    store.create_card(card)
+def _submit(store: Board, card: dict, artifact_path: str) -> str:
     run_id = store.claim(card["id"], lease_seconds=60)["run_id"]
     store.submit_result(card["id"], run_id, {
         "outcome": "done",
@@ -31,6 +30,12 @@ def _finish(store: Board, card: dict, artifact_path: str) -> str:
     })
     store.record_run(run_id, RunLog(exit_code=0))
     store.complete(card["id"], run_id)
+    return run_id
+
+
+def _finish(store: Board, card: dict, artifact_path: str) -> str:
+    store.create_card(card)
+    run_id = _submit(store, card, artifact_path)
     store.review(card["id"], run_id)
     return run_id
 
@@ -119,7 +124,7 @@ def test_upload_promote_preview_pin_stage_and_cleanup(tmp_path, card):
             assert resp.status == 200
             assert json.loads(resp.read())["pinned"] is True
 
-        # Age unpinned attachment and run artifact past TTL, then call cleanup.
+        # Age the promoted attachment and the run past TTL, then call cleanup.
         old = time.time() - 40 * 24 * 3600
         with closing(connect(store.path)) as db:
             db.execute("UPDATE attachments SET created_at = ?", (old,))
@@ -136,10 +141,10 @@ def test_upload_promote_preview_pin_stage_and_cleanup(tmp_path, card):
             assert resp.status == 200
             summary = json.loads(resp.read())
         assert summary["removed_attachments"] == 1
-        assert summary["removed_artifact_runs"] == 1
+        assert summary["removed_artifact_runs"] == 0
         assert attachments.get_attachment(store, uploaded["id"]) is not None
         assert attachments.get_attachment(store, promoted["id"]) is None
-        assert not (tmp_path / "runs" / run_id / "artifacts").exists()
+        assert (kept / "page.html").is_file()
     finally:
         http.shutdown()
         http.server_close()
@@ -372,6 +377,63 @@ def test_cleanup_keeps_live_references_and_missing_input_fails(tmp_path, card):
     attachments.attachment_file(store, files[0]["id"])[1].unlink()
     with pytest.raises(FileNotFoundError, match="0.txt"):
         attachments.stage_inputs(store, [files[0]["id"]], tmp_path)
+
+
+def _kept_report(root: Path, run_id: str) -> Path:
+    report = root / "runs" / run_id / "artifacts" / "report.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text(run_id, encoding="utf-8")
+    return report
+
+
+def test_cleanup_keeps_the_latest_submission_for_a_done_card(tmp_path, card):
+    store = Board(tmp_path / "board.db")
+    run_id = _finish(store, card, "report.txt")
+    report = _kept_report(tmp_path, run_id)
+
+    assert store.get(card["id"])["run_id"] is None
+    result = attachments.cleanup_expired(store, now=time.time() + 40 * 86400)
+
+    assert result["removed_artifact_runs"] == 0
+    assert report.read_text(encoding="utf-8") == run_id
+
+
+def test_cleanup_removes_superseded_artifacts_even_with_a_newer_run_without_submission(
+    tmp_path, card,
+):
+    store = Board(tmp_path / "board.db")
+    store.create_card(card)
+    first = _submit(store, card, "report.txt")
+    store.reject(card["id"], first, reason="Try again", lesson=None)
+    latest = _submit(store, card, "report.txt")
+    store.reject(card["id"], latest, reason="Try again", lesson=None)
+    run_id = store.claim(card["id"], lease_seconds=60)["run_id"]
+    store.record_run(run_id, RunLog(exit_code=1))
+    store.complete(card["id"], run_id)
+    first_report = _kept_report(tmp_path, first)
+    latest_report = _kept_report(tmp_path, latest)
+
+    result = attachments.cleanup_expired(store, now=time.time() + 40 * 86400)
+
+    assert result["removed_artifact_runs"] == 1
+    assert not first_report.parent.exists()
+    assert latest_report.is_file()
+
+
+def test_cleanup_expires_the_latest_submission_for_a_cancelled_card(tmp_path, card):
+    store = Board(tmp_path / "board.db")
+    store.create_card(card)
+    run_id = _submit(store, card, "report.txt")
+    store.cancel(card["id"], by="human")
+    report = _kept_report(tmp_path, run_id)
+    now = time.time()
+
+    assert attachments.cleanup_expired(store, now=now)["removed_artifact_runs"] == 0
+    assert report.is_file()
+    result = attachments.cleanup_expired(store, now=now + 40 * 86400)
+
+    assert result["removed_artifact_runs"] == 1
+    assert not report.parent.exists()
 
 
 def test_long_names_fit_the_disk_and_a_failed_upload_still_answers(tmp_path, monkeypatch):
