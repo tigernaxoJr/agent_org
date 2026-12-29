@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from jsonschema import ValidationError
 
+from agent_org.artifacts import QUOTA_HOLD
 from agent_org.board.schedules import ScheduleStore
 from agent_org.config import Limits, RunnerConfig
 from agent_org.validation import (
@@ -594,7 +595,8 @@ class Board:
                     return None
                 if (
                     db.execute(
-                        "SELECT COUNT(*) FROM cards WHERE state IN ('claimed', 'in_review')"
+                        "SELECT COUNT(*) FROM cards WHERE state IN ('claimed', 'in_review') AND dispatch_hold IS NOT ?",
+                        (QUOTA_HOLD,),
                     ).fetchone()[0]
                     >= limits.max_concurrency
                 ):
@@ -1160,9 +1162,28 @@ class Board:
                 "daily_token_budget" if self._day_spent(db, now) >= limits.tokens_per_day
                 else None if reviewer else "no_reviewer"
             )
-            if row["dispatch_hold"] != hold:
-                db.execute("UPDATE cards SET dispatch_hold = ? WHERE id = ?", (hold, card_id))
+            self._set_review_hold(db, row, hold)
             return hold is not None
+
+    @staticmethod
+    def _set_review_hold(db: sqlite3.Connection, row: sqlite3.Row, hold: str | None) -> None:
+        if row["dispatch_hold"] != hold:
+            db.execute("UPDATE cards SET dispatch_hold = ? WHERE id = ?", (hold, row["id"]))
+
+    def save_review_artifacts(
+        self, card_id: str, run_id: str, *, hold: str, submission: dict[str, Any] | None,
+    ) -> None:
+        """Keep the same execution in review until its files can be stored."""
+        with self._write() as db:
+            row = self._require_run(db, card_id, "in_review", run_id, time())
+            if submission is None:
+                self._set_review_hold(db, row, hold)
+                return
+            db.execute("UPDATE runs SET submission = ? WHERE run_id = ?", (
+                json.dumps(submission, ensure_ascii=True), run_id,
+            ))
+            if row["dispatch_hold"] == hold:
+                self._set_review_hold(db, row, None)
 
     @staticmethod
     def _unjudged(db: sqlite3.Connection, card_id: str) -> sqlite3.Row | None:
@@ -1711,6 +1732,26 @@ class Board:
                 for field in _USAGE_JSON_COLUMNS
             },
         }
+
+    def artifact_history(self) -> builtins.list[dict[str, Any]]:
+        """Deliveries in run order, including historical paths removed from disk."""
+        with self._connect() as db:
+            rows = db.execute("""
+                WITH needed AS (
+                    SELECT DISTINCT dependency.value AS id
+                    FROM cards c, json_each(c.body, '$.depends_on') dependency
+                    WHERE c.state IN ('queued', 'claimed', 'in_review', 'blocked')
+                )
+                SELECT r.run_id, r.card_id, r.role_id, r.claimed_at, r.submission,
+                       c.title, c.state, json_extract(c.body, '$.project') AS project,
+                       needed.id IS NOT NULL AS needed
+                FROM runs r JOIN cards c ON c.id = r.card_id
+                LEFT JOIN needed ON needed.id = c.id
+                WHERE r.phase = 'execute' AND json_array_length(r.submission, '$.artifacts') > 0
+                    AND (c.run_id IS NOT r.run_id OR c.dispatch_hold IS NOT ?)
+                ORDER BY r.claimed_at, r.run_id
+            """, (QUOTA_HOLD,))
+            return [dict(row) | {"submission": json.loads(row["submission"])} for row in rows]
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as db:

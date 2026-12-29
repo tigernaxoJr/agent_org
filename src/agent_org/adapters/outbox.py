@@ -7,6 +7,8 @@ from typing import Any, cast
 
 from jsonschema import Draft202012Validator
 
+from agent_org.artifacts import MAX_ARTIFACTS, relative_path
+
 OUTBOX_DIRECTORY = ".org-outbox"
 _KINDS = """Use only the kinds whose tool your role allows:
 - submit_result: {"kind":"result","outcome":"done","summary":"...","artifacts":["relative/path"]}
@@ -86,6 +88,17 @@ _SCHEMAS = {
             "artifacts": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
+            },
+            "artifact_files": {
+                "type": "array", "maxItems": MAX_ARTIFACTS,
+                "items": {
+                    "type": "object", "additionalProperties": False, "required": ["path"],
+                    "oneOf": [{"required": ["text"]}, {"required": ["base64"]}],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "text": {"type": "string"}, "base64": {"type": "string"},
+                    },
+                },
             },
             "checks": {
                 "type": "array",
@@ -195,8 +208,7 @@ def read_outbox(
             message = json.loads(path.read_text(encoding="utf-8-sig"))
             _validate(message)
             for artifact in message.get("artifacts", []):
-                relative = Path(artifact)
-                if relative.anchor or not (root / relative).resolve().is_relative_to(root):
+                if relative_path(artifact) is None:
                     raise ValueError("Artifact paths must stay inside the working directory")
         except (OSError, ValueError, RecursionError) as error:
             if rejected is None:

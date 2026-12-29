@@ -147,7 +147,8 @@ def test_results_are_masked_and_never_claim_more_than_was_reported(store, card):
     assert [row["status"] for row in result["checks"]] == ["passed", "failed", "unknown"]
     assert not any(row["verified"] for row in result["checks"])  # Only what the Runner ran itself.
     assert [(row["index"], row["status"]) for row in result["criteria"]] == [(2, "unknown")]
-    assert result["artifacts"] == ["reports/a.md"]
+    assert result["artifacts"] == []
+    assert result["artifacts_gone"] == ["reports/a.md"]
     assert result["review"] is None and result["files"] is None
 
 
@@ -301,6 +302,9 @@ def test_artifact_download_serves_only_listed_files(tmp_path, store, card):
     assert requests.artifact_file(store, run_id, "reports/missing.txt") is None
     assert requests.artifact_file(store, run_id, "../stdout.log") is None
     assert requests.artifact_file(store, "../bad", "reports/summary.html") is None
+    result = requests.detail(store, root, {})["cards"][0]["result"]
+    assert result["artifacts"] == ["reports/summary.html"]
+    assert result["artifacts_gone"] == ["reports/missing.txt"]
 
     http = server(store, tmp_path, 0)
     thread = Thread(target=http.serve_forever, daemon=True)

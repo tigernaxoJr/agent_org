@@ -31,7 +31,8 @@
 
 - 除了上傳檔案，寫入都用 JSON，不認得或缺少的欄位回 400。錯誤一律是 `{"error": "原因"}`。
 - 上傳檔案時，請求內容就是檔案本身，檔名以百分號編碼放在 `X-Filename`，例如 `curl --data-binary @report.csv -H 'X-Filename: report.csv'`。表單（multipart）回 415。回傳的 `id` 填進開卡或訊息的 `attachments`。
-- 任務交付的檔案列在 `result.artifacts`，用 `/runs/{result.run_id}/artifacts/{路徑}` 下載。
+- 任務的現存交件列在 `result.artifacts`，用 `/runs/{result.run_id}/artifacts/{路徑}` 下載。已清理或刪除的路徑列在 `result.artifacts_gone`。
+- 用 `GET /artifacts` 讀成果庫，傳 `?card=<id>` 可篩選任務。最多回傳 2,000 筆，總用量仍包含整個成果庫。用 `GET /cards/{id}/artifacts.zip` 下載最新一次交件的現存檔案。
 - 卡片只能交給 `/status` 列出的職位。執行長只安排工作，要交辦給執行長請用 `/messages`。
 - 對話只有一條，由使用者與所有外部工具共用。`author` 是送出訊息的權杖名稱，使用者與執行長為 `null`；`reply_to` 是這則回覆所回答的輪次。
 - `/messages` 不做摘要，只遮蔽機密與本機路徑。預設是最近 50 輪；還有更早的內容時，`earlier` 是讀取前一段的路徑（與本 API 的其他路徑一樣，接在 `/api/v1` 後面），沒有則為 `null`。也可以用 `after`、`before`、`limit` 指定範圍。

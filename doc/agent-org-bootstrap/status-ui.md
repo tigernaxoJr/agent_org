@@ -60,6 +60,12 @@ orchestrator 的 `get_capacity()` 是 `providers` 的精簡版（見 [providers.
 | 設定 → 資料 | 建立或切換 runtime、確認永久刪除 |
 | 設定 → 操作紀錄 | 標示是人、orchestrator 或哪個外部 agent，以及操作的任務、工作或附件的名稱 |
 
+### 成果
+
+依專案、職位或檔名篩選，可按新舊或檔案大小排序。顯示成果庫的用量與上限，支援下載單檔、將一張任務的最新交件打包成 ZIP，以及批次刪除。預設隱藏舊版與已取消任務的成果。工作詳情會標出已清理或刪除的檔案。
+
+成果庫容量不足時，任務維持 `in_review`，`dispatch_hold` 為 `artifact_quota`。工作列表把該工作列為 `needs_you`，工作頁與提醒可顯示任務的 `blocked_reason`。釋出空間或提高上限後，Runner 自動接續原本的交件。
+
 ## 階段
 
 | 階段 | 內容 |

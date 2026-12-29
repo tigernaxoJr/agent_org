@@ -22,6 +22,7 @@ import agent_org.board as board_module
 import agent_org.state as state_module
 from agent_org.adapters.base import Quota
 from agent_org.adapters.registry import AdapterRegistry
+from agent_org.artifacts import ARTIFACTS_DIRECTORY, run_directory
 from agent_org.board import Board, RunLog
 from agent_org.config import load_config, read_yaml
 from agent_org.runner.chat import Chat
@@ -102,6 +103,16 @@ REASONS = [
     "驗收標準「併發測試無不一致」未附測試，請補上可重現的併發測試。",
     "變更超出卡片範圍：修改了 src/auth/，這張卡只允許 src/billing/**。",
 ]
+DELIVERIES = {
+    ("API-102", "reject"): {"退款驗證.md": "# 第一版\n僅驗證全額退款。\n"},
+    ("API-102", "done"): {
+        "退款驗證.md": "# 退款驗證\n部分退款與全額退款皆通過。\n",
+        "data/案例.csv": "case,amount,result\npartial,25,pass\nfull,100,pass\n",
+    },
+    ("REV-301", "done"): {"逾時檢查.md": "# 外部呼叫的逾時處理\n付款與退款都有重試上限。\n"},
+    ("WEB-206", "done"): {"忘記密碼流程.md": "# 忘記密碼\n寄出連結，有效時間 20 分鐘。\n"},
+    ("API-106", "review"): {"比例計費.csv": "plan,days,charge\nannual,140,380\nmonthly,18,35\n"},
+}
 
 
 def card(card_id: str, role: str, project: str, tier: str, kind: str = "task") -> dict:
@@ -165,7 +176,15 @@ def run(
     if finish is None:
         return run_id
     clock.advance(minutes * MINUTE)
-    store.submit_result(card_id, run_id, {"summary": "demo"})
+    files = []
+    directory = run_directory(store.path.parent, run_id)
+    for name, text in DELIVERIES.get((card_id, finish), {}).items():
+        relative = f"{ARTIFACTS_DIRECTORY}/{name}"
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        files.append(relative)
+    store.submit_result(card_id, run_id, {"summary": "demo", "artifacts": files})
     store.record_run(
         run_id,
         RunLog(
@@ -176,6 +195,7 @@ def run(
             cli_version={"codex": "0.144.0", "claude": "2.1.353", "agy": "1.9.2"}[provider],
             role_version="2",
             exit_code=1 if error else 0,
+            artifact_path=str(directory.parent) if files else None,
             error_kind=error,
             resumed=rng.random() < 0.5,
             **usage(tier),

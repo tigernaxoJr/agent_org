@@ -8,6 +8,8 @@ from typing import Any
 
 import yaml
 
+from agent_org.artifacts import ARTIFACTS_DIRECTORY, MAX_ARTIFACTS, MAX_RUN_BYTES, MIB
+from agent_org.attachments import MAX_FILE_BYTES
 from agent_org.board import Card
 from agent_org.settings import role_folders
 
@@ -109,8 +111,16 @@ _REPORTING = """
 
 This card delivers a report. Nothing that you change in the project is kept, so do not try to
 edit it. Use submit_result with the outcome "done" and put the complete answer in the summary,
-because your reply alone is not recorded. If you made files that a person needs, list them as
-artifacts. Submit "blocked" only if the work itself cannot be finished without a person.
+because your reply alone is not recorded. Submit "blocked" only if the work itself cannot be
+finished without a person.
+"""
+
+_DELIVERY = f"""
+Put finished files for people to read or download in `{ARTIFACTS_DIRECTORY}/`. The Runner
+picks them up automatically. Edit the project's own code and documents in their usual
+locations. In `artifacts`, list only other finished deliverables. Leave out build output,
+dependencies and caches. A delivery can contain up to {MAX_ARTIFACTS} files,
+{MAX_FILE_BYTES // MIB} MiB each and {MAX_RUN_BYTES // MIB} MiB in total.
 """
 
 
@@ -122,11 +132,19 @@ def task_prompt(
     human_note: str | None = None,
     report_only: bool = False,
     board: str = "",
+    reply_artifacts: bool = False,
     commands: dict[str, str | list[str] | None] | None = None,
 ) -> str:
     """Keep the saved lesson summaries and related card IDs in the variable suffix."""
     body = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True)
-    suffix = _REPORTING if report_only else _FINISHING
+    suffix = (_REPORTING if report_only else _FINISHING) + _DELIVERY
+    if reply_artifacts:
+        suffix += (
+            '\nFor this read-only CLI, include files in the result message as '
+            '`"artifact_files":[{"path":"report.md","text":"file contents"}]`. '
+            'For binary files use `"base64"` in place of `"text"`. '
+            f'The Runner writes them under `{ARTIFACTS_DIRECTORY}/` for you.\n'
+        )
     if given := {name: command for name, command in (commands or {}).items() if command}:
         # The executor cannot see where the project registered them.
         suffix += "\n## Checks of this project\n\n" + "".join(

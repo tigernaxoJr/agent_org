@@ -1,12 +1,13 @@
 """What a card gets from the cards it waited for: their reports and submitted files."""
 
 import shutil
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from agent_org.artifacts import saved_files
 from agent_org.attachments import INPUTS_DIRECTORY
 from agent_org.board import Board, Card
-from agent_org.runner.verification import kept_artifacts
 
 _SUMMARY_LIMIT = 4000
 _FILE_LIMIT = 50
@@ -30,7 +31,8 @@ def stage(store: Board, card: Card, worktree: Path) -> str:
                 "This working directory does not have them."
             )
         files = []
-        for relative, source in kept_artifacts(store.path.parent, run)[:_FILE_LIMIT] if run else ():
+        for _, source, _ in islice(saved_files(store.path.parent, run), _FILE_LIMIT):
+            relative = source.relative_to(store.path.parent / "runs" / run["run_id"] / "artifacts")
             own = worktree / relative
             if own.is_file() and own.read_bytes() == source.read_bytes():
                 files.append(f"- `{relative}`")

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from agent_org.api import requests
+from agent_org.artifacts import artifact_file
 from agent_org.board import Board
 
 INPUTS_DIRECTORY = ".org-inputs"
@@ -157,7 +157,7 @@ def save_upload(
 
 def save_from_artifact(store: Board, run_id: str, relative_path: str) -> dict[str, Any]:
     """Promote a kept run artifact into a reusable attachment."""
-    target = requests.artifact_file(store, run_id, relative_path)
+    target = artifact_file(store, run_id, relative_path)
     if target is None:
         raise FileNotFoundError("找不到這個產出檔案。")
     data = target.read_bytes()
@@ -354,13 +354,15 @@ def cleanup_expired(
             """
             SELECT r.run_id FROM runs r
             WHERE r.recorded_at < ?
+            AND NOT EXISTS (SELECT 1 FROM cards active WHERE active.run_id = r.run_id)
             AND NOT EXISTS (
                 SELECT 1 FROM cards c
                 WHERE c.id = r.card_id AND c.state != 'cancelled'
                 AND r.run_id = (
                     SELECT latest.run_id FROM runs latest
                     WHERE latest.card_id = c.id AND latest.phase = 'execute'
-                        AND latest.submission IS NOT NULL AND latest.submission != '{}'
+                        AND json_array_length(latest.submission, '$.artifacts') > 0
+                        AND (c.run_id IS NOT latest.run_id OR c.dispatch_hold IS NOT 'artifact_quota')
                     ORDER BY latest.claimed_at DESC, latest.run_id DESC
                     LIMIT 1
                 )

@@ -11,6 +11,7 @@ from jsonschema import ValidationError
 
 from agent_org import api
 from agent_org.api.http import _response
+from agent_org.artifacts import QUOTA_HOLD
 from agent_org.board import Board, InvalidTransition, RunLog
 from agent_org.config import Limits
 from agent_org.runner.worktree import safe_component
@@ -426,6 +427,22 @@ def test_chat_rows_page_by_round_and_carry_their_cards(board, card):
 
 def _limits(card=100, day=10_000):
     return Limits(tokens_per_card=card, tokens_per_day=day, max_concurrency=5)
+
+
+def test_artifact_quota_holds_the_lane_without_using_a_concurrency_slot(tmp_path, card):
+    board = Board(tmp_path / "board.db")
+    card_id = card["id"]
+    board.create_card(card | {"lane_id": "lane-a"})
+    board.create_card(card | {"id": "T-0124", "lane_id": "lane-a"})
+    board.create_card(card | {"id": "T-0125", "lane_id": "lane-b"})
+    limits = Limits(tokens_per_card=100, tokens_per_day=1000, max_concurrency=1)
+    run_id = board.claim(card_id, lease_seconds=60, limits=limits, serialize_lane=True)["run_id"]
+    board.record_run(run_id, RunLog(exit_code=0))
+    board.complete(card_id, run_id)
+    board.save_review_artifacts(card_id, run_id, hold=QUOTA_HOLD, submission=None)
+
+    assert board.claim("T-0124", lease_seconds=60, limits=limits, serialize_lane=True) is None
+    assert board.claim("T-0125", lease_seconds=60, limits=limits, serialize_lane=True) is not None
 
 
 def _spend(board, card_id, tokens, limits=None):

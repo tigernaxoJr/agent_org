@@ -20,7 +20,7 @@ from typing import Any, Literal, TypedDict, cast
 from jsonschema import ValidationError
 from yaml import YAMLError
 
-from agent_org import api, cortex
+from agent_org import api, artifacts, cortex
 from agent_org.adapters import _process
 from agent_org.adapters.base import (
     Capability,
@@ -81,7 +81,9 @@ from agent_org.runner.verification import (
     REVIEW_INSTRUCTIONS,
     check_commands,
     keep_artifacts,
+    prepare_artifacts,
     restore_artifacts,
+    restore_delivery_folder,
     review_evidence,
     review_input,
     review_result,
@@ -1048,6 +1050,13 @@ class Runner:
                 first_base, leftovers=directory / "uncommitted" if route.report_only else None,
                 sandbox_cleanup=self._sandbox_cleanup,
             )
+            worktree.ignore_delivery_folder()
+            delivery = worktree.path / artifacts.ARTIFACTS_DIRECTORY
+            if delivery.is_symlink() or delivery.is_junction():
+                raise ValueError(f"{artifacts.ARTIFACTS_DIRECTORY} 必須是一般資料夾。")
+            if previous := next((row for row in reversed(earlier) if row["submission"]), None):
+                restore_delivery_folder(worktree, previous, self.config.runtime_root)
+            delivery.mkdir(exist_ok=True)
             if not route.report_only and not worktree.merged(baseline):
                 # Work committed by an earlier attempt still counts on a retry, for example
                 # when only the result submission was rejected.
@@ -1062,6 +1071,9 @@ class Runner:
                 raise RuntimeError(obstacle)
             self.store.prepare_run(card_id, run_id, baseline)
             use_mcp = Capability.MCP_STDIO in route.capabilities
+            reply_artifacts = route.read_only and not (
+                use_mcp or Capability.WORKSPACE_WRITE_SANDBOX in route.capabilities
+            )
             if not use_mcp:
                 if git(worktree.path, "ls-files", "--", ".org-outbox").stdout:
                     raise ValueError(
@@ -1111,6 +1123,7 @@ class Runner:
                     target_context,
                     human_note=human_note,
                     report_only=route.report_only,
+                    reply_artifacts=reply_artifacts,
                     commands={"test": worktree.project.test, "lint": worktree.project.lint},
                     board=earlier_work + snapshot_section(snapshot)
                     + self.library.catalog(
@@ -1144,6 +1157,7 @@ class Runner:
                 instructions=system_prefix,
                 persistent_accounting=True,
                 read_only=route.read_only,
+                report_artifacts=route.report_only,
                 git_safe_dirs=(worktree.path,),
                 cancelled=self._stops(card_id, run_id),
                 shortenable=(instructions.rstrip(), (handoff or "").rstrip(), snapshot, earlier_work.rstrip()),
@@ -1201,12 +1215,13 @@ class Runner:
                         raise ValueError(".org-outbox 是結果回報資料夾。請從這次儲存的專案變更中移除它。")
                     if git(worktree.path, "ls-files", "--", INPUTS_DIRECTORY).stdout:
                         raise ValueError(f"{INPUTS_DIRECTORY} 是輸入附件資料夾。請從這次儲存的專案變更中移除它。")
-                    if route.read_only and result.exit_code == 0 and result.message:
+                    if reply_artifacts and result.exit_code == 0 and result.message:
                         result = replace(
                             result, message=save_reply_messages(worktree.path, result.message),
                         )
                     ingest(
-                        self.store, worktree.path, directory, role, run_id, card_id, library=self.library,
+                        self.store, worktree.path, directory, role, run_id, card_id,
+                        library=self.library, reply_artifacts=reply_artifacts,
                     )
                 except (OSError, ValueError, ValidationError) as error:
                     result = replace(
@@ -1343,6 +1358,7 @@ class Runner:
             ):
                 raise ValueError(_ended(directory) or "執行者沒有正常結束，也沒有留下錯誤訊息。")
             baseline = run["base_head"]
+            worktree.verify_delivery_untracked(baseline)
             if run["read_only"]:
                 if not run["submission"]:
                     raise ValueError("沒有收到工作成果。這個任務不改專案，請用 submit_result 回報結果。")
@@ -1364,9 +1380,7 @@ class Runner:
                 passed.append("New commit verified within card scope")
             if failures:
                 return failures, passed
-            restore_artifacts(
-                worktree, run, self.config.runtime_root / "runs" / run["run_id"] / "artifacts"
-            )
+            restore_artifacts(worktree, run, self.config.runtime_root)
             verify = role.get("verify")
             checks: list[dict[str, Any]] = (
                 [] if run["read_only"] else [{"project": ["test", "lint"]}]
@@ -1574,6 +1588,36 @@ class Runner:
         _write_log(directory / "stderr.log", result.stderr)
         return verdict
 
+    def _save_artifacts(self, card: Card, worktree: Worktree, run: dict[str, Any]) -> bool:
+        submission = run.get("submission") or {}
+        if "artifact_limit_error" in submission or (not submission and run.get("read_only")):
+            return True
+        prepared, missing, limit_error = prepare_artifacts(worktree, run)
+        if not (prepared or missing or limit_error):
+            return True
+        runtime = self.config.runtime_root
+        # A shared lock keeps two concurrent reviews from spending the same free space.
+        with card_lock(runtime, artifacts.STORAGE_LOCK) as locked:
+            if not locked:
+                return False
+            if prepared and (
+                artifacts.used_bytes(self.store, exclude_run=run["run_id"]) + sum(len(data) for _, _, data in prepared)
+                > artifacts.quota_bytes(self._settings)
+            ):
+                self.store.save_review_artifacts(card["id"], run["run_id"], hold=artifacts.QUOTA_HOLD, submission=None)
+                return False
+            saved = keep_artifacts(artifacts.run_directory(runtime, run["run_id"]), prepared, missing)
+            if missing:
+                note = f"未保存的成果檔案：{short_list(missing)}。"
+                submission["summary"] = f"{submission.get('summary', '')}\n\n{note}"
+                submission["artifacts_unsaved"] = True
+            submission.update(artifacts=saved, artifact_limit_error=limit_error)
+            self.store.save_review_artifacts(
+                card["id"], run["run_id"], hold=artifacts.QUOTA_HOLD, submission=submission,
+            )
+            run["submission"] = submission
+        return True
+
     def _review(self, card: Card, worktree: Worktree, role: dict[str, Any]) -> bool:
         """Check and merge the work of a finished run. Return False if that has to wait."""
         if self._interrupted.is_set():
@@ -1582,35 +1626,32 @@ class Runner:
         directory = self.config.runtime_root / "runs" / run_id
         run = self.store.get_run(run_id) or {}
         submission = run.get("submission") or {}
-        artifacts_dir = directory / "artifacts"
-        had_worktree = worktree.path.exists()
-        artifact_limit_error = keep_artifacts(worktree, run, artifacts_dir) if submission else None
+        if run.get("merge_progress"):
+            progress = json.loads(run["merge_progress"])
+            self._merge(card, worktree, role, run, directory, progress)
+            return True
+        if (
+            run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"]
+            and not worktree.path.exists() and not self._recover_for_review(card, worktree, directory)
+        ):
+            return True
+        if not self._save_artifacts(card, worktree, run):
+            return False
+        artifact_limit_error = (run.get("submission") or {}).get("artifact_limit_error")
         if submission.get("outcome") == "blocked":
             self._block(
                 card, worktree, submission.get("blocked_reason") or submission["summary"]
             )
-            return True
-        if run.get("merge_progress"):
-            progress = json.loads(run["merge_progress"])
-            self._merge(card, worktree, role, run, directory, progress)
             return True
         enabled = self.store.review_enabled()
         criteria = role.get("verify", {}).get("rubric", []) + card["acceptance"]
         judged = bool(enabled and criteria and not run.get("accepted_by"))
         if not artifact_limit_error and judged and not self._reviewer(card, worktree, role):
             return False  # Known before the checks, which can take long.
-        if run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"]:
-            try:
-                # It is gone if a person had to unblock the merge.
-                if worktree.recover(sandbox_cleanup=self._sandbox_cleanup) and (
-                    failure := self._setup(worktree, directory)
-                ):
-                    raise ValueError(failure)
-                if submission and not had_worktree:
-                    artifact_limit_error = keep_artifacts(worktree, run, artifacts_dir)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                self._block_merge(card, worktree, f"無法重建工作目錄來檢查：{_run_error(error)}")
-                return True
+        if run.get("exit_code") == 0 and not run["error_kind"] and run["base_head"] and not self._recover_for_review(
+            card, worktree, directory,
+        ):
+            return True
         try:
             if artifact_limit_error:
                 failures, passed = self._automatic_checks(
@@ -1652,6 +1693,15 @@ class Runner:
             self.store.review(card_id, run_id, review_skipped=not enabled)
             self._index_card(card_id)
             self._cleanup(worktree, report_base=run["base_head"] if run["read_only"] else None)
+        return True
+
+    def _recover_for_review(self, card: Card, worktree: Worktree, directory: Path) -> bool:
+        try:
+            if worktree.recover(sandbox_cleanup=self._sandbox_cleanup) and (failure := self._setup(worktree, directory)):
+                raise ValueError(failure)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self._block_merge(card, worktree, f"無法重建工作目錄來檢查：{_run_error(error)}")
+            return False
         return True
 
     def _reject(self, card: Card, worktree: Worktree, failures: list[str]) -> None:

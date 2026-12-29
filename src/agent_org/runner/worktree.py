@@ -17,6 +17,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
+from agent_org import artifacts
 from agent_org.adapters import _process
 from agent_org.config import Project
 
@@ -447,7 +448,28 @@ class Worktree:
             self.path, "status", "--porcelain", "-z", "--no-renames",
             "--untracked-files=all", "--ignore-submodules=none", timeout=SLOW_GIT_SECONDS, preserve_paths=True,
         ).stdout
-        return {entry[3:]: entry[:2] for entry in output.split("\0") if entry}
+        return {
+            entry[3:]: entry[:2] for entry in output.split("\0")
+            if entry and not (entry.startswith("?? ") and _in_artifacts(entry[3:]))
+        }
+
+    def verify_delivery_untracked(self, baseline: str | None = None) -> None:
+        paths = ("--", f":(icase){artifacts.ARTIFACTS_DIRECTORY}")
+        if git(self.path, "ls-files", *paths).stdout or (
+            baseline and git(self.path, "log", "-1", "--format=%H", f"{baseline}..HEAD", *paths).stdout
+        ):
+            raise ValueError(f"{artifacts.ARTIFACTS_DIRECTORY} 是成果交件資料夾。請將它移出版本控制。")
+
+    def ignore_delivery_folder(self) -> None:
+        """Tell Git to ignore deliveries without changing any tracked project file."""
+        self.verify_delivery_untracked()
+        exclude = self._common / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        pattern = f"/{artifacts.ARTIFACTS_DIRECTORY}".encode()
+        with exclude.open("a+b") as file:
+            file.seek(0)
+            if pattern not in file.read().splitlines():
+                file.write(b"\n" + pattern + b"\n")
 
     def _digest(self, name: str) -> str | None:
         path = self.path / name
@@ -572,6 +594,7 @@ class Worktree:
         return committed
 
     def _commit(self, message: str, names: Collection[str], *flags: str) -> bool:
+        self.verify_delivery_untracked()
         if embedded := [name for name in names if name.endswith("/")]:
             raise ValueError(_embedded_message(embedded))
         if names:
@@ -853,7 +876,11 @@ def _in_outbox(name: str) -> bool:
 
 
 def _is_internal(name: str) -> bool:
-    return name.split("/")[0] in (_OUTBOX, _INPUTS)
+    return name.split("/")[0] in (_OUTBOX, _INPUTS) or _in_artifacts(name)
+
+
+def _in_artifacts(name: str) -> bool:
+    return name.split("/")[0].casefold() == artifacts.ARTIFACTS_DIRECTORY
 
 
 def short_list(names: Collection[str]) -> str:

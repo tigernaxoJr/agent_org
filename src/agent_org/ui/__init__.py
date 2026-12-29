@@ -6,15 +6,17 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from tempfile import TemporaryFile
 from threading import Event
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from agent_org import attachments, cortex
+from agent_org import artifacts, attachments, cortex
 from agent_org.adapters.registry import AdapterRegistry, default_registry
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions, Launcher, RuntimeControl
@@ -22,6 +24,7 @@ from agent_org.api.agent import (
     MAX_BODY,
     PREFIX,
     AgentApi,
+    ArtifactZip,
     Download,
     agent_path,
     attachment_list,
@@ -33,6 +36,8 @@ from agent_org.config import load_effective_projects
 from agent_org.dev import static_versions
 from agent_org.roles_admin import append_audit
 from agent_org.runner.chat import Chat
+from agent_org.runner.worktree import card_lock
+from agent_org.settings import SettingsStore
 from agent_org.ui.auth import AuthManager, WebConfig
 
 LOG = logging.getLogger(__name__)
@@ -138,6 +143,7 @@ def server(
     chat = Chat(store, root, config_path, registry)
     actions = Actions(store, root, config_path, launcher, chat, runtime, registry=registry)
     agents = AgentApi(store, root, actions, chat, closing)
+    settings = SettingsStore.for_config(config_path)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -185,7 +191,7 @@ def server(
             except ValueError:
                 length = -1
             large = (
-                url.path.rstrip("/") == "/api/chat"
+                url.path.rstrip("/") in ("/api/chat", "/api/artifacts/delete")
                 or url.path.startswith(f"{PREFIX}/")
                 or re.fullmatch(r"/api/projects/[^/]+/schedules(?:/[^/]+/edit)?/?", url.path)
                 or re.fullmatch(r"/api/roles/[^/]+/definition/?", url.path)
@@ -272,6 +278,10 @@ def server(
                 elif path.rstrip("/") == "/artifacts/cleanup":
                     value = attachments.cleanup_expired(store)
                     append_audit(store.path.parent, "human-ui", "cleanup_artifacts", "runtime:attachments")
+                elif path.rstrip("/") == "/artifacts/delete":
+                    value = self._delete_artifacts(body.get("files"))
+                elif path.rstrip("/") == "/artifacts/quota":
+                    value = self._set_artifact_quota(body.get("bytes"))
                 else:
                     value = actions.handle(path, body)
                 status = {
@@ -448,6 +458,13 @@ def server(
                 inline = parse_qs(url.query).get("inline") == ["1"]
                 self._artifact(unquote(artifact[1]), unquote(artifact[2]), inline=inline)
                 return
+            if url.path.rstrip("/") == "/api/artifacts":
+                self._json(200, artifacts.listing(store, settings))
+                return
+            if archive := re.fullmatch(r"/api/cards/([^/]+)/artifacts\.zip", url.path):
+                card_id = unquote(archive[1])
+                self._send_artifact_zip(f"{card_id}.zip", artifacts.latest_files(store, card_id))
+                return
             if url.path.rstrip("/") == "/api/attachments":
                 self._json(200, attachment_list(store))
                 return
@@ -529,7 +546,13 @@ def server(
             media_type = (
                 mime if mime and mime in attachments.PREVIEW_TYPES else attachments.guess_mime(filename)
             )
-            disposition_kind = "inline" if inline and media_type in attachments.PREVIEW_TYPES else "attachment"
+            self._file_disposition(filename, inline=inline and media_type in attachments.PREVIEW_TYPES)
+            if media_type.startswith("text/"):
+                media_type = f"{media_type}; charset=utf-8"
+            self._send(200, data, media_type)
+
+        def _file_disposition(self, filename: str, *, inline: bool = False) -> None:
+            disposition_kind = "inline" if inline else "attachment"
             ascii_name = "".join(
                 ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename
             )
@@ -540,9 +563,41 @@ def server(
                     f"filename*=UTF-8''{quote(filename, safe='')}"
                 ),
             ),)
-            if media_type.startswith("text/"):
-                media_type = f"{media_type}; charset=utf-8"
-            self._send(200, data, media_type)
+
+        def _send_artifact_zip(self, name: str, files: list[tuple[str, Path, int]]) -> None:
+            with TemporaryFile() as archive:
+                if not files or not artifacts.write_zip(files, archive):
+                    self._json(404, {"error": "找不到這張任務的成果檔案。"})
+                    return
+                size = archive.tell()
+                archive.seek(0)
+                self._file_disposition(name)
+                self._send_headers(200, size, "application/zip")
+                shutil.copyfileobj(archive, self.wfile)
+
+        def _delete_artifacts(self, files: object) -> dict[str, int]:
+            if not isinstance(files, list) or len(files) > artifacts.MAX_DELETE_ITEMS or any(
+                not isinstance(item, dict) or not isinstance(item.get("run_id"), str)
+                or not isinstance(item.get("path"), str) for item in files
+            ):
+                raise ActionError(400, f"files 必須是包含 run_id 與 path 的清單，一次最多 {artifacts.MAX_DELETE_ITEMS} 筆。")
+            with card_lock(store.path.parent, artifacts.STORAGE_LOCK) as locked:
+                if not locked:
+                    raise ActionError(409, "成果庫正在儲存檔案，請稍後再試。")
+                result = artifacts.delete_files(store, [(item["run_id"], item["path"]) for item in files])
+                append_audit(store.path.parent, "human-ui", "delete_artifacts", "runtime:artifacts", files=files, **result)
+            return result
+
+        def _set_artifact_quota(self, size: object) -> dict[str, int]:
+            if type(size) is not int or size < artifacts.MIN_QUOTA_BYTES:
+                raise ActionError(400, f"容量上限至少是 {artifacts.MIN_QUOTA_BYTES // artifacts.MIB} MiB。")
+            with card_lock(store.path.parent, artifacts.STORAGE_LOCK) as locked:
+                if not locked:
+                    raise ActionError(409, "成果庫正在儲存檔案，請稍後再試。")
+                before = artifacts.quota_bytes(settings)
+                settings.set_setting(artifacts.QUOTA_SETTING, size)
+                append_audit(store.path.parent, "human-ui", "set_artifact_quota", "runtime:artifacts", before=before, after=size)
+            return {"quota_bytes": size}
 
         def _artifact(self, run_id: str, relative: str, *, inline: bool = False) -> None:
             target = requests.artifact_file(store, run_id, relative)
@@ -650,6 +705,8 @@ def server(
                 status, value = 500, {"error": "處理失敗，請查看 Agent Org 的終端機。"}
             if isinstance(value, Download):
                 self._send_file(value.path, name=value.name, mime=value.mime, inline=value.inline)
+            elif isinstance(value, ArtifactZip):
+                self._send_artifact_zip(value.name, value.files)
             else:
                 self._json(status, value)
 
@@ -692,10 +749,14 @@ def server(
                 return
 
         def _send(self, status: int, data: bytes, content_type: str) -> None:
+            self._send_headers(status, len(data), content_type)
+            self.wfile.write(data)
+
+        def _send_headers(self, status: int, length: int, content_type: str) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if status != 304:
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(length))
             if self.etag and status in (200, 304):
                 self.send_header("ETag", self.etag)
             self.send_header("Cache-Control", "no-store")
@@ -706,7 +767,6 @@ def server(
             for name, value in self.extra_headers:
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
             pass

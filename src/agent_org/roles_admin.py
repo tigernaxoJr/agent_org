@@ -42,11 +42,11 @@ def replace_file(source: str | Path, target: Path) -> None:
     os.replace(source, target)
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, content: str | bytes) -> None:
     handle, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
-            file.write(text)
+        with os.fdopen(handle, "wb") as file:
+            file.write(content.encode("utf-8") if isinstance(content, str) else content)
         replace_file(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)

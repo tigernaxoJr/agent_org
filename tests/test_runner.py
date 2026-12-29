@@ -20,7 +20,7 @@ import yaml
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from agent_org import api, runtime_admin
+from agent_org import api, artifacts, runtime_admin
 from agent_org.adapters.base import (
     Capability,
     PhaseSplit,
@@ -31,13 +31,14 @@ from agent_org.adapters.base import (
 )
 from agent_org.adapters.fake import FakeAdapter
 from agent_org.adapters.registry import AdapterRegistry
+from agent_org.api import requests
 from agent_org.api.http import _response
 from agent_org.board import Board, InvalidTransition, RunLog
 from agent_org.cli import main
 from agent_org.config import Limits, RunnerConfig
 from agent_org.index import KnowledgeIndex
 from agent_org.mcp_server import create_server
-from agent_org.runner import providers
+from agent_org.runner import providers, verification
 from agent_org.runner import worktree as worktree_module
 from agent_org.runner.dispatch import Runner
 from agent_org.runner.outbox import ingest
@@ -46,6 +47,7 @@ from agent_org.runner.providers import Model, ProviderRouter
 from agent_org.runner.verification import review_result, verify_scope
 from agent_org.runner.worktree import Worktree, git
 from agent_org.schedules import schedule_template
+from agent_org.settings import SettingsStore
 from agent_org.state import RuntimeState
 
 
@@ -1135,7 +1137,10 @@ def _read_only_runner(org_repo, reply, *, tools=("list_cards", "get_card", "subm
 
 
 def test_read_only_cli_without_mcp_reads_the_board_and_submits_in_its_reply(org_repo, card):
-    message = {"kind": "result", "outcome": "done", "summary": "看過\n```\n進度\n```"}
+    message = {
+        "kind": "result", "outcome": "done", "summary": "看過\n```\n進度\n```",
+        "artifact_files": [{"path": "report.md", "text": "# 報告"}, {"path": "sample.bin", "base64": "AP8="}],
+    }
     runner, adapter = _read_only_runner(
         org_repo, f"完成。\n\n```org-outbox\n{json.dumps(message, ensure_ascii=False)}\n```\n",
     )
@@ -1153,6 +1158,10 @@ def test_read_only_cli_without_mcp_reads_the_board_and_submits_in_its_reply(org_
     assert "Secret of another project" not in request.prompt
     run = runner.store.runs_for_card(card["id"])[0]
     assert run["submission"]["summary"] == message["summary"]
+    assert run["submission"]["artifacts"] == [".org-artifacts/report.md", ".org-artifacts/sample.bin"]
+    delivery = Path(run["artifact_path"]) / "artifacts/.org-artifacts"
+    assert (delivery / "report.md").read_text(encoding="utf-8") == "# 報告"
+    assert (delivery / "sample.bin").read_bytes() == b"\x00\xff"
     assert runner.store.get(card["id"])["outcome"] == "done"
 
 
@@ -2829,6 +2838,129 @@ def test_ignored_artifact_is_kept_after_the_worktree_is_gone(org_repo, card):
     kept = Path(run["artifact_path"]) / "artifacts"
     assert (kept / "artifacts" / "report.md").read_text(encoding="utf-8") == "findings"
     assert len([path for path in kept.rglob("*") if path.is_file()]) == 1
+
+
+def test_delivery_folder_stays_with_the_same_card_and_is_available_to_dependents(org_repo, card):
+    _, target = org_repo
+    first = card["id"]
+    dependent = "T-0124"
+
+    def work(cwd, attempt):
+        folder = cwd / ".org-artifacts"
+        assert git(cwd, "check-ignore", ".org-artifacts/report.md").returncode == 0
+        if attempt == 1:
+            (folder / "report.md").write_text("original", encoding="utf-8")
+            assert not git(cwd, "status", "--porcelain").stdout
+        elif attempt == 2:
+            assert (folder / "report.md").read_text(encoding="utf-8") == "original"
+            (folder / "extra.csv").write_text("extra", encoding="utf-8")
+            _commit(cwd, {"source.txt": "first card"})
+        else:
+            assert list(folder.iterdir()) == []
+            upstream = cwd / f".org-inputs/{first}/.org-artifacts"
+            assert (upstream / "report.md").read_text(encoding="utf-8") == "original"
+            assert (upstream / "extra.csv").read_text(encoding="utf-8") == "extra"
+            _commit(cwd, {"source.txt": "second card"})
+        current = first if attempt < 3 else dependent
+        run_id = runner.store.get(current)["run_id"]
+        submission = {"outcome": "done", "summary": "Report"}
+        if attempt == 1:
+            submission.update(
+                outcome="blocked", blocked_reason="Need input", artifacts=[r".org-artifacts\report.md"],
+            )
+        runner.store.submit_result(current, run_id, submission)
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, first, "blocked", passes=1)
+    assert not (runner.config.runtime_root / "worktrees" / first).exists()
+    runner.store.unblock_by_human(first, note="Continue with the saved report")
+    runner.store.create_card(card | {"id": dependent, "depends_on": [first]})
+    _run_until(runner, dependent, "done")
+    assert adapter.attempts == 3
+    attempts = runner.store.runs_for_card(first)
+    assert [run["submission"]["artifacts"] for run in attempts] == [
+        [".org-artifacts/report.md"], [".org-artifacts/extra.csv", ".org-artifacts/report.md"],
+    ]
+    assert not git(target, "ls-files", "--", ".org-artifacts").stdout
+
+
+def test_missing_and_uncopiable_artifacts_are_removed_without_retry(org_repo, card, monkeypatch):
+    create_temp = verification.NamedTemporaryFile
+
+    def fail_copy(*args, **kwargs):
+        if kwargs["dir"].name == "no-space":
+            raise OSError("copy failed")
+        return create_temp(*args, **kwargs)
+
+    monkeypatch.setattr(verification, "NamedTemporaryFile", fail_copy)
+
+    def work(cwd, _):
+        _commit(cwd, {"source.txt": "changed"})
+        folder = cwd / ".org-artifacts"
+        (folder / "saved.txt").write_text("saved", encoding="utf-8")
+        (folder / "no-space").mkdir()
+        (folder / "no-space/copy.txt").write_text("copy", encoding="utf-8")
+        try:
+            (folder / "link.txt").symlink_to(cwd / "source.txt")
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+        run_id = runner.store.get(card["id"])["run_id"]
+        runner.store.submit_result(card["id"], run_id, {
+            "outcome": "done", "summary": "Report", "artifacts": ["missing.txt", ".org-artifacts/link.txt"],
+        })
+
+    runner, adapter = _work_runner(org_repo, work)
+    runner.store.create_card(card)
+    _run_until(runner, card["id"], "done", passes=1)
+    [run] = runner.store.runs_for_card(card["id"])
+    assert adapter.attempts == 1 and run["submission"]["artifacts"] == [".org-artifacts/saved.txt"]
+    for name in ("missing.txt", "link.txt", "copy.txt"):
+        assert name in run["submission"]["summary"]
+
+
+@pytest.mark.parametrize("submission", [{}, {"artifacts": ["saved.txt"], "artifacts_unsaved": True}])
+def test_artifact_checks_require_a_complete_delivery(submission):
+    with pytest.raises(ValueError, match="請重新提交"):
+        verification._artifacts(None, {"submission": submission})
+
+
+def test_artifact_quota_waits_and_resumes_the_same_run(org_repo, card, monkeypatch):
+    monkeypatch.setattr(artifacts, "MIN_QUOTA_BYTES", 10)
+    _, target = org_repo
+    _commit(target, {"source.txt": "pass base\n"})
+    first, second, no_files = card["id"], "T-0124", "T-0125"
+
+    def work(cwd, _):
+        current = cwd.name
+        _commit(cwd, {"no-files.txt" if current == no_files else "source.txt": f"pass {current}"})
+        if current != no_files:
+            (cwd / ".org-artifacts/report.txt").write_bytes(b"123456")
+        runner.store.submit_result(current, runner.store.get(current)["run_id"], {
+            "outcome": "done", "summary": "Report",
+        })
+
+    runner, adapter = _work_runner(org_repo, work)
+    settings = SettingsStore.for_config(runner.config_path)
+    settings.set_setting(artifacts.QUOTA_SETTING, 10)
+    runner.store.create_card(card)
+    _run_until(runner, first, "done", passes=1)
+    runner.store.create_card(card | {"id": second})
+    held = _run_until(runner, second, "in_review", passes=1)
+    assert held["dispatch_hold"] == artifacts.QUOTA_HOLD and adapter.attempts == 2
+    assert artifacts.used_bytes(runner.store) == 6
+    [item] = [row for row in requests.listing(runner.store)["requests"] if row["status"] == "needs_you"]
+    assert item["status"] == "needs_you" and item["cards"][0]["blocked_reason"] == artifacts.QUOTA_REASON
+    runner.store.create_card(card | {"id": no_files, "scope": {"paths": ["no-files.txt"]}})
+    _run_until(runner, no_files, "done")
+    assert runner.store.get(second)["dispatch_hold"] == artifacts.QUOTA_HOLD
+    first_run = runner.store.runs_for_card(first)[0]["run_id"]
+    artifacts.delete_files(runner.store, [(first_run, ".org-artifacts/report.txt")])
+    _run_until(runner, second, "done")
+    assert adapter.attempts == 3
+    [run] = runner.store.runs_for_card(second)
+    assert run["run_id"] == held["run_id"] and run["submission"]["artifacts"] == [".org-artifacts/report.txt"]
 
 
 @pytest.mark.parametrize("outcome", ["done", "blocked"])

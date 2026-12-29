@@ -9,16 +9,19 @@ import subprocess
 from collections import Counter
 from collections.abc import Collection, Mapping
 from functools import lru_cache
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, cast
 
+from agent_org import artifacts
 from agent_org.api.http import _card, _person_note, _public_text, _rejection_reason
+from agent_org.artifacts import QUOTA_HOLD, QUOTA_REASON, result_paths
 from agent_org.board import Board
 from agent_org.config import Project
 from agent_org.runner.worktree import git
 
+artifact_file = artifacts.artifact_file
+
 REQUEST_ID = re.compile(r"c[1-9][0-9]{0,17}|t[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
-_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 STATUSES = ("needs_you", "running", "to_review", "accepted", "cancelled")
 _ASKS = ("human_action", "role_request")  # Never dispatched: only a person can finish them.
 _CLOSED_LIMIT = 50
@@ -116,6 +119,8 @@ def _group(store: Board, ids: Collection[str] = (), awaiting: Mapping[str, bool]
 def needs_person(card: dict[str, Any]) -> bool:
     return card["state"] == "blocked" or (
         card["state"] == "queued" and card["kind"] in _ASKS and not card["waiting_for"]
+    ) or (
+        card["state"] == "in_review" and card.get("dispatch_hold") == QUOTA_HOLD
     )
 
 
@@ -127,6 +132,8 @@ def _view(group: dict[str, Any]) -> dict[str, Any]:
         reason = row["blocked_reason"] if blocked else None
         if reason and row["blocked_from"] == "in_review":
             reason = _rejection_reason(reason, row)
+        if row["state"] == "in_review" and row["dispatch_hold"] == QUOTA_HOLD:
+            reason = QUOTA_REASON
         cards.append({
             key: card[key] for key in (
                 "id", "title", "state", "kind", "role_id", "project", "waiting_capacity",
@@ -263,41 +270,6 @@ def _criteria(rows: list[dict[str, Any]], acceptance: list[str]) -> list[dict[st
     return result
 
 
-def _artifact(value: object) -> str | None:
-    if not isinstance(value, str) or "\\" in value or ":" in value or "\0" in value:
-        return None
-    path = PurePosixPath(value)
-    if path.is_absolute() or ".." in path.parts or _public_text(value) != value:
-        return None
-    return value[:300]
-
-
-def artifact_file(store: Board, run_id: str, value: str) -> Path | None:
-    """Resolve a submitted artifact inside the run's kept artifacts directory."""
-    if not _RUN_ID.fullmatch(run_id):
-        return None
-    relative = _artifact(value)
-    if relative is None:
-        return None
-    parts = PurePosixPath(relative).parts
-    if not parts or any(part.casefold() == ".git" for part in parts):
-        return None
-    run = store.get_run(run_id)
-    if run is None:
-        return None
-    allowed = (run.get("submission") or {}).get("artifacts") or []
-    if relative not in allowed:
-        return None
-    root = (store.path.parent / "runs" / run_id / "artifacts").resolve()
-    try:
-        target = (root / PurePosixPath(relative)).resolve(strict=True)
-    except OSError:
-        return None
-    if not target.is_relative_to(root) or not target.is_file():
-        return None
-    return target
-
-
 def _result(
     store: Board, card: dict[str, Any], runs: list[dict[str, Any]], project: Project | None,
 ) -> dict[str, Any] | None:
@@ -305,6 +277,7 @@ def _result(
     if run is None:
         return None
     submission = run["submission"]
+    waiting = card.get("dispatch_hold") == QUOTA_HOLD
     review = next((
         row["review_result"] for row in reversed(runs)
         if row["review_of"] == run["run_id"] and row["review_result"]
@@ -331,11 +304,8 @@ def _result(
         "summary": _text(submission.get("summary"), 4000),
         "checks": checks,
         "criteria": _criteria(_rows(submission.get("criteria")), card.get("acceptance", [])),
-        "artifacts": [
-            path for value in (submission.get("artifacts") or [])[:50]
-            if (path := _artifact(value)) is not None
-        ],
-        "blocked_reason": _text(submission.get("blocked_reason"), 500),
+        **result_paths(store, run, waiting=waiting),
+        "blocked_reason": QUOTA_REASON if waiting else _text(submission.get("blocked_reason"), 500),
         "review": {
             "status": _status(review.get("status")), "reason": _text(review.get("reason"), 1000),
         } if review else None,

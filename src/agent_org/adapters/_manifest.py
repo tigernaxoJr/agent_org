@@ -385,7 +385,9 @@ class ManifestAdapter:
             if name in _CAPABILITIES and self._flags(spec) <= flags
         } & self.capabilities
 
-    def _tool_args(self, tools: Mapping[str, Sequence[str]] | None, scoped: bool) -> list[str]:
+    def _tool_args(
+        self, tools: Mapping[str, Sequence[str]] | None, scoped: bool, report_artifacts: bool = False,
+    ) -> list[str]:
         spec = self._spec["tool_allowlist"]
         if not spec:
             return []
@@ -401,6 +403,8 @@ class ManifestAdapter:
         selected = set(spec["default"]) if tools is None else {
             native for role_tool in allow for native in role_tools.get(role_tool, ())
         }
+        if report_artifacts:
+            selected.update(role_tools.get("write_repo", ()))
         selected.difference_update(
             native for role_tool in deny for native in role_tools.get(role_tool, ())
         )
@@ -458,11 +462,12 @@ class ManifestAdapter:
     def _common_args(
         self, cwd: Path, instructions: str, command: tuple[str, ...],
         tools: Mapping[str, Sequence[str]] | None, scoped: bool, read_only: bool = False,
+        report_artifacts: bool = False,
     ) -> list[str]:
         args = self._args("set_cwd", cwd=cwd)
         args += self._args("read_only" if read_only else "write_scope")
         args += self._args("isolate_user_config")
-        args += self._tool_args(tools, scoped or read_only)
+        args += self._tool_args(tools, scoped or read_only, report_artifacts)
         args += self._mcp_args(command, tools)
         if instructions:
             args += self._args(
@@ -485,6 +490,7 @@ class ManifestAdapter:
             raise ValueError(f"{self.provider} cannot enforce a workspace write scope")
         if request.read_only and (scoped or not self._spec.get("read_only")):
             raise ValueError(f"{self.provider} cannot run this request read-only")
+        report_artifacts = request.read_only and request.report_artifacts and bool(self._spec["write_scope"])
         if request.fork and (not request.session_id or not self._spec.get("fork")):
             raise ValueError(f"{self.provider} requires a session and fork support to fork")
         if request.session_id and request.session_id.startswith("-"):
@@ -495,7 +501,8 @@ class ManifestAdapter:
             argv += self._args("headless_text_stream")
         argv += headless.get("extra", [])
         argv += self._common_args(
-            cwd, instructions, request.mcp_cmd, tools, scoped, request.read_only,
+            cwd, instructions, request.mcp_cmd, tools, scoped or report_artifacts,
+            request.read_only and not report_artifacts, report_artifacts,
         )
         for directory in request.read_dirs:
             argv += self._args("read_dirs", directory=directory)
@@ -512,7 +519,7 @@ class ManifestAdapter:
         if instructions and self._spec["system_instructions"].get("strategy") == "first_message":
             prefix.append(instructions)
         if request.allow_outbox and not self._spec["mcp_inline"]:
-            prefix.append((REPLY_INSTRUCTIONS if request.read_only else OUTBOX_INSTRUCTIONS).rstrip())
+            prefix.append((REPLY_INSTRUCTIONS if request.read_only and not report_artifacts else OUTBOX_INSTRUCTIONS).rstrip())
         prompt = "\n\n".join([*prefix, request.prompt])
         if self._spec["prompt"].get("stdin"):
             return argv + self._args("prompt"), prompt

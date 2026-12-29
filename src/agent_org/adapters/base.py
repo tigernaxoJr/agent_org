@@ -57,6 +57,8 @@ class RunRequest:
     instructions: str = ""
     persistent_accounting: bool = False
     read_only: bool = False
+    # A task that only reports can use a scoped checkout to write delivery files.
+    report_artifacts: bool = False
     git_safe_dirs: tuple[Path, ...] = ()
     # More directories to read, for a CLI that is otherwise limited to its working directory.
     read_dirs: tuple[Path, ...] = ()

@@ -6,18 +6,22 @@ import json
 import re
 import time
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from sqlite3 import connect
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+from zipfile import ZipFile
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from agent_org import attachments
+from agent_org import artifacts, attachments
+from agent_org.api.tokens import issue_token
 from agent_org.board import Board, RunLog
+from agent_org.settings import SettingsStore
 from agent_org.ui import server
 
 
@@ -45,6 +49,151 @@ def _token(base: str) -> str:
     match = re.search(r'<meta name="org-token" content="([^"]+)">', html)
     assert match is not None
     return match.group(1)
+
+
+def test_artifact_library_http_contract(tmp_path, card):
+    store = Board(tmp_path / "board.db")
+    card_id = card["id"]
+    path = ".org-artifacts/reports/交件.txt"
+    store.create_card(card)
+    first = _submit(store, card, path)
+    store.reject(card_id, first, reason="Redo", lesson=None)
+    latest = _submit(store, card, path)
+    store.review(card_id, latest)
+    waiting = card | {"id": "T-0124", "depends_on": [card_id]}
+    store.create_card(waiting)
+    cancelled_card = card | {"id": "T-0125"}
+    store.create_card(cancelled_card)
+    cancelled = _submit(store, cancelled_card, path)
+    store.cancel(cancelled_card["id"], by="human")
+    for run_id, data in ((first, b"old"), (latest, b"latest"), (cancelled, b"cancelled")):
+        report = artifacts.run_directory(tmp_path, run_id) / path
+        report.parent.mkdir(parents=True)
+        report.write_bytes(data)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private", encoding="utf-8")
+    http = server(store, tmp_path, 0)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{http.server_port}"
+        headers = {"Content-Type": "application/json", "Origin": base, "X-Org-Token": _token(base)}
+        bearer = {"Authorization": f"Bearer {issue_token(store, 'artifacts-test')}"}
+
+        def post(url, body, request_headers=headers):
+            return urlopen(Request(base + url, json.dumps(body).encode(), request_headers))
+
+        with urlopen(f"{base}/api/artifacts") as response:
+            library = json.load(response)
+        assert library["total_bytes"] == 18 and library["quota_bytes"] == 5 * 1024**3
+        assert not library["truncated"]
+        assert [(item["run_id"], item["version"], item["status"], item["needed"]) for item in library["items"]] == [
+            (cancelled, 1, "cancelled", False), (latest, 2, "accepted", True), (first, 1, "superseded", False),
+        ]
+        assert library["items"][1] == {
+            "run_id": latest, "path": path, "size": 6, "card_id": card_id, "card_title": card["title"],
+            "project": card["project"], "role_id": card["role_id"], "created_at": store.get_run(latest)["claimed_at"],
+            "version": 2, "status": "accepted", "needed": True,
+        }
+        with urlopen(Request(f"{base}/api/v1/artifacts?card={card_id}", headers=bearer)) as response:
+            filtered = json.load(response)
+        assert filtered["items"] == library["items"][1:] and filtered["total_bytes"] == 18
+        for prefix, auth in (("/api", {}), ("/api/v1", bearer)):
+            with urlopen(Request(f"{base}{prefix}/cards/{card_id}/artifacts.zip", headers=auth)) as response:
+                assert response.headers["Content-Disposition"].startswith("attachment;")
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
+                assert response.headers["Cache-Control"] == "no-store"
+                with ZipFile(BytesIO(response.read())) as archive:
+                    assert archive.namelist() == ["reports/交件.txt"]
+                    assert archive.read("reports/交件.txt") == b"latest"
+        for url, body, status in (
+            ("/api/v1/artifacts/delete", {"files": []}, 404),
+            ("/api/v1/artifacts/quota", {"bytes": 5 * 1024**3}, 404),
+            ("/api/artifacts/quota", {"bytes": artifacts.MIN_QUOTA_BYTES - 1}, 400),
+            ("/api/artifacts/delete", {"files": [{"run_id": latest, "path": path}] * 201}, 400),
+        ):
+            with pytest.raises(HTTPError) as error:
+                post(url, body, bearer if url.startswith("/api/v1/") else headers)
+            assert error.value.code == status
+        with post("/api/artifacts/quota", {"bytes": artifacts.MIN_QUOTA_BYTES}) as response:
+            assert json.load(response) == {"quota_bytes": artifacts.MIN_QUOTA_BYTES}
+        files = [{"run_id": latest, "path": path}] * 198 + [
+            {"run_id": latest, "path": "../../outside.txt"}, {"run_id": "../outside", "path": path},
+        ]
+        assert len(json.dumps({"files": files})) > 4096
+        with post("/api/artifacts/delete", {"files": files}) as response:
+            assert json.load(response) == {"removed": 1, "freed_bytes": 6}
+        with urlopen(Request(f"{base}/api/v1/cards/{card_id}", headers=bearer)) as response:
+            result = json.load(response)["result"]
+        assert result["artifacts"] == [] and result["artifacts_gone"] == [path]
+        assert outside.read_text(encoding="utf-8") == "private"
+        with pytest.raises(HTTPError) as error:
+            urlopen(f"{base}/api/cards/{card_id}/artifacts.zip")
+        assert error.value.code == 404
+        entries = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert [row["action"] for row in entries[-2:]] == ["set_artifact_quota", "delete_artifacts"]
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=2)
+
+
+def test_artifact_library_ignores_links_and_counts_all_existing_files(tmp_path, card, monkeypatch):
+    store = Board(tmp_path / "board.db")
+    store.create_card(card)
+    paths = ["one.txt", "two.txt", "three.txt", "link.txt", "linked/secret.txt"]
+    run_id = store.claim(card["id"], lease_seconds=60)["run_id"]
+    store.submit_result(card["id"], run_id, {"summary": "reports", "artifacts": paths})
+    store.record_run(run_id, RunLog(exit_code=0))
+    store.complete(card["id"], run_id)
+    directory = artifacts.run_directory(tmp_path, run_id)
+    directory.mkdir(parents=True)
+    for index, name in enumerate(paths[:3], 1):
+        (directory / name).write_bytes(b"x" * index)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_bytes(b"secret")
+    try:
+        (directory / "link.txt").symlink_to(secret)
+        (directory / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+    assert artifacts.artifact_file(store, run_id, "link.txt") is None
+    assert artifacts.delete_files(store, [(run_id, "linked/secret.txt"), (run_id, "link.txt")]) == {
+        "removed": 0, "freed_bytes": 0,
+    }
+    assert secret.exists()
+    monkeypatch.setattr(artifacts, "MAX_LIST_ITEMS", 2)
+    library = artifacts.listing(store, SettingsStore(tmp_path / "settings.db"))
+    assert library["truncated"] and library["total_bytes"] == 6
+    assert len(library["items"]) == 2 and {item["status"] for item in library["items"]} == {"pending"}
+
+
+def test_zip_uses_latest_delivery_in_the_library_after_a_run_without_files(tmp_path, card):
+    store = Board(tmp_path / "board.db")
+    card_id = card["id"]
+    path = r".org-artifacts\reports\old.txt"
+    store.create_card(card)
+    run_id = _submit(store, card, path)
+    target = artifacts.run_directory(tmp_path, run_id) / ".org-artifacts/reports/old.txt"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old report")
+    store.reject(card_id, run_id, reason="Redo", lesson=None)
+    newest = store.claim(card_id, lease_seconds=60)["run_id"]
+    store.submit_result(card_id, newest, {"summary": "Finished"})
+    store.record_run(newest, RunLog(exit_code=0))
+    store.complete(card_id, newest)
+    store.review(card_id, newest)
+
+    [item] = artifacts.listing(store, SettingsStore(tmp_path / "settings.db"))["items"]
+    assert item["run_id"] == run_id and item["path"] == path
+    output = BytesIO()
+    assert artifacts.write_zip(artifacts.latest_files(store, card_id), output)
+    with ZipFile(output) as archive:
+        assert archive.namelist() == ["reports/old.txt"]
+        assert archive.read("reports/old.txt") == b"old report"
 
 
 def test_upload_promote_preview_pin_stage_and_cleanup(tmp_path, card):
@@ -159,7 +308,6 @@ def test_e2e_audit_regressions(tmp_path, card):
     from agent_org.api.actions import _routing_update
     from agent_org.api.projects import detect_commands
     from agent_org.api.schedules import prepare_schedule
-    from agent_org.api.tokens import issue_token
     from agent_org.config import Project
     from agent_org.runner.providers import load_model_catalog
     from agent_org.runner.worktree import Worktree, git

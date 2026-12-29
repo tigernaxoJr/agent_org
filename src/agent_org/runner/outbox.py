@@ -1,17 +1,18 @@
 """Board access for a CLI without MCP: what it may read, and the messages it sends back."""
 
 import json
+from base64 import b64decode
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from agent_org import api
+from agent_org import api, artifacts
 from agent_org.adapters.outbox import OUTBOX_DIRECTORY, read_outbox
 from agent_org.api.projects import register_project
 from agent_org.api.schedules import check_target, prepare_schedule
 from agent_org.board import Board, Card, InvalidTransition
 from agent_org.library import Library, tool_names
-from agent_org.roles_admin import append_audit, propose_role
+from agent_org.roles_admin import append_audit, atomic_write, propose_role
 
 
 def board_snapshot(
@@ -74,6 +75,7 @@ def ingest(
     root: Path | None = None,
     config_path: Path | None = None,
     library: Library | None = None,
+    reply_artifacts: bool = False,
 ) -> list[str]:
     """Apply the run's outbox and return one plain-text note per outcome worth reporting.
 
@@ -110,6 +112,21 @@ def ingest(
                 submission["blocked_reason"] = reason
             elif submission["outcome"] == "blocked":
                 raise ValueError("A blocked result needs a blocked_reason")
+            if reply_artifacts:
+                for item in message.get("artifact_files", []):
+                    value = f"{artifacts.ARTIFACTS_DIRECTORY}/{item['path']}"
+                    try:
+                        if (relative := artifacts.relative_path(item["path"])) is None:
+                            raise ValueError("Invalid delivery path")
+                        target = workdir / artifacts.ARTIFACTS_DIRECTORY / relative
+                        if target.resolve() != target or target.is_symlink():
+                            raise ValueError("Delivery path must not contain links")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        content = item["text"] if "text" in item else b64decode(item["base64"], validate=True)
+                        atomic_write(target, content)
+                    except (OSError, ValueError):
+                        submission["summary"] += f"\n\n未保存的成果檔案：{value}。"
+                        submission["artifacts_unsaved"] = True
         elif library and (
             (message["kind"] == "skill" and "propose_skill" in access)
             or (message["kind"] == "skill_path" and "assign_skill" in access)

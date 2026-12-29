@@ -15,13 +15,14 @@ from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode
 
-from agent_org import api, attachments
+from agent_org import api, artifacts, attachments
 from agent_org.api import requests
 from agent_org.api.actions import ActionError, Actions
 from agent_org.api.http import _blocked_reason, _public_text, _rejection_reason
 from agent_org.api.tokens import token_hash
 from agent_org.board import MAX_TURN, Board, State
 from agent_org.runner.chat import Chat
+from agent_org.settings import SettingsStore
 
 PREFIX = "/api/v1"
 MAX_BODY = 150_000
@@ -58,6 +59,12 @@ class Download:
     name: str
     mime: str | None = None
     inline: bool = False
+
+
+@dataclass(frozen=True)
+class ArtifactZip:
+    name: str
+    files: list[tuple[str, Path, int]]
 
 
 @dataclass(frozen=True)
@@ -192,6 +199,15 @@ ROUTES = (
         "`run_id` and `path` come from `result.run_id` and `result.artifacts` of the card. "
         "`path` may contain slashes, plain or as %2F.",
         query={"inline": _INLINE}, download=True,
+    ),
+    Route(
+        "GET", "/artifacts", "List saved artifacts, newest first", "artifacts",
+        "At most 2,000 files. `total_bytes` is the usage of the entire artifact library.",
+        query={"card": {**_TEXT, "description": "Only show files from this card ID."}},
+    ),
+    Route(
+        "GET", "/cards/{id}/artifacts.zip", "Download the latest delivery of a card as ZIP", "artifacts_zip",
+        "Returns 404 when the latest submission has no saved files.", download=True,
     ),
     Route("GET", "/projects", "Registered projects and their commands", "projects"),
     Route(
@@ -440,15 +456,23 @@ class AgentApi:
         by_id = {run["run_id"]: run for run in runs}
         reasons = {row["reason"]: _reason(row, by_id) for row in history["transitions"]}
         delivered = next((run for run in reversed(runs) if run["submission"]), None)
+        waiting = card.get("dispatch_hold") == artifacts.QUOTA_HOLD
+        result = None
+        if delivered:
+            result = _masked(delivered["submission"])
+            for key in ("artifact_limit_error", "artifacts_unsaved"):
+                result.pop(key, None)
+            result.update(artifacts.result_paths(self.store, delivered, waiting=waiting), run_id=delivered["run_id"])
+        blocked_reason = self._blocked_reason(card_id) if card["state"] == "blocked" else None
         return {
             **self._summary(card),
             **{key: card.get(key) for key in ("scope", "depends_on", "attachments")},
             **{key: _masked(card.get(key)) for key in ("description", "acceptance", "context")},
             "rejections": [reasons.get(item) or _public_text(item) for item in card.get("rejections", [])],
             "waiting_for": history["card"]["waiting_for"],
-            "blocked_reason": self._blocked_reason(card_id) if card["state"] == "blocked" else None,
+            "blocked_reason": artifacts.QUOTA_REASON if waiting else blocked_reason,
             "merged_sha": history["card"]["merged_sha"],
-            "result": {**_masked(delivered["submission"]), "run_id": delivered["run_id"]} if delivered else None,
+            "result": result,
             "history": [
                 {**{key: row[key] for key in ("occurred_at", "from_state", "to_state")},
                  "reason": _reason(row, by_id)}
@@ -534,6 +558,17 @@ class AgentApi:
         if target is None:
             raise ActionError(404, "找不到這個產出檔案。")
         return Download(target, target.name, inline=call.query.get("inline") == "1")
+
+    def _artifacts(self, call: Call) -> dict[str, Any]:
+        return artifacts.listing(
+            self.store, SettingsStore.for_config(self.actions.config_path), card=call.query.get("card"),
+        )
+
+    def _artifacts_zip(self, call: Call) -> ArtifactZip:
+        card_id = call.path["id"]
+        if not (files := artifacts.latest_files(self.store, card_id)):
+            raise ActionError(404, "找不到這張任務的成果檔案。")
+        return ArtifactZip(f"{card_id}.zip", files)
 
     def _projects(self, call: Call) -> dict[str, Any]:
         return {"projects": self.actions.projects()}

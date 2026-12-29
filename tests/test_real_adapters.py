@@ -482,6 +482,23 @@ def test_read_only_runs_cannot_write_but_can_read(process, tmp_path):
     assert both.error == RunError.OTHER and len(calls) == 3
 
 
+@pytest.mark.parametrize("deny_writes", [False, True])
+def test_report_artifacts_respect_role_permissions(process, tmp_path, deny_writes):
+    calls, _ = process
+    request = RunRequest("Deliver a report", tmp_path, 8, read_only=True, report_artifacts=True)
+    tools = {"allow": [], "deny": ["destructive_shell", "write_repo"] if deny_writes else ["destructive_shell"]}
+    codex().run_headless(request, tools=tools)
+    claude().run_headless(request, tools=tools)
+    agy().run_headless(request, tools=tools)
+    arguments = [call[0] for call in calls]
+    assert [value for flag, value in pairwise(arguments[0]) if flag == "-s"] == ["workspace-write"]
+    assert "shell_tool" in arguments[0]
+    assert [value for flag, value in pairwise(arguments[1]) if flag == "--permission-mode"] == ["acceptEdits"]
+    assert arguments[1][arguments[1].index("--tools") + 1] == ("" if deny_writes else "Edit,Write")
+    assert [value for flag, value in pairwise(arguments[2]) if flag == "--mode"] == ["plan"]
+    assert "```org-outbox" in arguments[2][-1]
+
+
 def test_claude_scoped_shell_is_limited_to_command_prefixes(process, tmp_path):
     calls, _ = process
     request = RunRequest("task", tmp_path, 8, writable_root=tmp_path)
@@ -735,7 +752,7 @@ def test_read_outbox_validates_results_and_cards(tmp_path, card):
     directory.mkdir()
     card_file = directory / "02.json"
     result_file = directory / "01.json"
-    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["a/b"]}))
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": [r"a\b"]}))
     card_file.write_text(json.dumps({"kind": "card", "card": card}))
     (directory / "partial.tmp").write_text("{")
     assert [path for path, _ in read_outbox(tmp_path)] == [result_file, card_file]
@@ -750,7 +767,7 @@ def test_read_outbox_validates_results_and_cards(tmp_path, card):
     rejected = []
     assert [path for path, _ in read_outbox(tmp_path, rejected)] == [card_file]
     assert len(rejected) == 1 and "01.json" in rejected[0]
-    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": ["../a"]}))
+    result_file.write_text(json.dumps({"kind": "result", "summary": "Ready", "artifacts": [r"..\a"]}))
     with pytest.raises(ValueError, match="01.json"):
         read_outbox(tmp_path)
 
