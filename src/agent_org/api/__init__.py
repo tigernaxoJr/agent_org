@@ -159,12 +159,13 @@ _DEFAULT_EFFORTS = ("low", "medium", "high")
 def _listed_models(
     registry: AdapterRegistry, provider: str, refresh: bool,
 ) -> tuple[ModelOption, ...]:
-    asked = time()
+    before = _model_cache.get(provider)
     with _model_locks[provider]:
-        listed, known = _model_cache.get(provider, (0.0, ()))
+        entry = _model_cache.get(provider)
+        listed, known = entry or (0.0, ())
         fresh = time() - listed < (_MODEL_CACHE_SECONDS if known else _EMPTY_CACHE_SECONDS)
         # A refresh also accepts what another request fetched while this one waited.
-        if fresh and (not refresh or listed >= asked):
+        if fresh and (not refresh or entry is not before):
             return known
         listing = getattr(registry.get(provider), "list_models", None)
         try:

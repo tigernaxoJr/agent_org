@@ -396,7 +396,11 @@ class RuntimeState:
         low_at: float,
         observed_at: float | None = None,
     ) -> None:
-        """Save quota readings. One taken before a newer reading of the same bucket is dropped."""
+        """Save quota readings. One taken before a newer reading of the same bucket is dropped.
+
+        A probe is timed from when it was asked, so it also yields to a reading with the same
+        time: a coarse clock cannot tell which of the two came first.
+        """
         now = time() if observed_at is None else observed_at
         with self._connect() as db:
             for observation in observations:
@@ -416,7 +420,8 @@ class RuntimeState:
                        ON CONFLICT (provider, profile, bucket) DO UPDATE SET
                        remaining = excluded.remaining, resets_at = excluded.resets_at,
                        state = excluded.state, source = excluded.source, observed_at = excluded.observed_at
-                       WHERE excluded.observed_at >= provider_status.observed_at""",
+                       WHERE excluded.observed_at > provider_status.observed_at
+                       OR (excluded.observed_at = provider_status.observed_at AND excluded.source != 'probe')""",
                     (
                         provider,
                         profile,

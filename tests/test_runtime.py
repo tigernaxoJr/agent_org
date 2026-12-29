@@ -381,6 +381,19 @@ def test_slow_quota_probe_does_not_hide_a_quota_that_ran_out_meanwhile(tmp_path)
     assert (row["state"], row["source"]) == ("exhausted", "run:1")
 
 
+def test_a_probe_yields_to_a_reading_with_the_same_time(tmp_path):
+    state = _router(tmp_path, {"codex": Probed("codex")}).state
+
+    def read(remaining, source):
+        state.quota("codex", "default", (Quota("5h", remaining, None),), source=source, low_at=0.2, observed_at=100)
+        [row] = provider_records(tmp_path / "runtime")["provider_status"]
+        return row["source"]
+
+    assert read(0, "run:1") == "run:1"
+    assert read(0.4, "probe") == "run:1"
+    assert read(0.3, "run:2") == "run:2"
+
+
 def test_inconclusive_login_probe_keeps_the_last_answer(tmp_path):
     adapter = Probed()
     router = _router(tmp_path, {"codex": adapter})

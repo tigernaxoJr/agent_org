@@ -143,3 +143,20 @@ def test_a_cli_without_a_model_list_is_not_asked_every_time(monkeypatch):
             calls.clear()
             list(pool.map(partial(api._listed_models, registry, "codex"), [refresh] * 4))
             assert len(calls) == 1
+
+
+def test_a_refresh_asks_again_even_when_the_clock_has_not_moved(monkeypatch):
+    monkeypatch.setattr(api, "_model_cache", {})
+    monkeypatch.setattr(api, "time", lambda: 1000.0)
+    calls = []
+
+    class Failing(FakeAdapter):
+        def list_models(self):
+            calls.append(1)
+            return ()
+
+    registry = AdapterRegistry()
+    registry.register("codex", lambda: Failing([]))
+    api._listed_models(registry, "codex", False)
+    api._listed_models(registry, "codex", True)
+    assert len(calls) == 2
