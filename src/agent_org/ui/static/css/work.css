@@ -225,7 +225,7 @@ summary::-webkit-details-marker { display: none; }
 @media (max-width: 760px) {
   .chat-column .work { grid-template-columns: 16px minmax(0, 1fr); }
   .toasts { top: calc(var(--topbar-h) + 12px); bottom: auto; }
-  .tabbar { grid-template-columns: repeat(4, 1fr); }
+  .tabbar { grid-template-columns: repeat(5, 1fr); }
   .subnav { margin: -10px -16px 16px; padding: 0 8px; }
   .home-head h1 { font-size: 22px; }
   .home-note { display: none; }

@@ -11,6 +11,7 @@ import { skeleton } from "./lib/ui.js";
 import accounts from "./pages/accounts.js";
 import board from "./pages/board.js";
 import chat from "./pages/chat.js";
+import files from "./pages/files.js";
 import history from "./pages/history.js";
 import home from "./pages/home.js";
 import roles from "./pages/roles.js";
@@ -22,7 +23,7 @@ import work from "./pages/work.js";
 
 const POLL_MS = 5000;
 const HIDDEN_POLL_MS = 30000; // 在背景的分頁只看有沒有事要通知。
-const PAGES = { home, work, chat, board, history, accounts, roles, schedules, tools, usage, settings };
+const PAGES = { home, work, files, chat, board, history, accounts, roles, schedules, tools, usage, settings };
 
 const main = document.getElementById("main");
 const view = document.getElementById("view");

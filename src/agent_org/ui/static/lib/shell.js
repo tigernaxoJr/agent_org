@@ -7,10 +7,11 @@ import { roughDuration } from "./format.js";
 import { monogram } from "./ui.js";
 import { roleName } from "./roles.js";
 
-// 主導覽只放每天會用的三件事；[頁名, 文字, 圖示]。
+// 主導覽只放每天會用的四件事；[頁名, 文字, 圖示]。
 const NAV = [
   ["home", "工作台", "home"],
   ["work", "所有工作", "work"],
+  ["files", "成果", "file"],
   ["chat", "對話", "chat"],
 ];
 const MANAGE = ["settings", "設定", "settings"];

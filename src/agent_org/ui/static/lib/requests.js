@@ -26,8 +26,11 @@ export const requestTitle = (request) => publicText(request.title) || "（沒有
 export const workHref = (request) => `#/work/${encodeURIComponent(request.id)}`;
 export const cardHref = (card) => `#/history/${encodeURIComponent(card.id)}`;
 
+// 成果庫滿了，要人刪檔或調高上限才會繼續。
+const isFull = (card) => card.state === "in_review" && card.dispatch_hold === "artifact_quota";
+
 export function needsPerson(card) {
-  return card.state === "blocked" || (card.state === "queued" && ASKS.has(card.kind) && !card.waiting_for?.length);
+  return isFull(card) || card.state === "blocked" || (card.state === "queued" && ASKS.has(card.kind) && !card.waiting_for?.length);
 }
 
 // 看板把它排在等待中，但沒有人處理就不會動，所以每一頁都顯示成需要協助。
@@ -71,6 +74,7 @@ export function nowText(request) {
   const cards = request.cards;
   if (request.status === "needs_you") {
     const count = cards.filter(needsPerson).length;
+    if (cards.some(isFull)) return "成果庫滿了，等你整理";
     if (!count) return request.reply?.failed ? "這次安排沒有完成" : "執行長在等你回答";
     return count > 1 ? `${count} 個任務停下來等你` : "停下來等你回覆";
   }
@@ -106,7 +110,7 @@ const keepPanel = keeper();
 const siblings = new Map(); // 面板留著，但取消時要列出的是最新的任務。
 export function askPanel(card, { showTitle = true, cards = [], href = cardHref(card) } = {}) {
   siblings.set(card.id, cards);
-  return keepPanel(`${card.id}|${card.updated_at}|${showTitle}`, () => buildPanel(card, showTitle, href));
+  return keepPanel(`${card.id}|${card.updated_at}|${card.dispatch_hold}|${showTitle}`, () => buildPanel(card, showTitle, href));
 }
 
 function buildPanel(card, showTitle, href) {
@@ -114,6 +118,11 @@ function buildPanel(card, showTitle, href) {
     showTitle ? h("a", { class: "ask-title", href: cardHref(card) }, card.title ?? card.id) : null,
   ];
   const cancel = cancelTask(card, () => siblings.get(card.id), "不做了");
+  if (isFull(card)) {
+    return h("div", { class: "ask" }, head,
+      h("p", { class: "ask-why" }, "成果庫滿了，這個任務的檔案還沒保存。刪掉不需要的成果或調高上限後，會自動繼續。"),
+      h("div", { class: "ask-foot" }, cancel, h("a", { class: "btn btn-primary", href: "#/files?sort=size&old=1" }, "整理成果")));
+  }
   if (ASKS.has(card.kind)) {
     const role = card.kind === "role_request";
     const answer = role ? null : keepDraft(h("textarea", {
@@ -267,5 +276,5 @@ export async function acceptRequests(ids) {
 
 export function taskWho(card) {
   return h("span", { class: "task-who" }, card.role_id ? [monogram(card.role_id, { size: 22 }), roleName(card.role_id)] : null,
-    h("span", { class: `task-state st-${shownState(card)}` }, stateIcon(shownState(card), 15), needsPerson(card) ? "等你回覆" : STATE_LABEL[card.state]));
+    h("span", { class: `task-state st-${shownState(card)}` }, stateIcon(shownState(card), 15), isFull(card) ? "等你整理" : needsPerson(card) ? "等你回覆" : STATE_LABEL[card.state]));
 }

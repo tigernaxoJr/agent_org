@@ -4,7 +4,8 @@ import { errorBlock, requestRefresh, toast } from "../lib/actions.js";
 import { get, post } from "../lib/api.js";
 import { attachmentChips } from "../lib/attachments.js";
 import { art } from "../lib/art.js";
-import { composer, readDraft, saveDraft } from "../lib/composer.js";
+import { artifactLinks, artifactName, zipHref } from "../lib/artifacts.js";
+import { composer } from "../lib/composer.js";
 import { cls, empty, h, icon, swap } from "../lib/dom.js";
 import { keyedList } from "../lib/keyed.js";
 import { renderMarkdown } from "../lib/markdown.js";
@@ -134,32 +135,17 @@ function files(result) {
     result.files_truncated ? h("p", { class: "muted small" }, "只列出前面的檔案。") : null);
 }
 
-const PREVIEW_EXT = /\.(?:txt|md|csv|json|png|jpe?g|webp|pdf)$/i;
-
-function artifacts(result) {
-  const list = result?.artifacts;
-  if (!list?.length || !result.run_id) return null;
-  const href = (path) => `api/runs/${encodeURIComponent(result.run_id)}/artifacts/${path.split("/").map(encodeURIComponent).join("/")}`;
-  const name = (path) => path.split("/").pop() || path;
-  async function reuse(path, button) {
-    button.disabled = true;
-    try {
-      const meta = await post("/attachments/from-artifact", { run_id: result.run_id, path });
-      const draft = readDraft("chat");
-      saveDraft("chat", { text: draft.text, files: [...(draft.files ?? []), meta] });
-      location.hash = "#/chat";
-    } catch (error) {
-      button.disabled = false;
-      button.textContent = error.message || "無法附加";
-    }
-  }
-  return h("details", { class: "result-files", open: list.length <= 6 },
+function artifacts(card) {
+  const result = card.result;
+  const list = result?.artifacts ?? [];
+  const gone = result?.artifacts_gone ?? [];
+  if (!result?.run_id || (!list.length && !gone.length)) return null;
+  return h("details", { class: "result-files", open: list.length + gone.length <= 6 },
     h("summary", { "data-key": "artifacts" }, icon("file", 15), `產出檔案（${list.length}）`),
-    h("ul", null, list.map((path) => h("li", null,
-      h("span", { class: "mono" }, path),
-      PREVIEW_EXT.test(path) ? h("a", { class: "link small", href: `${href(path)}?inline=1`, target: "_blank", rel: "noopener noreferrer" }, "預覽") : null,
-      h("a", { class: "link small", href: href(path), download: name(path) }, "下載"),
-      h("button", { type: "button", class: "link small", onclick: (event) => reuse(path, event.currentTarget) }, "繼續交辦")))));
+    h("ul", null,
+      list.map((path) => h("li", null, h("span", { class: "mono" }, artifactName(path)), ...artifactLinks(result.run_id, path))),
+      gone.map((path) => h("li", null, h("span", { class: "mono muted" }, artifactName(path)), h("span", { class: "file-mark" }, "已清理"))),
+      list.length > 1 ? h("li", null, h("a", { class: "link small", href: zipHref(card.id), download: "", "data-key": "artifacts-zip" }, "全部下載")) : null));
 }
 
 // 系統自己重跑過的才算「通過」，其他是執行的 AI 說的。
@@ -181,7 +167,7 @@ function outcome(card) {
   const result = card.result;
   return h("div", { class: "result" },
     result?.summary ? h("div", { class: "md" }, renderMarkdown(result.summary, { masked: true })) : h("p", { class: "muted" }, "這個任務沒有留下成果說明。"),
-    delivery(card), criteria(card), checks(result), artifacts(result), files(result));
+    delivery(card), criteria(card), checks(result), artifacts(card), files(result));
 }
 
 function answers(card) {

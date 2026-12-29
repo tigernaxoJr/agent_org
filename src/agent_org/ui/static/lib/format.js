@@ -19,6 +19,7 @@ export const HOLD_LABEL = {
   needs_unscoped_writes: "所選 AI 服務不支援寫入沙盒，請在職位設定開啟「允許無沙盒寫入」或改選其他服務",
   no_eligible_cli: "目前沒有符合條件的可用 AI 服務，請檢查帳號登入與職位設定",
   no_reviewer: "等 AI 帳號恢復後審查成果",
+  artifact_quota: "成果庫滿了，整理後自動繼續",
   dispatch_error: "安排執行時發生錯誤，會自動再試。一直沒有開始時，請看 Agent Org 執行視窗裡的訊息",
 };
 
