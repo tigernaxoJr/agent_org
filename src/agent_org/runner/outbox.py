@@ -118,12 +118,12 @@ def ingest(
                     try:
                         if (relative := artifacts.relative_path(item["path"])) is None:
                             raise ValueError("Invalid delivery path")
-                        target = workdir / artifacts.ARTIFACTS_DIRECTORY / relative
-                        if target.resolve() != target or target.is_symlink():
+                        destination = workdir / artifacts.ARTIFACTS_DIRECTORY / relative
+                        if destination.resolve() != destination or destination.is_symlink():
                             raise ValueError("Delivery path must not contain links")
-                        target.parent.mkdir(parents=True, exist_ok=True)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
                         content = item["text"] if "text" in item else b64decode(item["base64"], validate=True)
-                        atomic_write(target, content)
+                        atomic_write(destination, content)
                     except (OSError, ValueError):
                         submission["summary"] += f"\n\n未保存的成果檔案：{value}。"
                         submission["artifacts_unsaved"] = True

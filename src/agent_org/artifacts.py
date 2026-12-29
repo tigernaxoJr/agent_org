@@ -7,7 +7,7 @@ import stat
 from collections.abc import Iterator
 from logging import getLogger
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import IO, TYPE_CHECKING, Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from agent_org.settings import SettingsStore
@@ -186,13 +186,13 @@ def delete_files(store: Board, files: list[tuple[str, str]]) -> dict[str, int]:
 
 
 def latest_files(store: Board, card_id: str) -> list[tuple[str, Path, int]]:
-    latest = next((
+    latest: dict[str, Any] = next((
         run for run in reversed(store.artifact_history()) if run["card_id"] == card_id
     ), {})
     return list(saved_files(store.path.parent, latest))
 
 
-def write_zip(files: list[tuple[str, Path, int]], output: BinaryIO) -> bool:
+def write_zip(files: list[tuple[str, Path, int]], output: IO[bytes]) -> bool:
     """Write a download without holding the archive contents in memory."""
     names: set[str] = set()
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
